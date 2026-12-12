@@ -1,0 +1,89 @@
+{
+  "schema": "dsmart.k230.edge.deploy.v1",
+  "board": "CanMV K230 Mini (Kendryte K230 Dual RISC-V C908 + 6-TOPS INT8 KPU)",
+  "execution_strategy": {
+    "mode": "interleaved_dual_kmodel",
+    "description": "Chạy car_yolo_k230.kmodel liên tục ở 30 FPS để phát hiện xe ra/vào tức thì; chạy slot_3class_yolo_k230.kmodel định kỳ mỗi 3.0 giây để cập nhật lưới ô đỗ trong RAM.",
+    "car_kmodel_file": "/sdcard/k230_models/car_yolo_k230.kmodel",
+    "slot_3class_kmodel_file": "/sdcard/k230_models/slot_3class_yolo_k230.kmodel",
+    "car_target_fps": 30,
+    "slot_update_interval_sec": 3.0,
+    "telemetry_push_mode": "stream_and_telemetry",
+    "independent_channel_control": {
+      "stream_toggle_supported": true,
+      "telemetry_toggle_supported": true,
+      "control_endpoint": "/api/k230/control"
+    },
+    "event_snapshot_interval_sec": 2.5
+  },
+  "models": {
+    "car_detector": {
+      "classes": {
+        "0": "car"
+      },
+      "input_size": [
+        640,
+        640
+      ],
+      "conf_threshold": 0.32,
+      "iou_threshold": 0.45
+    },
+    "slot_3class_detector": {
+      "classes": {
+        "0": "corner",
+        "1": "horizontal_line",
+        "2": "vertical_line"
+      },
+      "input_size": [
+        640,
+        640
+      ],
+      "conf_threshold": 0.24,
+      "iou_threshold": 0.45
+    }
+  },
+  "web_server_telemetry_endpoint": "/api/k230/telemetry",
+  "web_server_stream_push_endpoint": "/api/k230/push_frame",
+  "web_server_control_endpoint": "/api/k230/control",
+  "device_key": "K230-EDGE-KEY-2026",
+  "export_report": {
+    "car_model": {
+      "kmodel": {
+        "status": "compiled_kmodel",
+        "kmodel_path": "C:\\Users\\NITRO V15\\Downloads\\Mô hình bãi đỗ xe V2\\2_MODELS\\exported_k230_models\\car_yolo_k230.kmodel",
+        "kmodel_size_mb": 3.262,
+        "kmodel_sha256": "de24d1274536f44a1259b71351df96d1fadfdfd00867998f808a5dd432ad9a04",
+        "input_layout": "NCHW_RGB888_UINT8",
+        "input_size": [
+          640,
+          640
+        ],
+        "calib_samples": 64,
+        "calib_images": 99,
+        "plugin_dirs": [
+          "C:\\Users\\NITRO V15\\AppData\\Local\\Programs\\Python\\Python310\\Lib\\site-packages",
+          "C:\\Users\\NITRO V15\\AppData\\Local\\Programs\\Python\\Python310\\Lib\\site-packages\\nncase\\modules\\kpu"
+        ]
+      }
+    },
+    "slot_3class_model": {
+      "kmodel": {
+        "status": "compiled_kmodel",
+        "kmodel_path": "C:\\Users\\NITRO V15\\Downloads\\Mô hình bãi đỗ xe V2\\2_MODELS\\exported_k230_models\\slot_3class_yolo_k230.kmodel",
+        "kmodel_size_mb": 3.263,
+        "kmodel_sha256": "2c8270dbaf64cc6f54acba870ccee421a6a4a6c591173273e90c4eca99f800e6",
+        "input_layout": "NCHW_RGB888_UINT8",
+        "input_size": [
+          640,
+          640
+        ],
+        "calib_samples": 64,
+        "calib_images": 99,
+        "plugin_dirs": [
+          "C:\\Users\\NITRO V15\\AppData\\Local\\Programs\\Python\\Python310\\Lib\\site-packages",
+          "C:\\Users\\NITRO V15\\AppData\\Local\\Programs\\Python\\Python310\\Lib\\site-packages\\nncase\\modules\\kpu"
+        ]
+      }
+    }
+  }
+}

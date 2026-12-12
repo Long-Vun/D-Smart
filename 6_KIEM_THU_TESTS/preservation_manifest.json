@@ -1,0 +1,22 @@
+{
+  "original_zip_sha256": "fd96e3ec6b8752eb96e53b6e2c8993f943e0ee0b057aab8899ecff03c3500875",
+  "original_files": {
+    "config_and_types.py": "b938a6f49089268001abfd50d30fc7ecd9c97a92f58e826182093efb7235a6d5",
+    "fpv_dataset_builder.py": "4fcc592d30d0725ff917738d5a5d480731dc6f13765d5bbcf4206a0aeda6cc20",
+    "geometry_validator.py": "7340ee1617138f175deb170fe3c2d41117705b6dffeb528cc6decaefe730248f",
+    "yolo26n_trainer_and_infer.py": "1393305797d05fa172660ade081b1eef8297c6dc429092dcf208f64713548cfe",
+    "main_cli.py": "7b94ec2ab276ceb72883b147c8735f11e5019e53ffbf2c593022a859ff855318",
+    "quick_label_fpv.py": "b0785c1d47b42e4dd19287a6b59617663f958b9ac0e9579d7f68078f001757ba",
+    "yolo26n_fpv_parking_module.py": "b4955567882b81bb7492acc7f315488e6e6a8bb47ccf4b5f0b49b0dc70d68e4e"
+  },
+  "slot_weights_in_input": false,
+  "car_model": {
+    "path": "weights/car-baseline-85cc33d3868c.pt",
+    "sha256": "85cc33d3868ce31f87d1d3f532d0fc46015bcfa4e6f5d3fde54e0eb7367a8965",
+    "classes": {
+      "0": "car"
+    },
+    "task": "detect",
+    "trained_in_this_update": false
+  }
+}

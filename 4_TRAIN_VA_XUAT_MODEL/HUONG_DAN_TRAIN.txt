@@ -1,0 +1,17 @@
+================================================================================
+          THƯ MỤC HUẤN LUYỆN (TRAINING) & XUẤT MODEL (EXPORT)
+================================================================================
+
+1. CÁC TÍNH NĂNG CHÍNH:
+   - train_parking_slot_model.py: Huấn luyện model phát hiện vạch bãi đỗ xe (corner, horizontal_line, vertical_line) với kiến trúc YOLO11n Nano.
+   - export_k230_kmodel.py: Xuất model sang định dạng Kmodel nạp trực tiếp vào thẻ nhớ microSD của CanMV K230 Mini.
+   - yolo_onnx_exporter.py: Xuất mô hình PyTorch (.pt) sang ONNX để chạy đa nền tảng tốc độ cao.
+   - quick_label_fpv.py: Công cụ gán nhãn nhanh ảnh/video bãi đỗ quay từ camera FPV Drone.
+
+2. CÁCH CHẠY NHANH BẰNG 1 CÚ CLICK (.cmd):
+   - Double-click "1_TRAIN_MODEL_O_DO.cmd"      : Tiếp tục train model bãi đỗ.
+   - Double-click "2_TRAIN_MOI_100_EPOCHS.cmd"  : Train sạch từ đầu 100 epochs.
+   - Double-click "3_XUAT_MODEL_K230_MINI.cmd"  : Xuất file kmodel cho chip nhúng.
+   - Double-click "4_XUAT_MODEL_ONNX.cmd"       : Xuất file ONNX.
+================================================================================
+

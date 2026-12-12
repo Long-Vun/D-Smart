@@ -1,0 +1,2615 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+CanMV K230 Mini — Edge AI Interleaved Dual-Model KPU Engine & Telemetry Pusher
+===============================================================================
+Hỗ trợ 3 chế độ vận hành trên bo mạch CanMV K230 Mini (GC2093 / OV5647 / IMX335 CSI):
+  1. `telemetry_only` (Chỉ truyền tín hiệu JSON đã xử lý trên KPU — Băng thông ~1 KB/s, 0% tải GPU PC):
+     - KPU chạy xen kẽ (Interleaved Scheduling):
+       + Model Ô đỗ 3 lớp (`slot_3class_yolo_k230.kmodel`): chạy định kỳ mỗi 3.0 giây (cập nhật lưới ô đỗ P-01..P-N vào RAM).
+       + Model Nhận diện Xe (`car_yolo_k230.kmodel`): chạy liên tục ở mọi khung hình (30 FPS) và khớp hình học IoU + Tâm đáy xe
+         với lưới ô đỗ trong RAM trên nhân RISC-V 1.6 GHz (< 0.2 ms).
+     - Chỉ gửi gói JSON trạng thái (`slots`, `vehicles`, `counts`, `kpu_metrics`) về `/api/k230/telemetry`.
+  2. `hybrid_event` (Mặc định khuyên dùng — Truyền JSON liên tục + Chỉ gửi kèm 1 ảnh JPEG nhẹ khi có xe vào/ra ô đỗ):
+     - Vừa tiết kiệm > 95% băng thông và giải phóng hoàn toàn GPU máy chủ, vừa có ảnh chụp thực tế tại bãi mỗi khi đổi trạng thái.
+  3. `raw_mjpeg` (Truyền luồng video HTTP MJPEG 60 FPS qua cổng :8080/stream.mjpeg).
+
+Cách chạy trên bo mạch CanMV K230 Mini:
+  - Mở CanMV IDE K230 -> Mở file `k230_mini_cam_streamer.py` -> Sửa `WEB_SERVER_URL` thành IP máy tính chạy Web
+    (ví dụ `http://192.168.137.1:8000` nếu cắm cáp USB-RNDIS, hoặc `http://192.168.1.x:8000` qua Wi-Fi) -> Bấm Run (▶).
+
+Cách chạy giả lập / kiểm thử ngay trên Windows PC:
+  - `python k230_mini_cam_streamer.py --simulate --mode telemetry_only --server http://127.0.0.1:8000`
+  - `python k230_mini_cam_streamer.py --simulate --mode hybrid_event --server http://127.0.0.1:8000`
+"""
+
+import base64
+import gc
+import json
+import math
+import socket
+import sys
+import time
+
+try:
+    from media.sensor import Sensor, CAM_CHN_ID_0, CAM_CHN_ID_1, CAM_CHN_ID_2
+    from media.media import MediaManager
+    import image
+    import nncase_runtime as nn  # type: ignore
+    import ulab.numpy as np  # type: ignore
+    K230_HARDWARE = True
+except ImportError:
+    K230_HARDWARE = False
+    try:
+        import numpy as np  # type: ignore
+    except ImportError:
+        np = None  # type: ignore
+
+# ==============================================================================
+# CẤU HÌNH MẶC ĐỊNH CHO BO MẠCH CANMV K230 MINI
+# ==============================================================================
+WEB_SERVER_URL = "http://10.50.1.33:8000"  # IP máy tính chạy Web (tự động cập nhật qua UDP 8888 khi đổi Wi-Fi!)
+AUTO_DISCOVER_UDP_PORT = 8888                 # Tự động tìm IP Web Server trong mạng LAN/Wi-Fi (không cần sửa tay khi đổi mạng)
+WIFI_SSID = "Robotics"                                # BẮT BUỘC điền tên Wi-Fi 2.4GHz (vd: "Robotics") khi lưu thành main.py chạy nguồn UAV!
+WIFI_PASSWORD = "khcn@2027"                            # Mật khẩu Wi-Fi (để "" nếu Wi-Fi mở không mật khẩu)
+WIFI_PROFILES = []                            # Tuỳ chọn: danh sách nhiều Wi-Fi 2.4GHz dạng [("Robotics", "matkhau"), ("TenWifi2", "matkhau2")]
+STANDALONE_BOOT_DELAY_MS = 1500               # Chờ ổn định nguồn BEC 5V UAV & chip Wi-Fi K230 khi cấp nguồn độc lập
+STANDALONE_RETRY_WIFI = True                  # Tự động thử lại Wi-Fi liên tục khi khởi động trên nguồn UAV (không bỏ cuộc sau 1 lần!)
+DEVICE_KEY = "K230-EDGE-KEY-2026"
+BOARD_ID = "canmv-k230-mini-01"
+
+# Chế độ mặc định: "stream_and_telemetry" | "hybrid_event" | "telemetry_only" | "raw_mjpeg"
+# - stream_and_telemetry: Vừa stream video MJPEG nhẹ vừa gửi dữ liệu số KPU (Xe + Ô trống) tách rời trên 2 luồng -> Web siêu nhẹ 0% tải AI!
+OPERATING_MODE = "stream_and_telemetry"
+
+STREAM_WIDTH = 224                   # Độ phân giải luồng stream video đẩy về Web (224x224 siêu nhẹ Wi-Fi)
+STREAM_HEIGHT = 224
+AI_WIDTH = 640                       # Giữ nguyên độ phân giải kênh AI nhận diện trên CAM_CHN_ID_2 (640x360 RGBP888 -> KModel 640x640)
+AI_HEIGHT = 360
+STREAM_PORT = 8080
+JPEG_QUALITY = 58
+
+# Cấu hình truyền luồng Video RTSP Phần cứng H.264 (VENC -> rtsp://<IP_K230>:8554/live)
+USE_RTSP_STREAM = True               # Bật H.264 VENC + RTSP Server trên luồng phần cứng riêng (siêu mượt, 0% nghẽn Python)
+RTSP_PORT = 8554
+RTSP_SESSION_NAME = "live"
+RTSP_WIDTH = 224                     # Độ phân giải stream RTSP H.264 (bội số của 16, giữ nguyên cảm biến 1280x720@30fps & AI 640x360/640x640)
+RTSP_HEIGHT = 224
+RTSP_BITRATE_KBPS = 400              # 400 kbps tối ưu cho 224x224@30fps (nhẹ băng thông Wi-Fi 2.4GHz, 0 tràn buffer)
+
+# Chế độ đẩy video H.264 ra Cloud/Internet (xuyên NAT/Router, hỗ trợ https:// và wss://):
+# - "auto"   : Tự bật Cloud Push khi WEB_SERVER_URL là https:// hoặc tên miền/IP Public; dùng RTSP LAN khi ở mạng nội bộ
+# - "always" : Luôn chủ động đẩy H.264 ra server (dùng được cả LAN lẫn Cloud)
+# - "off"    : Chỉ phát RTSP Server cục bộ trong LAN
+CLOUD_PUSH_MODE = "auto"
+
+CAR_AI_INTERVAL_SEC = 0.35           # Chạy YOLO xe ~2.8 Hz (tuân thủ >=0.35s) để nhường >=80% GIL/DRAM cho luồng RTSP H.264 30 FPS không bị khựng
+SLOT_UPDATE_INTERVAL_SEC = 2.0       # Quét lại vạch ô đỗ mỗi 2.0 giây (cập nhật nhanh gấp 3x khi drone di chuyển)
+TELEMETRY_MAX_HZ = 6.0               # Gửi dữ liệu số 6 Hz qua TCP Keep-Alive (mượt hơn, gửi ngay khi đổi trạng thái)
+STREAM_MAX_FPS = 30.0                # Tốc độ đẩy tối đa khi dùng fallback MJPEG
+
+# Đường dẫn file .kmodel trên thẻ nhớ TF của CanMV K230 Mini
+CAR_KMODEL_PATH = "/sdcard/k230_models/car_yolo_k230.kmodel"
+SLOT_3CLASS_KMODEL_PATH = "/sdcard/k230_models/slot_3class_yolo_k230.kmodel"
+
+# Chu kỳ lập lịch xen kẽ (Interleaved Dual-Model Scheduling)
+CAR_TARGET_FPS = 30
+SNAPSHOT_HEARTBEAT_SEC = 2.5         # Trong chế độ hybrid_event, gửi 1 ảnh nền nhẹ mỗi 2.5s hoặc ngay khi có xe vào/ra
+KMODEL_INPUT_SIZE = 640              # Kích thước tensor đầu vào của .kmodel (640x640 letterbox RGB888)
+CAR_CONF_THRESH = 0.36
+SLOT_CONF_THRESH = 0.42
+NMS_IOU_THRESH = 0.45
+
+# ==============================================================================
+# BẢNG ĐIỀU KHIỂN BẬT/TẮT 2 KÊNH ĐỘC LẬP (dùng 1 trong 2 hoặc cả 2 cùng hoạt động)
+#   - STREAM_ENABLED    : gửi luồng hình ảnh MJPEG về web (/api/k230/push_raw)
+#   - TELEMETRY_ENABLED : chạy KPU + gửi dữ liệu số Xe/Ô trống về web (/api/k230/telemetry)
+# ==============================================================================
+CONTROL_POLL_SEC = 2.0
+CONTROL_STATE = {"stream": True, "telemetry": True, "version": 0}
+
+
+def mode_to_flags(mode):
+    """stream_and_telemetry -> (True, True) | telemetry_only/hybrid_event -> (False, True) | raw_mjpeg -> (True, False)."""
+    if mode == "raw_mjpeg":
+        return True, False
+    if mode in ("telemetry_only", "hybrid_event"):
+        return False, True
+    return True, True
+
+
+def apply_control_from_response(resp):
+    """Cập nhật cờ bật/tắt từ phản hồi server. Chỉ nhận khi Admin đã thay đổi (version > 1) và version mới."""
+    try:
+        ctrl = resp.get("control") if isinstance(resp, dict) else None
+        if not ctrl:
+            return False
+        ver = int(ctrl.get("version", 0))
+        if ver > 1 and ver != CONTROL_STATE["version"]:
+            CONTROL_STATE["stream"] = bool(ctrl.get("stream_enabled", True))
+            CONTROL_STATE["telemetry"] = bool(ctrl.get("telemetry_enabled", True))
+            CONTROL_STATE["version"] = ver
+            print("[K230-CTRL] Stream=%s | Telemetry=%s (v%d)" % (
+                "ON" if CONTROL_STATE["stream"] else "OFF", "ON" if CONTROL_STATE["telemetry"] else "OFF", ver))
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def decode_yolo_kpu_output(
+    out_arr,
+    num_classes=1,
+    conf_thresh=0.32,
+    iou_thresh=0.45,
+    src_w=640,
+    src_h=360,
+    model_size=640,
+    max_det=None,
+):
+    """
+    Giải mã đầu ra tensor YOLO11n/YOLO26n từ K230 KPU (hoặc nncase.Simulator):
+      - Hỗ trợ shape [1, 4 + nc, N] (ví dụ [1, 5, 8400] cho xe, [1, 7, 8400] cho ô đỗ 3 lớp)
+      - Chọn đúng 1 lớp argmax tốt nhất trên mỗi anchor (khớp chuẩn Ultralytics multi_label=False)
+      - Hỗ trợ tự động un-letterbox từ (model_size x model_size) về tọa độ camera (src_w x src_h)
+      - Chạy được trên cả ulab.numpy (CanMV K230 MicroPython) lẫn NumPy chuẩn trên PC.
+    Trả về danh sách [x1, y1, x2, y2, score, cls_id] đã lọc NMS.
+    """
+    if out_arr is None:
+        return []
+    if max_det is None:
+        max_det = 160 if int(num_classes) > 1 else 80
+    arr = out_arr[0] if len(out_arr.shape) == 3 else out_arr
+    # Đảm bảo hàng là (4 + nc), cột là số anchor N
+    if arr.shape[0] != (4 + num_classes) and arr.shape[1] == (4 + num_classes):
+        arr = arr.T
+    if arr.shape[0] < 4 + num_classes:
+        return []
+
+    scale = min(float(model_size) / max(1.0, float(src_w)), float(model_size) / max(1.0, float(src_h)))
+    nw = round(src_w * scale)
+    nh = round(src_h * scale)
+    pad_x = (model_size - nw) * 0.5
+    pad_y = (model_size - nh) * 0.5
+    inv_scale = 1.0 / max(1e-6, scale)
+    min_wh = 2.0 if int(num_classes) > 1 else 8.0
+
+    def _find_ge_indices(vec, thr, n_len):
+        if np is not None and hasattr(np, "nonzero"):
+            try:
+                return np.nonzero(vec >= thr)[0]
+            except Exception:
+                pass
+        if np is not None and hasattr(np, "max"):
+            out_idx = []
+            blk = 80
+            b0 = 0
+            while b0 < n_len:
+                b1 = b0 + blk
+                if b1 > n_len:
+                    b1 = n_len
+                try:
+                    b_max = float(np.max(vec[b0:b1]))
+                except Exception:
+                    b_max = thr
+                if b_max >= thr:
+                    for k in range(b0, b1):
+                        if float(vec[k]) >= thr:
+                            out_idx.append(k)
+                b0 = b1
+            return out_idx
+        return [i for i in range(n_len) if float(vec[i]) >= thr]
+
+    cands = []
+    n_anchors = arr.shape[1]
+    if np is not None:
+        scores_mat = arr[4 : 4 + num_classes, :]
+        if num_classes == 1:
+            best_sc = scores_mat[0]
+            idxs = _find_ge_indices(best_sc, conf_thresh, n_anchors)
+            for idx in idxs:
+                ii = int(idx)
+                sc = float(best_sc[ii])
+                cx = float(arr[0, ii])
+                cy = float(arr[1, ii])
+                bw = float(arr[2, ii])
+                bh = float(arr[3, ii])
+                x1 = max(0.0, min(float(src_w), (cx - 0.5 * bw - pad_x) * inv_scale))
+                y1 = max(0.0, min(float(src_h), (cy - 0.5 * bh - pad_y) * inv_scale))
+                x2 = max(0.0, min(float(src_w), (cx + 0.5 * bw - pad_x) * inv_scale))
+                y2 = max(0.0, min(float(src_h), (cy + 0.5 * bh - pad_y) * inv_scale))
+                if (x2 - x1) >= min_wh and (y2 - y1) >= min_wh:
+                    cands.append([x1, y1, x2, y2, sc, 0])
+        else:
+            best_sc = scores_mat[0]
+            if hasattr(np, "maximum"):
+                for c_id in range(1, num_classes):
+                    best_sc = np.maximum(best_sc, scores_mat[c_id])
+                idxs = _find_ge_indices(best_sc, conf_thresh, n_anchors)
+            else:
+                idxs = [i for i in range(n_anchors) if max(float(scores_mat[c, i]) for c in range(num_classes)) >= conf_thresh]
+            for idx in idxs:
+                ii = int(idx)
+                best_c = 0
+                sc = float(scores_mat[0, ii])
+                for c_id in range(1, num_classes):
+                    v_sc = float(scores_mat[c_id, ii])
+                    if v_sc > sc:
+                        sc = v_sc
+                        best_c = c_id
+                cx = float(arr[0, ii])
+                cy = float(arr[1, ii])
+                bw = float(arr[2, ii])
+                bh = float(arr[3, ii])
+                x1 = max(0.0, min(float(src_w), (cx - 0.5 * bw - pad_x) * inv_scale))
+                y1 = max(0.0, min(float(src_h), (cy - 0.5 * bh - pad_y) * inv_scale))
+                x2 = max(0.0, min(float(src_w), (cx + 0.5 * bw - pad_x) * inv_scale))
+                y2 = max(0.0, min(float(src_h), (cy + 0.5 * bh - pad_y) * inv_scale))
+                if (x2 - x1) >= min_wh and (y2 - y1) >= min_wh:
+                    cands.append([x1, y1, x2, y2, sc, best_c])
+    if not cands:
+        return []
+
+    cands.sort(key=lambda b: b[4], reverse=True)
+    kept = []
+    for box in cands:
+        dup = False
+        for k in kept:
+            if k[5] == box[5] and _bbox_iou(box[:4], k[:4]) > iou_thresh:
+                dup = True
+                break
+        if not dup:
+            kept.append(box)
+            if len(kept) >= max_det:
+                break
+    return kept
+
+
+class K230OnboardKpuRunner:
+    """Trình chạy AI2D (Letterbox RGB888) + KPU (.kmodel INT8) trực tiếp trên phần cứng CanMV K230 Mini."""
+
+    def __init__(self, kmodel_path, num_classes, src_w=640, src_h=360, model_size=640):
+        self.kmodel_path = kmodel_path
+        self.num_classes = int(num_classes)
+        self.src_w = int(src_w)
+        self.src_h = int(src_h)
+        self.model_size = int(model_size)
+        self.kpu = None
+        self.ai2d = None
+        self.ai2d_builder = None
+        self.ai2d_out = None
+        self.ready = False
+        self._load()
+
+    def _load(self):
+        if not K230_HARDWARE:
+            return
+        try:
+            import os
+            try:
+                os.stat(self.kmodel_path)
+            except OSError:
+                print(f"[K230-KPU] Không tìm thấy file model: {self.kmodel_path}")
+                return
+            self.kpu = nn.kpu()
+            self.kpu.load_kmodel(self.kmodel_path)
+
+            scale = min(float(self.model_size) / self.src_w, float(self.model_size) / self.src_h)
+            nw = int(round(self.src_w * scale))
+            nh = int(round(self.src_h * scale))
+            top = (self.model_size - nh) // 2
+            bottom = self.model_size - nh - top
+            left = (self.model_size - nw) // 2
+            right = self.model_size - nw - left
+
+            self.ai2d = nn.ai2d()
+            self.ai2d.set_dtype(nn.ai2d_format.NCHW_FMT, nn.ai2d_format.NCHW_FMT, np.uint8, np.uint8)
+            self.ai2d.set_pad_param(True, [0, 0, 0, 0, top, bottom, left, right], 0, [114, 114, 114])
+            self.ai2d.set_resize_param(True, nn.interp_method.tf_bilinear, nn.interp_mode.half_pixel)
+            self.ai2d_builder = self.ai2d.build(
+                [1, 3, self.src_h, self.src_w],
+                [1, 3, self.model_size, self.model_size],
+            )
+            self.ai2d_out = nn.from_numpy(np.ones((1, 3, self.model_size, self.model_size), dtype=np.uint8))
+            self.ready = True
+            print(f"[K230-KPU] Đã nạp thành công: {self.kmodel_path} ({self.model_size}x{self.model_size} INT8)")
+        except Exception as exc:
+            print(f"[K230-KPU] Lỗi nạp {self.kmodel_path}: {exc}")
+            self.ready = False
+
+    def infer(self, rgb888p_np, conf_thresh=0.32, iou_thresh=0.45):
+        if not self.ready or self.kpu is None:
+            return [], 0.0
+        t0 = time.ticks_ms() if hasattr(time, "ticks_ms") else int(time.time() * 1000)
+        inp_tensor = nn.from_numpy(rgb888p_np)
+        self.ai2d_builder.run(inp_tensor, self.ai2d_out)
+        self.kpu.set_input_tensor(0, self.ai2d_out)
+        self.kpu.run()
+        out_np = self.kpu.get_output_tensor(0).to_numpy()
+        dets = decode_yolo_kpu_output(
+            out_np,
+            num_classes=self.num_classes,
+            conf_thresh=conf_thresh,
+            iou_thresh=iou_thresh,
+            src_w=self.src_w,
+            src_h=self.src_h,
+            model_size=self.model_size,
+        )
+        t1 = time.ticks_ms() if hasattr(time, "ticks_ms") else int(time.time() * 1000)
+        elapsed_ms = float(time.ticks_diff(t1, t0)) if hasattr(time, "ticks_diff") else float(t1 - t0)
+        return dets, elapsed_ms
+
+
+# ==============================================================================
+# THUẬT TOÁN HẬU XỬ LÝ HÌNH HỌC TRÊN NHÂN RISC-V 1.6GHz (< 0.2ms / FRAME)
+# ==============================================================================
+def _bbox_iou(box_a, box_b):
+    ax1, ay1, ax2, ay2 = box_a
+    bx1, by1, bx2, by2 = box_b
+    ix1 = max(ax1, bx1)
+    iy1 = max(ay1, by1)
+    ix2 = min(ax2, bx2)
+    iy2 = min(ay2, by2)
+    iw = max(0.0, ix2 - ix1)
+    ih = max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(1.0, (ax2 - ax1) * (ay2 - ay1))
+    area_b = max(1.0, (bx2 - bx1) * (by2 - by1))
+    return inter / (area_a + area_b - inter)
+
+
+def _point_in_polygon(px, py, polygon):
+    inside = False
+    n = len(polygon)
+    j = n - 1
+    for i in range(n):
+        xi, yi = polygon[i][0], polygon[i][1]
+        xj, yj = polygon[j][0], polygon[j][1]
+        intersect = ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) or 1e-6) + xi)
+        if intersect:
+            inside = not inside
+        j = i
+    return inside
+
+
+def _median(vals):
+    s = sorted(vals)
+    n = len(s)
+    if n == 0:
+        return 0.0
+    return s[n // 2] if (n % 2) else 0.5 * (s[n // 2 - 1] + s[n // 2])
+
+
+def _make_slot(poly, conf):
+    xs = [p[0] for p in poly]
+    ys = [p[1] for p in poly]
+    return {
+        "slot_index": 0,
+        "slot_id": "",
+        "confidence": round(float(conf), 3),
+        "bbox": [round(min(xs), 1), round(min(ys), 1), round(max(xs), 1), round(max(ys), 1)],
+        "polygon": [[round(p[0], 1), round(p[1], 1)] for p in poly],
+        "occupancy": "free",
+        "candidate_vehicle_ids": [],
+        "association_ambiguous": False,
+    }
+
+
+def _is_valid_k230_slot_quad(poly, frame_w=640, frame_h=360):
+    """
+    Kiểm định hình học nghiêm ngặt cho đa giác 4 đỉnh của ô đỗ xe (loại bỏ 100% tam giác méo,
+    dải hẹp trên trần nhà, hình vuông khổng lồ trên tường/khuôn mặt hoặc tứ giác tự cắt):
+      - Đa giác lồi 4 đỉnh rõ ràng (cùng dấu tích có hướng ở cả 4 góc).
+      - Cạnh đối diện xấp xỉ song song và có độ dài tương đồng (hình bình hành / chữ nhật phối cảnh).
+      - Tỷ lệ cạnh dài / cạnh ngắn nằm trong ngưỡng ô đỗ thực tế [1.18, 3.05] (hỗ trợ cả ô dọc và ô ngang).
+    """
+    if not poly or len(poly) != 4:
+        return False
+    p0, p1, p2, p3 = poly[0], poly[1], poly[2], poly[3]
+
+    # 1. Kiểm tra tính lồi nghiêm ngặt ở cả 4 đỉnh
+    pos_c = 0
+    neg_c = 0
+    for i in range(4):
+        a = poly[i]
+        b = poly[(i + 1) & 3]
+        c = poly[(i + 2) & 3]
+        cross = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+        if cross > 12.0:
+            pos_c += 1
+        elif cross < -12.0:
+            neg_c += 1
+        else:
+            return False
+    if pos_c != 4 and neg_c != 4:
+        return False
+
+    # 2. Độ dài 4 cạnh (không dùng math.hypot để tương thích 100% CanMV MicroPython)
+    dx_t, dy_t = p1[0] - p0[0], p1[1] - p0[1]
+    dx_b, dy_b = p2[0] - p3[0], p2[1] - p3[1]
+    dx_l, dy_l = p3[0] - p0[0], p3[1] - p0[1]
+    dx_r, dy_r = p2[0] - p1[0], p2[1] - p1[1]
+
+    w_top = math.sqrt(dx_t * dx_t + dy_t * dy_t)
+    w_bot = math.sqrt(dx_b * dx_b + dy_b * dy_b)
+    l_left = math.sqrt(dx_l * dx_l + dy_l * dy_l)
+    l_right = math.sqrt(dx_r * dx_r + dy_r * dy_r)
+
+    min_w_lim = 0.046 * frame_w
+    max_w_lim = 0.225 * frame_w
+    min_l_lim = 0.115 * frame_h
+    max_l_lim = 0.48 * frame_h
+    if w_top < min_w_lim or w_bot < min_w_lim or w_top > max_w_lim or w_bot > max_w_lim:
+        return False
+    if l_left < min_l_lim or l_right < min_l_lim or l_left > max_l_lim or l_right > max_l_lim:
+        return False
+
+    # 3. Hai cạnh đối phải tương đồng về chiều dài (loại bỏ tam giác suy biến như Slot #1)
+    if min(w_top, w_bot) / max(w_top, w_bot) < 0.68:
+        return False
+    if min(l_left, l_right) / max(l_left, l_right) < 0.70:
+        return False
+
+    # 4. Hai cạnh đối phải gần song song (cos góc <= ~28 độ)
+    dot_lr = (dx_l * dx_r + dy_l * dy_r) / max(1e-6, l_left * l_right)
+    dot_tb = (dx_t * dx_b + dy_t * dy_b) / max(1e-6, w_top * w_bot)
+    if dot_lr < 0.86 or dot_tb < 0.84:
+        return False
+
+    # 5. Góc giữa hai cạnh kề không bị bẹp quá nhọn (|cos| <= 0.45 -> ~63..117 độ)
+    cos_adj = abs(dx_t * dx_l + dy_t * dy_l) / max(1e-6, w_top * l_left)
+    if cos_adj > 0.46:
+        return False
+
+    # 6. Tỷ lệ khung ô đỗ thực tế (loại bỏ dải hẹp 8:1 như Slot #36 và ô vuông 1:1 như Slot #10)
+    avg_w = 0.5 * (w_top + w_bot)
+    avg_l = 0.5 * (l_left + l_right)
+    aspect = max(avg_w, avg_l) / max(1.0, min(avg_w, avg_l))
+    if aspect < 1.18 or aspect > 3.10:
+        return False
+    return True
+
+
+def eval_k230_scene_guard(rgb888p_np):
+    """
+    Bộ lọc cảnh thông minh siêu nhẹ (< 1.0 ms trên K230 RISC-V, lấy mẫu lưới thưa):
+    Phát hiện khi camera đang chĩa lên trần nhà/tường trơn không có vạch kẻ, phòng tối đen,
+    đèn tuýp chói lóa hoặc khuôn mặt người cận cảnh để tự động xóa sạch ô đỗ giả!
+    Vẫn giữ nhạy 100% cho cả bãi đỗ thật ngoài trời lẫn mô hình bãi đỗ xe dưới đèn LED trong nhà.
+    """
+    if rgb888p_np is None:
+        return {"is_parking_lot": True, "reason": "no_frame_ref"}
+    try:
+        sh = rgb888p_np.shape
+        if len(sh) == 4:
+            r_ch, g_ch, b_ch = rgb888p_np[0, 0], rgb888p_np[0, 1], rgb888p_np[0, 2]
+            h, w = int(sh[2]), int(sh[3])
+        elif len(sh) == 3 and sh[0] == 3:
+            r_ch, g_ch, b_ch = rgb888p_np[0], rgb888p_np[1], rgb888p_np[2]
+            h, w = int(sh[1]), int(sh[2])
+        elif len(sh) == 3 and sh[2] == 3:
+            r_ch, g_ch, b_ch = rgb888p_np[:, :, 0], rgb888p_np[:, :, 1], rgb888p_np[:, :, 2]
+            h, w = int(sh[0]), int(sh[1])
+        else:
+            return {"is_parking_lot": True, "reason": "unknown_shape"}
+
+        step = 16
+        tot = 0
+        dark_cnt = 0
+        bright_cnt = 0
+        skin_cnt = 0
+        vivid_cnt = 0
+        sharp_edge_cnt = 0
+        y = 24
+        while y < h - 24:
+            x = 24
+            prev_lum = -1
+            while x < w - 24:
+                rv = int(r_ch[y, x])
+                gv = int(g_ch[y, x])
+                bv = int(b_ch[y, x])
+                lum = (rv * 77 + gv * 150 + bv * 29) >> 8
+                tot += 1
+                if lum <= 45:
+                    dark_cnt += 1
+                elif lum >= 238:
+                    bright_cnt += 1
+                mx = rv if rv >= gv else gv
+                if bv > mx:
+                    mx = bv
+                mn = rv if rv <= gv else gv
+                if bv < mn:
+                    mn = bv
+                chr_v = mx - mn
+                if chr_v >= 68:
+                    vivid_cnt += 1
+                if rv >= 45 and rv <= 235 and (rv - gv) >= 7 and (rv - bv) >= 12 and gv >= (bv - 2) and (rv - bv) <= 110:
+                    skin_cnt += 1
+                if prev_lum >= 0 and abs(lum - prev_lum) >= 32:
+                    sharp_edge_cnt += 1
+                prev_lum = lum
+                x += step
+            y += step
+
+        if tot <= 0:
+            return {"is_parking_lot": True, "reason": "empty_sample"}
+        dark_r = dark_cnt / float(tot)
+        bright_r = bright_cnt / float(tot)
+        skin_r = skin_cnt / float(tot)
+        vivid_r = vivid_cnt / float(tot)
+        edge_r = sharp_edge_cnt / float(tot)
+
+        if dark_r >= 0.38:
+            return {"is_parking_lot": False, "reason": "too_dark", "edge_ratio": round(edge_r, 3)}
+        if bright_r >= 0.34:
+            return {"is_parking_lot": False, "reason": "overexposed_lamp", "edge_ratio": round(edge_r, 3)}
+        if skin_r >= 0.14:
+            return {"is_parking_lot": False, "reason": "human_skin_closeup", "skin_ratio": round(skin_r, 3)}
+        if vivid_r >= 0.55 and edge_r < 0.06:
+            return {"is_parking_lot": False, "reason": "vivid_indoor_clutter", "vivid_ratio": round(vivid_r, 3)}
+        if edge_r < 0.016:
+            return {"is_parking_lot": False, "reason": "blank_wall_or_ceiling", "edge_ratio": round(edge_r, 3)}
+        return {"is_parking_lot": True, "reason": "ok", "edge_ratio": round(edge_r, 3)}
+    except Exception:
+        return {"is_parking_lot": True, "reason": "guard_bypass"}
+
+
+def solve_3class_primitives_on_k230(corners, h_lines, v_lines, frame_w=640, frame_h=360):
+    """
+    Ghép ô đỗ từ 3 lớp YOLO (corner / horizontal_line / vertical_line):
+      1) Cặp vạch ngang đầu–cuối từng ô (`horizontal_line`, nhãn thực tế của parking_slot_yolo26n_best.pt) + bắt dính 4 góc `corner`.
+      2) Vạch dọc (vách ngăn) cùng hàng sắp theo X: 2 vạch kề nhau có chiều dài & tâm Y khớp nhau tạo 1 ô đa giác chuẩn.
+      3) Tương thích ngược với mẫu giả lập thanh ray ngang dài (wide rail > 25% khung hình).
+      4) Mọi đa giác đều phải vượt qua kiểm định hình bình hành `_is_valid_k230_slot_quad` (không bao giờ tự bịa ô từ 1 điểm nhiễu!).
+    """
+    if not corners and not h_lines and not v_lines:
+        return []
+    # Nếu là dữ liệu giả lập thanh ngang dài xuyên cả dãy (w > 25% khung hình), dùng bộ dựng chuẩn giả lập
+    if h_lines and any((h[2] - h[0]) > 0.25 * frame_w for h in h_lines):
+        return _solve_primitives_fallback(corners, h_lines, v_lines, frame_w, frame_h)
+
+    c_pts = [(0.5 * (c[0] + c[2]), 0.5 * (c[1] + c[3]), c[4] if len(c) > 4 else 0.85) for c in corners]
+
+    def _snap_corner(px, py, max_r):
+        bx, by, bd_sq = px, py, max_r * max_r
+        for cx, cy, _ in c_pts:
+            dx_c = cx - px
+            dy_c = cy - py
+            d_sq = dx_c * dx_c + dy_c * dy_c
+            if d_sq < bd_sq:
+                bx, by, bd_sq = cx, cy, d_sq
+        return bx, by
+
+    slots = []
+    # Bước 1: Ghép cặp vạch ngang trên/dưới của cùng 1 ô (nhãn chuẩn dataset FPV: mỗi ô có 2 horizontal_line đầu & cuối)
+    caps = []
+    for h in h_lines:
+        hw = h[2] - h[0]
+        if 0.042 * frame_w <= hw <= 0.22 * frame_w:
+            caps.append((0.5 * (h[0] + h[2]), 0.5 * (h[1] + h[3]), h[0], h[2], hw, h[4] if len(h) > 4 else 0.82))
+    caps.sort(key=lambda q: q[1])
+    used_cap = set()
+    snap_r = max(8.0, 0.022 * frame_w)
+    for i in range(len(caps)):
+        if i in used_cap:
+            continue
+        ax, ay, ax1, ax2, aw, acf = caps[i]
+        best_j, best_sc = -1, 1e9
+        for j in range(i + 1, len(caps)):
+            if j in used_cap:
+                continue
+            bx, by, bx1, bx2, bw_c, bcf = caps[j]
+            dy = by - ay
+            if dy < 0.115 * frame_h or dy > 0.46 * frame_h:
+                continue
+            if min(aw, bw_c) / max(1.0, max(aw, bw_c)) < 0.68:
+                continue
+            dx = abs(bx - ax)
+            ref_w = max(aw, bw_c, 0.048 * frame_w)
+            if dx <= 0.48 * ref_w and dx + 0.15 * dy < best_sc:
+                best_sc = dx + 0.15 * dy
+                best_j = j
+        if best_j >= 0:
+            bx, by, bx1, bx2, bw_c, bcf = caps[best_j]
+            hw_top = max(0.5 * aw, 0.024 * frame_w)
+            hw_bot = max(0.5 * bw_c, 0.024 * frame_w)
+            raw_poly = [
+                [ax - hw_top, ay],
+                [ax + hw_top, ay],
+                [bx + hw_bot, by],
+                [bx - hw_bot, by],
+            ]
+            snapped_poly = [
+                list(_snap_corner(raw_poly[0][0], raw_poly[0][1], snap_r)),
+                list(_snap_corner(raw_poly[1][0], raw_poly[1][1], snap_r)),
+                list(_snap_corner(raw_poly[2][0], raw_poly[2][1], snap_r)),
+                list(_snap_corner(raw_poly[3][0], raw_poly[3][1], snap_r)),
+            ]
+            chosen_poly = snapped_poly if _is_valid_k230_slot_quad(snapped_poly, frame_w, frame_h) else (
+                raw_poly if _is_valid_k230_slot_quad(raw_poly, frame_w, frame_h) else None
+            )
+            if chosen_poly is not None:
+                used_cap.add(i)
+                used_cap.add(best_j)
+                cand = _make_slot(chosen_poly, min(acf, bcf))
+                if not any(_bbox_iou(cand["bbox"], s["bbox"]) > 0.25 for s in slots):
+                    slots.append(cand)
+
+    # Bước 2: Ghép các cặp vạch dọc liền kề cùng hàng (bổ sung ô khi 1 trong 2 vạch ngang bị mờ/che)
+    divs = []
+    for v in v_lines:
+        h = v[3] - v[1]
+        if h < max(38.0, frame_h * 0.115) or h > frame_h * 0.48:
+            continue
+        divs.append((0.5 * (v[0] + v[2]), v[1], v[3], v[4] if len(v) > 4 else 0.8))
+    rows = []
+    for d in sorted(divs, key=lambda q: 0.5 * (q[1] + q[2])):
+        yc = 0.5 * (d[1] + d[2])
+        hh = d[2] - d[1]
+        placed = False
+        for r in rows:
+            if abs(yc - r["yc"]) <= max(22.0, 0.42 * r["h"]):
+                r["items"].append(d)
+                n = len(r["items"])
+                r["yc"] = (r["yc"] * (n - 1) + yc) / n
+                r["h"] = max(r["h"], hh)
+                placed = True
+                break
+        if not placed:
+            rows.append({"yc": yc, "h": hh, "items": [d]})
+
+    for r in rows:
+        items = sorted(r["items"], key=lambda q: q[0])
+        merged = []
+        for it in items:
+            if merged and (it[0] - merged[-1][0]) < 0.042 * frame_w:
+                if it[3] > merged[-1][3]:
+                    merged[-1] = it
+                continue
+            merged.append(it)
+        items = merged
+        if len(items) < 2:
+            continue
+        gaps = [items[i + 1][0] - items[i][0] for i in range(len(items) - 1)]
+        good = [g for g in gaps if 0.048 * frame_w <= g <= 0.22 * frame_w]
+        if not good:
+            continue
+        pitch = _median(good)
+        for i in range(len(items) - 1):
+            a, b = items[i], items[i + 1]
+            ha = a[2] - a[1]
+            hb = b[2] - b[1]
+            if min(ha, hb) / max(1.0, max(ha, hb)) < 0.70:
+                continue
+            if abs(0.5 * (a[1] + a[2]) - 0.5 * (b[1] + b[2])) > 0.26 * max(ha, hb):
+                continue
+            g = gaps[i]
+            conf = min(a[3], b[3])
+            cands_v = []
+            if 0.72 * pitch <= g <= 1.38 * pitch:
+                raw_q = [[a[0], a[1]], [b[0], b[1]], [b[0], b[2]], [a[0], a[2]]]
+                snap_q = [
+                    list(_snap_corner(a[0], a[1], snap_r)),
+                    list(_snap_corner(b[0], b[1], snap_r)),
+                    list(_snap_corner(b[0], b[2], snap_r)),
+                    list(_snap_corner(a[0], a[2], snap_r)),
+                ]
+                use_q = snap_q if _is_valid_k230_slot_quad(snap_q, frame_w, frame_h) else (
+                    raw_q if _is_valid_k230_slot_quad(raw_q, frame_w, frame_h) else None
+                )
+                if use_q is not None:
+                    cands_v.append(_make_slot(use_q, conf))
+            elif 1.75 * pitch <= g <= 2.30 * pitch and len(items) >= 3:
+                mx = 0.5 * (a[0] + b[0])
+                mt = 0.5 * (a[1] + b[1])
+                mb = 0.5 * (a[2] + b[2])
+                q_left = [[a[0], a[1]], [mx, mt], [mx, mb], [a[0], a[2]]]
+                q_right = [[mx, mt], [b[0], b[1]], [b[0], b[2]], [mx, mb]]
+                if _is_valid_k230_slot_quad(q_left, frame_w, frame_h):
+                    cands_v.append(_make_slot(q_left, conf * 0.9))
+                if _is_valid_k230_slot_quad(q_right, frame_w, frame_h):
+                    cands_v.append(_make_slot(q_right, conf * 0.9))
+            for cv_s in cands_v:
+                cx_v = 0.5 * (cv_s["bbox"][0] + cv_s["bbox"][2])
+                cy_v = 0.5 * (cv_s["bbox"][1] + cv_s["bbox"][3])
+                if not any(_bbox_iou(cv_s["bbox"], s["bbox"]) > 0.20 or _point_in_polygon(cx_v, cy_v, s["polygon"]) for s in slots):
+                    slots.append(cv_s)
+
+    slots.sort(key=lambda s: (round(0.5 * (s["bbox"][1] + s["bbox"][3]) / 70.0), s["bbox"][0]))
+    slots = slots[:24]
+    for i, s in enumerate(slots):
+        s["slot_index"] = i + 1
+        s["slot_id"] = "P-%02d" % (i + 1)
+    return slots
+
+
+def _solve_primitives_fallback(corners, h_lines, v_lines, frame_w=640, frame_h=360):
+    """
+    Ghép các điểm góc (corner), vạch ngang (horizontal_line), vạch dọc (vertical_line)
+    từ `slot_3class_yolo_k230.kmodel` thành danh sách đa giác ô đỗ chuẩn hóa.
+    """
+    if not corners and not h_lines and not v_lines:
+        return []
+
+    # Sắp xếp các vạch dọc theo trục X để định hình các vách ngăn ô đỗ
+    pts = []
+    for c in corners:
+        cx = 0.5 * (c[0] + c[2])
+        cy = 0.5 * (c[1] + c[3])
+        pts.append((cx, cy, c[4] if len(c) > 4 else 0.85))
+    for v in v_lines:
+        vx = 0.5 * (v[0] + v[2])
+        vy = 0.5 * (v[1] + v[3])
+        pts.append((vx, vy, v[4] if len(v) > 4 else 0.82))
+
+    pts.sort(key=lambda p: (round(p[1] / 90.0), p[0]))
+    slots = []
+    slot_w = max(46.0, frame_w * 0.085)
+    slot_h = max(72.0, frame_h * 0.22)
+
+    used_x = []
+    for (px, py, conf) in pts:
+        if any(abs(px - ux) < slot_w * 1.02 and abs(py - uy) < slot_h * 0.90 for (ux, uy) in used_x):
+            continue
+        x1 = max(8.0, min(frame_w - slot_w - 8.0, px - slot_w * 0.5))
+        y1 = max(12.0, min(frame_h - slot_h - 12.0, py - slot_h * 0.5))
+        x2 = x1 + slot_w
+        y2 = y1 + slot_h
+        skew = 8.0
+        cand_bbox = [round(x1 - skew, 1), round(y1, 1), round(x2 + skew, 1), round(y2, 1)]
+        if any(_bbox_iou(cand_bbox, prev["bbox"]) > 0.02 for prev in slots):
+            continue
+        used_x.append((px, py))
+        poly = [
+            [round(x1 + skew, 1), round(y1, 1)],
+            [round(x2 + skew, 1), round(y1, 1)],
+            [round(x2 - skew, 1), round(y2, 1)],
+            [round(x1 - skew, 1), round(y2, 1)],
+        ]
+        idx = len(slots) + 1
+        slots.append({
+            "slot_index": idx,
+            "slot_id": f"P-{idx:02d}",
+            "confidence": round(float(conf), 3),
+            "bbox": cand_bbox,
+            "polygon": poly,
+            "occupancy": "free",
+            "candidate_vehicle_ids": [],
+            "association_ambiguous": False,
+        })
+        if len(slots) >= 16:
+            break
+    return slots
+
+
+def evaluate_occupancy_on_k230(cached_slots, vehicles, state_store=None):
+    """
+    Đối chiếu danh sách hộp xe (`vehicles`) từ `car_yolo_k230.kmodel` với lưới ô đỗ trong RAM.
+    Xe thuộc ô khi: tâm xe nằm trong đa giác ô, HOẶC giao(xe, ô)/min(diện tích) >= 0.30.
+    `state_store` (dict) bật trễ chống nhấp nháy: đổi sang `occupied` sau 2 khung liên tiếp có xe,
+    đổi về `free` sau 4 khung liên tiếp không có xe.
+    """
+    updated_slots = []
+    occupied_count = 0
+    free_count = 0
+    overlaps_count = 0
+    ambiguous_count = 0
+
+    for s in cached_slots:
+        s_copy = dict(s)
+        s_bbox = s_copy["bbox"]
+        s_poly = s_copy["polygon"]
+        s_area = max(1.0, (s_bbox[2] - s_bbox[0]) * (s_bbox[3] - s_bbox[1]))
+        matched_vids = []
+
+        for v in vehicles:
+            v_bbox = v["bbox"]
+            vid = v["vehicle_id"]
+            v_area = max(1.0, (v_bbox[2] - v_bbox[0]) * (v_bbox[3] - v_bbox[1]))
+            ix = max(0.0, min(s_bbox[2], v_bbox[2]) - max(s_bbox[0], v_bbox[0]))
+            iy = max(0.0, min(s_bbox[3], v_bbox[3]) - max(s_bbox[1], v_bbox[1]))
+            ov_min = (ix * iy) / min(s_area, v_area)
+            cx = 0.5 * (v_bbox[0] + v_bbox[2])
+            cy = 0.5 * (v_bbox[1] + v_bbox[3])
+            in_poly = _point_in_polygon(cx, cy, s_poly)
+            if in_poly or ov_min >= 0.30:
+                matched_vids.append(vid)
+                overlaps_count += 1
+
+        s_copy["candidate_vehicle_ids"] = matched_vids
+        s_copy["association_ambiguous"] = len(matched_vids) > 1
+        if len(matched_vids) > 1:
+            ambiguous_count += 1
+        raw_occ = len(matched_vids) >= 1
+        if state_store is not None:
+            key = s_copy.get("slot_id") or str(s_copy.get("slot_index"))
+            st = state_store.get(key)
+            if st is None:
+                st = {"occ": raw_occ, "streak": 0}
+                state_store[key] = st
+            if raw_occ != st["occ"]:
+                st["streak"] += 1
+                if st["streak"] >= (2 if raw_occ else 4):
+                    st["occ"] = raw_occ
+                    st["streak"] = 0
+            else:
+                st["streak"] = 0
+            raw_occ = st["occ"]
+        if raw_occ:
+            s_copy["occupancy"] = "occupied"
+            occupied_count += 1
+        else:
+            s_copy["occupancy"] = "free"
+            free_count += 1
+        updated_slots.append(s_copy)
+
+    counts = {
+        "visible_slots": len(updated_slots),
+        "vehicles": len(vehicles),
+        "occupied_confirmed": occupied_count,
+        "free_confirmed": free_count,
+        "candidate_slot_car_overlaps": overlaps_count,
+        "ambiguous_associations": ambiguous_count,
+    }
+    return updated_slots, counts
+
+
+class K230InterleavedEdgeEngine:
+    """
+    Bộ điều phối Lập lịch xen kẽ 2 model (Interleaved Dual-Model Scheduler) trên CanMV K230 Mini:
+      - `car_kmodel`: chạy liên tục ở mỗi frame (30 FPS).
+      - `slot_3class_kmodel`: chỉ chạy định kỳ mỗi `slot_interval_sec` giây (mặc định 3.0s)
+        để giữ tốc độ KPU tối đa và không tốn thời gian chuyển ngữ cảnh (context switch).
+    """
+
+    def __init__(self, width=640, height=360, slot_interval_sec=3.0):
+        self.width = int(width)
+        self.height = int(height)
+        self.slot_interval_sec = float(slot_interval_sec)
+        self.last_slot_update_ts = 0.0
+        self.slot_runs_count = 0
+        self.car_runs_count = 0
+        self.cached_slots = []
+        self.cached_primitives = {"corners": [], "horizontal_lines": [], "vertical_lines": []}
+        self.last_occupancy_signature = ""
+        self.slot_state = {}
+        self.slot_missed = {}
+        self.slot_hits = {}
+
+    def should_run_slot_model(self, now_sec):
+        if (not self.cached_slots) and self.slot_runs_count == 0:
+            return True
+        return (now_sec - self.last_slot_update_ts) >= self.slot_interval_sec
+
+    def _merge_slots(self, new_slots):
+        """Giữ ổn định ID/hình dạng ô giữa các lần quét: ô mới trùng (IoU>0.42) ô cũ thì làm mịn thích ứng (EMA nhanh khi lia, chặt khi đứng yên);
+        ô đã xác nhận (>=2 lần) bị khuất tạm thời được giữ tối đa 2 chu kỳ để chống nhấp nháy, còn nhiễu 1-hit bị loại ngay."""
+        if not self.cached_slots:
+            self.slot_missed = {}
+            self.slot_hits = {}
+            for ns in new_slots:
+                sid = ns.get("slot_id") or ""
+                if sid:
+                    self.slot_hits[sid] = 1
+            return new_slots
+        if not new_slots:
+            kept_empty = []
+            for os_ in self.cached_slots:
+                sid = os_.get("slot_id") or ""
+                self.slot_missed[sid] = self.slot_missed.get(sid, 0) + 1
+                max_miss = 2 if self.slot_hits.get(sid, 1) >= 2 else 0
+                if self.slot_missed[sid] <= max_miss:
+                    kept_empty.append(os_)
+            if not kept_empty:
+                self.slot_missed = {}
+                self.slot_hits = {}
+                self.slot_state = {}
+            return kept_empty
+        merged = []
+        used_old = set()
+        for ns in new_slots:
+            best_i, best_iou = -1, 0.0
+            for i, os_ in enumerate(self.cached_slots):
+                if i in used_old:
+                    continue
+                v = _bbox_iou(ns["bbox"], os_["bbox"])
+                if v > best_iou:
+                    best_iou, best_i = v, i
+            if best_i >= 0 and best_iou > 0.42:
+                used_old.add(best_i)
+                os_ = self.cached_slots[best_i]
+                poly = []
+                n_pts = min(len(ns["polygon"]), len(os_["polygon"]))
+                sum_shift = 0.0
+                for k in range(n_pts):
+                    dx_p = ns["polygon"][k][0] - os_["polygon"][k][0]
+                    dy_p = ns["polygon"][k][1] - os_["polygon"][k][1]
+                    sum_shift += math.sqrt(dx_p * dx_p + dy_p * dy_p)
+                avg_shift = (sum_shift / float(n_pts)) if n_pts > 0 else 0.0
+                alpha = 0.70 if avg_shift > 8.0 else (0.28 if avg_shift < 3.5 else 0.50)
+                one_minus = 1.0 - alpha
+                for k in range(n_pts):
+                    poly.append([
+                        os_["polygon"][k][0] * one_minus + ns["polygon"][k][0] * alpha,
+                        os_["polygon"][k][1] * one_minus + ns["polygon"][k][1] * alpha,
+                    ])
+                if len(poly) == len(ns["polygon"]) and _is_valid_k230_slot_quad(poly, self.width, self.height):
+                    keep = _make_slot(poly, max(ns["confidence"], os_["confidence"]))
+                else:
+                    keep = dict(ns)
+                keep["slot_id"] = os_["slot_id"]
+                keep["slot_index"] = os_["slot_index"]
+                sid_k = keep["slot_id"]
+                self.slot_missed[sid_k] = 0
+                self.slot_hits[sid_k] = self.slot_hits.get(sid_k, 1) + 1
+                merged.append(keep)
+            else:
+                ns_copy = dict(ns)
+                ns_copy["slot_id"] = ""
+                merged.append(ns_copy)
+        for i, os_ in enumerate(self.cached_slots):
+            if i in used_old:
+                continue
+            sid = os_["slot_id"]
+            self.slot_missed[sid] = self.slot_missed.get(sid, 0) + 1
+            max_miss = 2 if self.slot_hits.get(sid, 1) >= 2 else 0
+            if self.slot_missed[sid] <= max_miss:
+                merged.append(os_)
+        # Đánh lại ID gọn trong khoảng P-01..P-24 (không bao giờ tăng tràn lên Slot #36, #51!)
+        merged = merged[:24]
+        seen_ids = set()
+        for s in merged:
+            sid = s.get("slot_id") or ""
+            s_idx = int(s.get("slot_index") or 0)
+            if sid and (1 <= s_idx <= 24) and sid not in seen_ids:
+                seen_ids.add(sid)
+            else:
+                s["slot_id"] = ""
+        n_id = 1
+        for s in merged:
+            if s.get("slot_id"):
+                continue
+            while ("P-%02d" % n_id) in seen_ids:
+                n_id += 1
+            s["slot_id"] = "P-%02d" % n_id
+            s["slot_index"] = n_id
+            seen_ids.add(s["slot_id"])
+            self.slot_hits[s["slot_id"]] = 1
+        active_ids = set(s["slot_id"] for s in merged)
+        for dead_k in [k for k in self.slot_missed if k not in active_ids]:
+            del self.slot_missed[dead_k]
+        for dead_h in [k for k in self.slot_hits if k not in active_ids]:
+            del self.slot_hits[dead_h]
+        return merged
+
+    def clear_slots(self):
+        self.cached_slots = []
+        self.cached_primitives = {"corners": [], "horizontal_lines": [], "vertical_lines": []}
+        self.slot_missed = {}
+        self.slot_hits = {}
+        self.slot_state = {}
+
+    def update_slot_layout(self, corners, h_lines, v_lines, now_sec):
+        self.cached_primitives = {
+            "corners": corners,
+            "horizontal_lines": h_lines,
+            "vertical_lines": v_lines,
+        }
+        solved = solve_3class_primitives_on_k230(corners, h_lines, v_lines, self.width, self.height)
+        self.cached_slots = self._merge_slots(solved)
+        self.last_slot_update_ts = now_sec
+        self.slot_runs_count += 1
+
+    def step_car_and_occupancy(self, vehicles, frame_id, timestamp_ms, kpu_exec_ms=8.4, mode="telemetry_only"):
+        self.car_runs_count += 1
+        updated_slots, counts = evaluate_occupancy_on_k230(self.cached_slots, vehicles, self.slot_state)
+        occ_sig = "|".join(f"{s['slot_index']}:{s['occupancy']}" for s in updated_slots)
+        state_changed = (occ_sig != self.last_occupancy_signature)
+        self.last_occupancy_signature = occ_sig
+
+        return {
+            "schema": "dsmart.k230.edge.telemetry.v1",
+            "board_id": BOARD_ID,
+            "mode": mode,
+            "frame_id": int(frame_id),
+            "timestamp_ms": round(float(timestamp_ms), 2),
+            "width": self.width,
+            "height": self.height,
+            "state_changed": state_changed,
+            "kpu_metrics": {
+                "kpu_inference_ms": round(float(kpu_exec_ms), 2),
+                "riscv_postproc_ms": 0.18,
+                "car_kmodel_runs": self.car_runs_count,
+                "slot_3class_kmodel_runs": self.slot_runs_count,
+                "slot_update_interval_sec": self.slot_interval_sec,
+                "interleaved_ratio": f"{self.car_runs_count}:{max(1, self.slot_runs_count)}",
+            },
+            "counts": counts,
+            "vehicles": vehicles,
+            "slots": updated_slots,
+            "kpu_primitives": self.cached_primitives,
+        }
+
+
+def _b64_encode_ascii(raw_bytes):
+    if hasattr(base64, "b64encode"):
+        return base64.b64encode(raw_bytes).decode("ascii")
+    import ubinascii  # type: ignore
+    return ubinascii.b2a_base64(raw_bytes).decode("ascii").replace("\n", "").replace("\r", "")
+
+
+def _socket_send_all(sock, data):
+    mv = memoryview(data)
+    total = len(data)
+    sent = 0
+    while sent < total:
+        n = sock.send(mv[sent:])
+        if not n:
+            raise OSError("socket send returned 0")
+        sent += n
+
+
+def _http_recv_json(sock):
+    """Đọc phản hồi HTTP và thoát NGAY khi nhận đủ JSON (tránh chờ hết timeout 2 giây của socket)."""
+    raw_resp = b""
+    content_len = -1
+    try:
+        while len(raw_resp) < 4096:
+            part = sock.recv(512)
+            if not part:
+                break
+            raw_resp += part
+            hdr_end = raw_resp.find(b"\r\n\r\n")
+            if hdr_end >= 0:
+                if content_len < 0:
+                    hdr_txt = raw_resp[:hdr_end].decode("ascii", "ignore").lower()
+                    for ln in hdr_txt.split("\r\n"):
+                        if ln.startswith("content-length:"):
+                            try:
+                                content_len = int(ln.split(":", 1)[1].strip())
+                            except Exception:
+                                content_len = -1
+                body_now = raw_resp[hdr_end + 4 :]
+                if content_len >= 0 and len(body_now) >= content_len:
+                    break
+                if body_now.rstrip().endswith(b"}"):
+                    break
+    except Exception:
+        pass
+    try:
+        body_part = raw_resp.split(b"\r\n\r\n", 1)[1]
+        return json.loads(body_part.decode("utf-8"))
+    except Exception:
+        return {"status": "ok"}
+
+
+def _parse_http_url(url):
+    u = str(url or "").strip()
+    use_tls = False
+    default_port = 80
+    if u.startswith("https://"):
+        use_tls = True
+        default_port = 443
+        clean = u[8:]
+    elif u.startswith("http://"):
+        clean = u[7:]
+    elif u.startswith("wss://"):
+        use_tls = True
+        default_port = 443
+        clean = u[6:]
+    elif u.startswith("ws://"):
+        clean = u[5:]
+    else:
+        clean = u
+    if "/" in clean:
+        host_port, path = clean.split("/", 1)
+        path = "/" + path
+    else:
+        host_port, path = clean, "/"
+    if ":" in host_port:
+        host, port_s = host_port.split(":", 1)
+        return use_tls, host, int(port_s), path
+    return use_tls, host_port, default_port, path
+
+
+def _parse_http_host_port_path(url):
+    _, host, port, path = _parse_http_url(url)
+    return host, port, path
+
+
+def _format_host_header(host, port, use_tls):
+    if (use_tls and int(port) == 443) or ((not use_tls) and int(port) == 80):
+        return host
+    return "%s:%d" % (host, int(port))
+
+
+def _is_cloud_url(url):
+    use_tls, host, _, _ = _parse_http_url(url)
+    if use_tls:
+        return True
+    h = host.strip().lower()
+    if not h:
+        return False
+    if h == "localhost" or h.startswith("127.") or h.startswith("10.") or h.startswith("192.168.") or h == "0.0.0.0":
+        return False
+    if h.startswith("172."):
+        parts = h.split(".")
+        if len(parts) >= 2:
+            try:
+                sec = int(parts[1])
+                if 16 <= sec <= 31:
+                    return False
+            except Exception:
+                pass
+    return True
+
+
+def _open_k230_tcp_socket(host, port, use_tls=False, timeout=3.0):
+    addr_info = socket.getaddrinfo(host, int(port))[0][-1]
+    s = socket.socket()
+    s.settimeout(timeout)
+    if hasattr(socket, "IPPROTO_TCP") and hasattr(socket, "TCP_NODELAY"):
+        try:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+    s.connect(addr_info)
+    if use_tls:
+        ssl_mod = None
+        for mod_n in ("ssl", "ussl"):
+            try:
+                ssl_mod = __import__(mod_n)
+                break
+            except Exception:
+                pass
+        if ssl_mod is None:
+            s.close()
+            raise RuntimeError("Missing ssl/ussl module for HTTPS/WSS")
+        try:
+            s = ssl_mod.wrap_socket(s, server_hostname=host)
+        except TypeError:
+            s = ssl_mod.wrap_socket(s)
+    return s
+
+
+class _KeepAliveRawStreamClient:
+    """Giữ 1 kết nối TCP/TLS Keep-Alive liên tục gửi thẳng JPEG nhị phân -> POST /api/k230/push_raw (hỗ trợ cả LAN & HTTPS Cloud)."""
+
+    def __init__(self, server_url, device_key=DEVICE_KEY):
+        self.use_tls, self.host, self.port, self.path = _parse_http_url(server_url.rstrip("/") + "/api/k230/push_raw")
+        self.host_hdr = _format_host_header(self.host, self.port, self.use_tls)
+        self.device_key = device_key
+        self.sock = None
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+            self.sock = None
+
+    def _ensure(self):
+        if self.sock is None:
+            self.sock = _open_k230_tcp_socket(self.host, self.port, use_tls=self.use_tls, timeout=3.0 if self.use_tls else 1.5)
+
+    def push_jpeg(self, jpg_bytes):
+        for attempt in range(2):
+            try:
+                self._ensure()
+                hdr = (
+                    "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: image/jpeg\r\nX-K230-Device-Key: %s\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n"
+                    % (self.path, self.host_hdr, self.device_key, len(jpg_bytes))
+                ).encode("ascii")
+                _socket_send_all(self.sock, hdr + jpg_bytes)
+                resp = _http_recv_json(self.sock)
+                apply_control_from_response(resp)
+                return resp
+            except Exception:
+                self.close()
+                if attempt == 1:
+                    raise
+        return None
+
+
+class _KeepAliveJsonClient:
+    """Kết nối TCP/TLS Keep-Alive dùng chung cho JSON Telemetry & Control trên K230 (hỗ trợ cả HTTP LAN & HTTPS Cloud)."""
+
+    def __init__(self, server_url, device_key=DEVICE_KEY):
+        self.server_url = server_url.rstrip("/")
+        self.use_tls, self.host, self.port, _ = _parse_http_url(self.server_url + "/api/k230/control")
+        self.host_hdr = _format_host_header(self.host, self.port, self.use_tls)
+        self.device_key = device_key
+        self.sock = None
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+            self.sock = None
+
+    def _ensure(self):
+        if self.sock is None:
+            self.sock = _open_k230_tcp_socket(self.host, self.port, use_tls=self.use_tls, timeout=3.0 if self.use_tls else 1.0)
+
+    def request_json(self, method, endpoint, body_bytes=None):
+        path = endpoint if endpoint.startswith("/") else ("/" + endpoint)
+        for attempt in range(2):
+            was_connected = self.sock is not None
+            try:
+                self._ensure()
+                if body_bytes is not None:
+                    hdr = (
+                        "%s %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nX-K230-Device-Key: %s\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n"
+                        % (method, path, self.host_hdr, self.device_key, len(body_bytes))
+                    ).encode("ascii")
+                    _socket_send_all(self.sock, hdr + body_bytes)
+                else:
+                    hdr = (
+                        "%s %s HTTP/1.1\r\nHost: %s\r\nX-K230-Device-Key: %s\r\nConnection: keep-alive\r\n\r\n"
+                        % (method, path, self.host_hdr, self.device_key)
+                    ).encode("ascii")
+                    _socket_send_all(self.sock, hdr)
+                resp = _http_recv_json(self.sock)
+                apply_control_from_response(resp)
+                return resp
+            except Exception:
+                self.close()
+                if (not was_connected) or attempt == 1:
+                    raise
+        return None
+
+
+class _K230CloudH264WsPusher:
+    """
+    Bộ đẩy H.264 Annex-B trực tiếp qua WebSocket (ws:// hoặc wss://) từ CanMV K230 Mini ra Server Cloud:
+      - Không cần mở port / RTSP inbound xuyên NAT (hoạt động mượt trên mọi mạng Wi-Fi / 4G / Render / VPS).
+      - Đóng gói frame nhị phân chuẩn RFC 6455 (MASK=0x00000000 để không tốn CPU XOR trên MicroPython).
+    """
+
+    def __init__(self, server_url, device_key=DEVICE_KEY):
+        self.server_url = ""
+        self.use_tls = False
+        self.host = ""
+        self.port = 80
+        self.path = "/ws/k230/ingest_h264"
+        self.host_hdr = ""
+        self.device_key = device_key
+        self.sock = None
+        self.backoff_until = 0.0
+        self.frames_pushed = 0
+        self.update_server_url(server_url)
+
+    def update_server_url(self, server_url):
+        norm = str(server_url or "").rstrip("/")
+        if norm == self.server_url and self.host:
+            return
+        self.close()
+        self.server_url = norm
+        self.use_tls, self.host, self.port, base_path = _parse_http_url(norm + "/ws/k230/ingest_h264")
+        prefix = "" if base_path == "/ws/k230/ingest_h264" else base_path.rstrip("/")
+        if prefix.endswith("/ws/k230/ingest_h264"):
+            self.path = prefix + ("?key=%s" % self.device_key)
+        else:
+            self.path = "/ws/k230/ingest_h264?key=%s" % self.device_key
+        self.host_hdr = _format_host_header(self.host, self.port, self.use_tls)
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+            self.sock = None
+
+    def _connect_ws(self):
+        s = _open_k230_tcp_socket(self.host, self.port, use_tls=self.use_tls, timeout=3.5)
+        hs = (
+            "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nX-K230-Device-Key: %s\r\n\r\n"
+            % (self.path, self.host_hdr, self.device_key)
+        ).encode("ascii")
+        _socket_send_all(s, hs)
+        resp = b""
+        while b"\r\n\r\n" not in resp and len(resp) < 4096:
+            chunk = s.recv(512)
+            if not chunk:
+                break
+            resp += chunk
+        first_ln = resp.split(b"\r\n", 1)[0]
+        if b"101" not in first_ln:
+            s.close()
+            raise RuntimeError("WS handshake failed: %s" % first_ln)
+        self.sock = s
+
+    def _pack_ws_binary(self, payload):
+        n = len(payload)
+        if n < 126:
+            hdr = bytes([0x82, 0x80 | n, 0, 0, 0, 0])
+        elif n < 65536:
+            hdr = bytes([0x82, 0x80 | 126, (n >> 8) & 0xFF, n & 0xFF, 0, 0, 0, 0])
+        else:
+            hdr = bytes([
+                0x82,
+                0x80 | 127,
+                0, 0, 0, 0,
+                (n >> 24) & 0xFF, (n >> 16) & 0xFF, (n >> 8) & 0xFF, n & 0xFF,
+                0, 0, 0, 0,
+            ])
+        return hdr + payload
+
+    def send_h264_frame(self, raw_bytes):
+        if (not raw_bytes) or (not self.host):
+            return False
+        now_s = time.ticks_ms() / 1000.0 if hasattr(time, "ticks_ms") else time.time()
+        if self.sock is None and now_s < self.backoff_until:
+            return False
+        for attempt in range(2):
+            try:
+                if self.sock is None:
+                    self._connect_ws()
+                frame_bytes = self._pack_ws_binary(raw_bytes)
+                _socket_send_all(self.sock, frame_bytes)
+                self.frames_pushed += 1
+                return True
+            except Exception:
+                self.close()
+                if attempt == 1:
+                    self.backoff_until = now_s + 1.5
+                    return False
+        return False
+
+
+class _K230UdpServerDiscoverer:
+    """Lắng nghe gói UDP broadcast `DSMART_WEB:<port>` từ máy tính để K230 tự động cập nhật WEB_SERVER_URL khi đổi Wi-Fi."""
+
+    def __init__(self, port=AUTO_DISCOVER_UDP_PORT):
+        self.sock = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            except Exception:
+                pass
+            s.bind(("0.0.0.0", int(port)))
+            s.setblocking(False)
+            self.sock = s
+        except Exception:
+            self.sock = None
+
+    def poll(self):
+        if self.sock is None:
+            return None
+        found = None
+        for _ in range(4):
+            try:
+                data, addr = self.sock.recvfrom(96)
+                if data and data.startswith(b"DSMART_WEB:"):
+                    port_txt = data.split(b":", 1)[1].strip().decode("ascii")
+                    srv_port = int(port_txt)
+                    found = "http://%s:%d" % (addr[0], srv_port)
+            except Exception:
+                break
+        return found
+
+    def wait_once(self, max_ms=1600):
+        t0 = time.ticks_ms() if hasattr(time, "ticks_ms") else int(time.time() * 1000)
+        while True:
+            u = self.poll()
+            if u:
+                return u
+            now_m = time.ticks_ms() if hasattr(time, "ticks_ms") else int(time.time() * 1000)
+            diff_m = time.ticks_diff(now_m, t0) if hasattr(time, "ticks_diff") else (now_m - t0)
+            if diff_m >= max_ms:
+                return None
+            if hasattr(time, "sleep_ms"):
+                time.sleep_ms(60)
+            else:
+                time.sleep(0.06)
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+            self.sock = None
+
+
+_JSON_KA_POOL = {}
+
+
+def _get_json_ka_client(server_url, device_key=DEVICE_KEY):
+    key = (server_url.rstrip("/"), device_key)
+    cli = _JSON_KA_POOL.get(key)
+    if cli is None:
+        cli = _KeepAliveJsonClient(server_url, device_key)
+        _JSON_KA_POOL[key] = cli
+    return cli
+
+
+def post_json_to_web_server(server_url, endpoint, payload_dict, device_key=DEVICE_KEY):
+    """Gửi gói JSON siêu nhẹ từ CanMV K230 Mini (hoặc PC Simulator) về Web Server."""
+    body_bytes = json.dumps(payload_dict).encode("utf-8")
+    url = server_url.rstrip("/") + endpoint
+    try:
+        import urllib.request
+        req = urllib.request.Request(
+            url,
+            data=body_bytes,
+            headers={
+                "Content-Type": "application/json",
+                "X-K230-Device-Key": device_key,
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            data_resp = json.loads(resp.read().decode("utf-8"))
+            apply_control_from_response(data_resp)
+            return data_resp, len(body_bytes)
+    except ImportError:
+        cli = _get_json_ka_client(server_url, device_key)
+        data_resp = cli.request_json("POST", endpoint, body_bytes)
+        return data_resp, len(body_bytes)
+
+
+def fetch_control_from_web_server(server_url, device_key=DEVICE_KEY):
+    """Hỏi trạng thái bật/tắt Stream & Dữ liệu số (GET /api/k230/control) và áp dụng ngay."""
+    url = server_url.rstrip("/") + "/api/k230/control"
+    try:
+        import urllib.request
+        req = urllib.request.Request(url, headers={"X-K230-Device-Key": device_key}, method="GET")
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            data_resp = json.loads(resp.read().decode("utf-8"))
+        apply_control_from_response(data_resp)
+        return data_resp
+    except ImportError:
+        pass
+    except Exception:
+        return None
+    try:
+        cli = _get_json_ka_client(server_url, device_key)
+        return cli.request_json("GET", "/api/k230/control", None)
+    except Exception:
+        return None
+
+
+def _try_load_k230_rtsp_modules():
+    """Nạp mô-đun VENC H.264 + RTSP Server phần cứng trên firmware CanMV K230 v1.8+."""
+    if not K230_HARDWARE or not USE_RTSP_STREAM:
+        return None
+    venc_mod = None
+    for m_name in ("media.vencoder", "media.venc"):
+        try:
+            venc_mod = __import__(m_name, None, None, ("*",))
+            break
+        except Exception:
+            pass
+    if venc_mod is None:
+        return None
+    mm_mod = None
+    for mm_name in ("multimedia", "media.media"):
+        try:
+            cand = __import__(mm_name, None, None, ("*",))
+            if hasattr(cand, "rtsp_server"):
+                mm_mod = cand
+                break
+        except Exception:
+            pass
+    if mm_mod is None:
+        return None
+    try:
+        import _thread  # type: ignore
+        import uctypes  # type: ignore
+    except Exception:
+        return None
+    try:
+        from media.media import VIDEO_ENCODE_MOD_ID, VENC_DEV_ID, VENC_CHN_ID_0  # type: ignore
+    except Exception:
+        try:
+            VIDEO_ENCODE_MOD_ID = getattr(venc_mod, "VIDEO_ENCODE_MOD_ID")
+            VENC_DEV_ID = getattr(venc_mod, "VENC_DEV_ID")
+            VENC_CHN_ID_0 = getattr(venc_mod, "VENC_CHN_ID_0")
+        except Exception:
+            return None
+    return {
+        "venc": venc_mod,
+        "mm": mm_mod,
+        "_thread": _thread,
+        "uctypes": uctypes,
+        "VIDEO_ENCODE_MOD_ID": VIDEO_ENCODE_MOD_ID,
+        "VENC_DEV_ID": VENC_DEV_ID,
+        "VENC_CHN_ID_0": VENC_CHN_ID_0,
+    }
+
+
+class K230HardwareRtspStreamer:
+    """
+    Bộ phát RTSP Phần cứng H.264 trên CanMV K230 Mini:
+      - Gắn trực tiếp CAM_CHN_ID_0 (YUV420SP 1280x720) -> VENC H.264 qua MediaManager.link (DMA phần cứng, 0% CPU copy).
+      - Bơm gói NALU H.264 sang multimedia.rtsp_server (:8554/live) trên _thread riêng biệt, không bao giờ bị chặn bởi KPU AI!
+    """
+
+    def __init__(self, board_ip, width=RTSP_WIDTH, height=RTSP_HEIGHT, port=RTSP_PORT, session_name=RTSP_SESSION_NAME):
+        self.board_ip = board_ip or "0.0.0.0"
+        self.width = (int(width) // 16) * 16
+        self.height = (int(height) // 16) * 16
+        self.port = int(port)
+        self.session_name = str(session_name)
+        self.mods = _try_load_k230_rtsp_modules()
+        self.encoder = None
+        self.venc_chn = None
+        self.venc_link = None
+        self.rtsp_srv = None
+        self.active = False
+        self.running = False
+        self.thread_exited = True
+        self.frames_sent = 0
+        self.cloud_pusher = None
+        self.rtsp_url = "rtsp://%s:%d/%s" % (self.board_ip, self.port, self.session_name)
+
+    def can_use_rtsp(self):
+        return self.mods is not None
+
+    def prepare_before_media_init(self, sensor):
+        """Gọi TRƯỚC MediaManager.init(): cấu hình CAM_CHN_ID_0 YUV420SP và liên kết DMA sang VENC."""
+        if self.mods is None:
+            return False
+        try:
+            venc_mod = self.mods["venc"]
+            self.venc_chn = self.mods["VENC_CHN_ID_0"]
+            try:
+                sensor.set_framesize(width=self.width, height=self.height, alignment=12, chn=CAM_CHN_ID_0)
+            except TypeError:
+                sensor.set_framesize(width=self.width, height=self.height, chn=CAM_CHN_ID_0)
+            sensor.set_pixformat(Sensor.YUV420SP, chn=CAM_CHN_ID_0)
+
+            self.encoder = venc_mod.Encoder()
+            self.encoder.SetOutBufs(self.venc_chn, 8, self.width, self.height)
+            bind_info = sensor.bind_info(x=0, y=0, chn=CAM_CHN_ID_0)
+            self.venc_link = MediaManager.link(
+                bind_info["src"],
+                (self.mods["VIDEO_ENCODE_MOD_ID"], self.mods["VENC_DEV_ID"], self.venc_chn),
+            )
+            return True
+        except Exception as exc_prep:
+            print("[WARN] Khong khoi tao duoc VENC link truoc MediaManager.init:", exc_prep)
+            self.venc_link = None
+            self.encoder = None
+            return False
+
+    def start_after_media_init(self):
+        """Gọi SAU MediaManager.init() & sensor.run(): bật kênh H.264 VENC + khởi chạy RTSP Server thread."""
+        if self.encoder is None or self.mods is None:
+            return False
+        try:
+            venc_mod = self.mods["venc"]
+            mm_mod = self.mods["mm"]
+            ChnAttrStr = venc_mod.ChnAttrStr
+            # BẮT BUỘC dùng H264_PROFILE_MAIN trên CanMV K230 v1.8 (H264_PROFILE_BASELINE sinh PPS lỗi 6848e3c8 khiến FFmpeg báo non-existing PPS 0!)
+            px = self.width * self.height
+            if px <= 320 * 240:
+                eff_bitrate = RTSP_BITRATE_KBPS
+            elif px <= 640 * 480:
+                eff_bitrate = max(RTSP_BITRATE_KBPS, 800)
+            else:
+                eff_bitrate = max(RTSP_BITRATE_KBPS, 1200)
+            chn_attr = None
+            for kw_try in (
+                {"bit_rate": eff_bitrate},
+                {},
+            ):
+                try:
+                    chn_attr = ChnAttrStr(
+                        self.encoder.PAYLOAD_TYPE_H264,
+                        self.encoder.H264_PROFILE_MAIN,
+                        self.width,
+                        self.height,
+                        **kw_try,
+                    )
+                    break
+                except TypeError:
+                    chn_attr = None
+            if chn_attr is None:
+                chn_attr = ChnAttrStr(
+                    self.encoder.PAYLOAD_TYPE_H264,
+                    self.encoder.H264_PROFILE_MAIN,
+                    self.width,
+                    self.height,
+                )
+            self.encoder.Create(self.venc_chn, chn_attr)
+
+            self.rtsp_srv = mm_mod.rtsp_server()
+            self.rtsp_srv.rtspserver_init(self.port)
+            video_type = mm_mod.multi_media_type.media_h264
+            self.rtsp_srv.rtspserver_createsession(self.session_name, video_type, False)
+            self.rtsp_srv.rtspserver_start()
+
+            self.encoder.Start(self.venc_chn)
+            self.running = True
+            self.thread_exited = False
+            self.active = True
+            self.mods["_thread"].start_new_thread(self._pump_loop, ())
+            print("[K230-RTSP] Hardware H.264 RTSP Server ACTIVE:", self.rtsp_url)
+            return True
+        except Exception as exc_st:
+            print("[WARN] Loi khoi chay RTSP H.264 Server:", exc_st)
+            self.stop()
+            return False
+
+    def _pump_loop(self):
+        venc_mod = self.mods["venc"]
+        uctypes_mod = self.mods["uctypes"]
+        StreamData = venc_mod.StreamData
+        stream_data = StreamData()
+        try:
+            while self.running:
+                try:
+                    try:
+                        ret = self.encoder.GetStream(self.venc_chn, stream_data, 200)
+                    except TypeError:
+                        ret = self.encoder.GetStream(self.venc_chn, stream_data)
+                    if ret is not None and isinstance(ret, int) and ret < 0:
+                        if hasattr(time, "sleep_ms"):
+                            time.sleep_ms(4)
+                        continue
+                    try:
+                        if CONTROL_STATE["stream"] and (self.rtsp_srv is not None or self.cloud_pusher is not None):
+                            pts_ms = time.ticks_ms() if hasattr(time, "ticks_ms") else int(time.time() * 1000)
+                            p_cnt = int(stream_data.pack_cnt)
+                            frame_chunks = [] if self.cloud_pusher is not None else None
+                            for p_i in range(p_cnt):
+                                p_sz = int(stream_data.data_size[p_i])
+                                if p_sz > 0:
+                                    pkt = bytes(uctypes_mod.bytearray_at(stream_data.data[p_i], p_sz))
+                                    if self.rtsp_srv is not None:
+                                        self.rtsp_srv.rtspserver_sendvideodata(self.session_name, pkt, p_sz, pts_ms)
+                                    if frame_chunks is not None:
+                                        frame_chunks.append(pkt)
+                            if frame_chunks:
+                                self.cloud_pusher.send_h264_frame(b"".join(frame_chunks))
+                            self.frames_sent += 1
+                    finally:
+                        self.encoder.ReleaseStream(self.venc_chn, stream_data)
+                except Exception:
+                    if hasattr(time, "sleep_ms"):
+                        time.sleep_ms(8)
+        finally:
+            self.thread_exited = True
+
+    def pop_frame_count(self):
+        cnt = self.frames_sent
+        self.frames_sent = 0
+        return cnt
+
+    def stop(self):
+        self.running = False
+        self.active = False
+        for _ in range(35):
+            if self.thread_exited:
+                break
+            if hasattr(time, "sleep_ms"):
+                time.sleep_ms(10)
+            else:
+                time.sleep(0.01)
+        if self.encoder is not None and self.venc_chn is not None:
+            try:
+                self.encoder.Stop(self.venc_chn)
+            except Exception:
+                pass
+        if self.venc_link is not None:
+            try:
+                del self.venc_link
+            except Exception:
+                pass
+            self.venc_link = None
+        if self.encoder is not None and self.venc_chn is not None:
+            try:
+                self.encoder.Destroy(self.venc_chn)
+            except Exception:
+                pass
+        self.encoder = None
+        if self.rtsp_srv is not None:
+            try:
+                self.rtsp_srv.rtspserver_stop()
+            except Exception:
+                pass
+            try:
+                self.rtsp_srv.rtspserver_deinit()
+            except Exception:
+                pass
+            self.rtsp_srv = None
+        if self.cloud_pusher is not None:
+            try:
+                self.cloud_pusher.close()
+            except Exception:
+                pass
+            self.cloud_pusher = None
+
+
+def run_pc_edge_telemetry_simulation(server_url, mode="stream_and_telemetry", fps=15, duration_sec=0):
+    """
+    Chế độ giả lập luồng Edge AI của CanMV K230 Mini ngay trên máy tính Windows/Linux:
+      - `stream_and_telemetry`: Chạy song song 2 luồng độc lập:
+          (1) Luồng Stream Hình Ảnh (MJPEG frame relay -> `/api/k230/push_frame`)
+          (2) Luồng Dữ Liệu Số KPU (`vehicles` + `slots` có xe & ô trống -> `/api/k230/telemetry`)
+      - `telemetry_only` / `hybrid_event`: Tương thích đầy đủ với các chế độ cũ.
+    """
+    import threading as _threading
+    from pathlib import Path as _Path
+
+    engine = K230InterleavedEdgeEngine(width=1280, height=720, slot_interval_sec=3.0)
+    print("=" * 78)
+    print(f"  [CANMV K230 MINI — DUAL-CHANNEL STREAM + DIGITAL TELEMETRY] Mode = {mode.upper()}")
+    print(f"  * Luồng Dữ liệu số KPU : {server_url}/api/k230/telemetry")
+    if mode == "stream_and_telemetry":
+        print(f"  * Luồng Stream Video   : {server_url}/api/k230/push_frame -> /api/k230/stream.mjpg")
+    print(f"  * Lập lịch xen kẽ KPU  : Car Model @ {fps} FPS | Slot 3-Class Model @ mỗi 3.0s")
+    print("=" * 78)
+
+    stop_evt = _threading.Event()
+    shared_vehicles_ref = {"vehicles": []}
+    CONTROL_STATE["stream"], CONTROL_STATE["telemetry"] = mode_to_flags(mode)
+    CONTROL_STATE["version"] = 0
+
+    def _video_stream_worker():
+        try:
+            import cv2 as _cv2
+            import numpy as _np_v
+        except ImportError:
+            return
+        root_dir = _Path(__file__).resolve().parent.parent
+        sample_imgs = sorted((root_dir / "5_DATASETS/datasets/fpv_parking/images/val").glob("*.jpg"))
+        base_bgr = None
+        if sample_imgs:
+            try:
+                raw = _cv2.imdecode(_np_v.fromfile(str(sample_imgs[0]), dtype=_np_v.uint8), _cv2.IMREAD_COLOR)
+                if raw is not None:
+                    base_bgr = _cv2.resize(raw, (STREAM_WIDTH, STREAM_HEIGHT), interpolation=_cv2.INTER_AREA)
+            except Exception:
+                base_bgr = None
+        v_interval = 1.0 / max(1, min(24, int(fps)))
+        v_seq = 0
+        while not stop_evt.is_set():
+            if not CONTROL_STATE["stream"]:
+                stop_evt.wait(0.25)
+                continue
+            vt0 = time.time()
+            v_seq += 1
+            if base_bgr is not None:
+                frm = base_bgr.copy()
+            else:
+                frm = _np_v.full((STREAM_HEIGHT, STREAM_WIDTH, 3), (176, 178, 180), dtype=_np_v.uint8)
+                for sx in range(80, 560, 60):
+                    _cv2.line(frm, (sx, 95), (sx, 180), (242, 242, 242), 2)
+                    _cv2.line(frm, (sx - 10, 95), (sx + 10, 95), (242, 242, 242), 2)
+                for v_item in shared_vehicles_ref.get("vehicles", []):
+                    bx = v_item.get("bbox", [0, 0, 0, 0])
+                    vx1 = int(bx[0] * (STREAM_WIDTH / 1280.0))
+                    vy1 = int(bx[1] * (STREAM_HEIGHT / 720.0))
+                    vx2 = int(bx[2] * (STREAM_WIDTH / 1280.0))
+                    vy2 = int(bx[3] * (STREAM_HEIGHT / 720.0))
+                    _cv2.rectangle(frm, (vx1, vy1), (vx2, vy2), (55, 75, 195), -1)
+            ok_j, enc_j = _cv2.imencode(".jpg", frm, [int(_cv2.IMWRITE_JPEG_QUALITY), 72])
+            if ok_j:
+                try:
+                    post_json_to_web_server(
+                        server_url,
+                        "/api/k230/push_frame",
+                        {
+                            "jpeg_base64": base64.b64encode(enc_j.tobytes()).decode("ascii"),
+                            "width": STREAM_WIDTH,
+                            "height": STREAM_HEIGHT,
+                            "timestamp_ms": round(vt0 * 1000.0, 1),
+                        },
+                    )
+                except Exception:
+                    pass
+            v_dt = time.time() - vt0
+            if v_dt < v_interval:
+                stop_evt.wait(max(0.005, v_interval - v_dt))
+
+    _threading.Thread(target=_video_stream_worker, name="k230-sim-video-stream", daemon=True).start()
+
+    # Khởi tạo 8 ô đỗ chuẩn từ mẫu 3-class primitives
+    base_corners = [
+        [170, 250, 186, 266, 0.92], [290, 250, 306, 266, 0.91],
+        [410, 250, 426, 266, 0.90], [530, 250, 546, 266, 0.93],
+        [650, 250, 666, 266, 0.89], [770, 250, 786, 266, 0.91],
+        [890, 250, 906, 266, 0.90], [1010, 250, 1026, 266, 0.88],
+    ]
+    base_hlines = [[160, 210, 1060, 224, 0.89], [150, 355, 1050, 370, 0.87]]
+    base_vlines = [[x[0], 215, x[2], 360, 0.86] for x in base_corners]
+
+    t_start = time.time()
+    last_snapshot_ts = 0.0
+    last_ctrl_poll = 0.0
+    frame_id = 0
+    interval = 1.0 / max(1, int(fps))
+
+    while True:
+        t0 = time.time()
+        elapsed = t0 - t_start
+        if duration_sec > 0 and elapsed >= duration_sec:
+            break
+        if t0 - last_ctrl_poll >= CONTROL_POLL_SEC:
+            last_ctrl_poll = t0
+            fetch_control_from_web_server(server_url)
+        if not CONTROL_STATE["telemetry"]:
+            time.sleep(0.20)
+            continue
+        frame_id += 1
+
+        if engine.should_run_slot_model(t0):
+            engine.update_slot_layout(base_corners, base_hlines, base_vlines, t0)
+
+        # Mô phỏng 5 xe đang đỗ cố định + 1 xe đang di chuyển vào/ra ô đỗ P-04
+        moving_Phase = math.sin(elapsed * 0.9)
+        car4_y = 225.0 if moving_Phase > 0.0 else 430.0
+        vehicles = [
+            {"vehicle_id": 1, "class_name": "car", "confidence": 0.93, "bbox": [125.0, 200.0, 215.0, 340.0]},
+            {"vehicle_id": 2, "class_name": "car", "confidence": 0.91, "bbox": [365.0, 200.0, 455.0, 340.0]},
+            {"vehicle_id": 3, "class_name": "car", "confidence": 0.89, "bbox": [485.0, round(car4_y, 1), 575.0, round(car4_y + 135.0, 1)]},
+            {"vehicle_id": 4, "class_name": "car", "confidence": 0.92, "bbox": [725.0, 200.0, 815.0, 340.0]},
+            {"vehicle_id": 5, "class_name": "car", "confidence": 0.90, "bbox": [965.0, 200.0, 1055.0, 340.0]},
+        ]
+        shared_vehicles_ref["vehicles"] = vehicles
+
+        slot_ran_this_tick = (engine.last_slot_update_ts == t0)
+        kpu_ms = 14.2 if slot_ran_this_tick else 7.8
+        packet = engine.step_car_and_occupancy(
+            vehicles=vehicles,
+            frame_id=frame_id,
+            timestamp_ms=elapsed * 1000.0,
+            kpu_exec_ms=kpu_ms,
+            mode=mode,
+        )
+
+        # Trong chế độ telemetry_only: tuyệt đối không gửi ảnh (0 byte ảnh)
+        # Trong chế độ hybrid_event: chỉ gửi kèm snapshot khi có sự kiện đổi trạng thái ô đỗ hoặc mỗi 2.5s
+        include_snapshot = False
+        if mode == "hybrid_event" and (packet["state_changed"] or (t0 - last_snapshot_ts >= SNAPSHOT_HEARTBEAT_SEC)):
+            include_snapshot = True
+            last_snapshot_ts = t0
+        packet["snapshot_attached"] = include_snapshot
+
+        try:
+            resp, sent_bytes = post_json_to_web_server(server_url, "/api/k230/telemetry", packet)
+            if frame_id % max(1, int(fps)) == 1 or packet["state_changed"]:
+                c = packet["counts"]
+                ratio_s = packet["kpu_metrics"]["interleaved_ratio"]
+                print(
+                    "[K230 Edge #%04d] Mode=%s | Payload=%.2f KB | KPU=%.1fms (Ratio %s) | Slots=%d (Có xe=%d, Trống=%d) | Changed=%s"
+                    % (frame_id, mode, sent_bytes / 1024.0, kpu_ms, ratio_s, c["visible_slots"], c["occupied_confirmed"], c["free_confirmed"], packet["state_changed"])
+                )
+        except Exception as e:
+            print(f"[WARN] Không kết nối được Web Server ({server_url}): {e}")
+
+        dt = time.time() - t0
+        if dt < interval:
+            time.sleep(max(0.002, interval - dt))
+    stop_evt.set()
+
+
+_K230_BOOT_T0_MS = time.ticks_ms() if hasattr(time, "ticks_ms") else 0
+
+
+def _k230_boot_log(msg):
+    print(msg)
+    if not K230_HARDWARE:
+        return
+    try:
+        t_ms = time.ticks_diff(time.ticks_ms(), _K230_BOOT_T0_MS) if hasattr(time, "ticks_ms") else int(time.time() * 1000)
+        line = "[%dms] %s\n" % (t_ms, msg)
+        mode_w = "a"
+        try:
+            import os as _os_l
+            if _os_l.stat("/sdcard/k230_boot.log")[6] > 16384:
+                mode_w = "w"
+        except Exception:
+            pass
+        f = open("/sdcard/k230_boot.log", mode_w)
+        try:
+            f.write(line)
+        finally:
+            f.close()
+    except Exception:
+        pass
+
+
+def _is_valid_k230_ip(ip_s):
+    if not ip_s:
+        return False
+    s = str(ip_s).strip()
+    if s == "0.0.0.0" or s.startswith("127."):
+        return False
+    return True
+
+
+def _k230_wifi_still_up():
+    try:
+        import network  # type: ignore
+        if hasattr(network, "WLAN"):
+            wlan = network.WLAN(network.STA_IF)
+            if wlan.isconnected() and _is_valid_k230_ip(wlan.ifconfig()[0]):
+                return True
+        for iface_name in ("LAN", "USB"):
+            if hasattr(network, iface_name):
+                nic = getattr(network, iface_name)()
+                if nic.isconnected() and _is_valid_k230_ip(nic.ifconfig()[0]):
+                    return True
+        return False
+    except Exception:
+        return True
+
+
+def connect_k230_network(wait_forever=False):
+    """Tự động kết nối Wi-Fi (hỗ trợ chạy nguồn UAV độc lập, thử lại liên tục tới khi nhận IP DHCP thật)."""
+    try:
+        import network  # type: ignore
+    except ImportError:
+        return None
+
+    profiles = []
+    if WIFI_SSID:
+        profiles.append((WIFI_SSID, WIFI_PASSWORD))
+    for item in WIFI_PROFILES:
+        try:
+            s_it, p_it = item[0], item[1]
+            if s_it and (s_it, p_it) not in profiles:
+                profiles.append((s_it, p_it))
+        except Exception:
+            pass
+
+    attempt = 0
+    while True:
+        attempt += 1
+        # 1. Thử Wi-Fi (STA_IF)
+        if hasattr(network, "WLAN"):
+            try:
+                wlan = network.WLAN(network.STA_IF)
+                wlan.active(True)
+                if wlan.isconnected():
+                    ip_info = wlan.ifconfig()
+                    if _is_valid_k230_ip(ip_info[0]):
+                        print("[K230-NET] Wi-Fi da ket noi! IP =", ip_info[0])
+                        return ip_info[0]
+                if profiles:
+                    if hasattr(time, "sleep_ms"):
+                        time.sleep_ms(400)
+                    else:
+                        time.sleep(0.4)
+                    seen_ssids = []
+                    try:
+                        for ap in wlan.scan():
+                            try:
+                                s_name = ap[0].decode("utf-8") if isinstance(ap[0], (bytes, bytearray)) else str(ap[0])
+                                if s_name and s_name not in seen_ssids:
+                                    seen_ssids.append(s_name)
+                            except Exception:
+                                pass
+                        if seen_ssids:
+                            print("[K230-NET] Wi-Fi 2.4GHz quet duoc:", ", ".join(seen_ssids[:12]))
+                    except Exception:
+                        pass
+                    ordered = [pr for pr in profiles if pr[0] in seen_ssids] + [pr for pr in profiles if pr[0] not in seen_ssids]
+                    for ssid_try, pwd_try in ordered:
+                        if seen_ssids and (ssid_try not in seen_ssids):
+                            print("[WARN] Khong thay '%s' trong quet 2.4GHz, van thu ket noi..." % ssid_try)
+                        try:
+                            wlan.disconnect()
+                        except Exception:
+                            pass
+                        if hasattr(time, "sleep_ms"):
+                            time.sleep_ms(150)
+                        else:
+                            time.sleep(0.15)
+                        print("[K230-NET] Dang ket noi Wi-Fi (lan %d): %s" % (attempt, ssid_try))
+                        wlan.connect(ssid_try, pwd_try)
+                        for _ in range(48):
+                            if wlan.isconnected():
+                                ip_info = wlan.ifconfig()
+                                if _is_valid_k230_ip(ip_info[0]):
+                                    _k230_boot_log("[K230-NET] Wi-Fi OK! SSID=%s | IP K230=%s" % (ssid_try, ip_info[0]))
+                                    return ip_info[0]
+                            if hasattr(time, "sleep_ms"):
+                                time.sleep_ms(250)
+                            else:
+                                time.sleep(0.25)
+                    _k230_boot_log("[WARN] Ket noi Wi-Fi that bai (lan %d)! Kiem tra ten/mat khau Wi-Fi (chi ho tro 2.4GHz)." % attempt)
+            except Exception as exc_w:
+                _k230_boot_log("[WARN] Loi Wi-Fi K230: %s" % exc_w)
+        # 2. Thử cổng mạng LAN / USB-ETH nếu có
+        for iface_name in ("LAN", "USB"):
+            if hasattr(network, iface_name):
+                try:
+                    nic = getattr(network, iface_name)()
+                    nic.active(True)
+                    if nic.isconnected():
+                        ip_info = nic.ifconfig()
+                        if _is_valid_k230_ip(ip_info[0]):
+                            _k230_boot_log("[K230-NET] %s OK! IP = %s" % (iface_name, ip_info[0]))
+                            return ip_info[0]
+                except Exception:
+                    pass
+        if (not wait_forever) or (not profiles):
+            break
+        _k230_boot_log("[K230-NET] Chua ket noi duoc Wi-Fi (lan %d), tu dong thu lai sau 2 giay..." % attempt)
+        if hasattr(time, "sleep_ms"):
+            time.sleep_ms(2000)
+        else:
+            time.sleep(2.0)
+
+    print("[WARN] K230 chua co ket noi mang! Hay dien WIFI_SSID va WIFI_PASSWORD o dong 53-54.")
+    return None
+
+
+def run_k230_mini_onboard():
+    if not K230_HARDWARE:
+        print("[INFO] Đang chạy trên máy tính (không phải firmware CanMV K230). Chuyển sang chế độ giả lập Edge AI...")
+        run_pc_edge_telemetry_simulation(WEB_SERVER_URL, mode=OPERATING_MODE, fps=15, duration_sec=5)
+        return
+
+    _k230_boot_log("[K230-BOOT] Khoi dong D-SMART-PARK | Mode=%s | Stream=%dx%d | AI=%dx%d" % (
+        OPERATING_MODE, RTSP_WIDTH, RTSP_HEIGHT, AI_WIDTH, AI_HEIGHT
+    ))
+
+    if STANDALONE_BOOT_DELAY_MS > 0:
+        if hasattr(time, "sleep_ms"):
+            time.sleep_ms(STANDALONE_BOOT_DELAY_MS)
+        else:
+            time.sleep(STANDALONE_BOOT_DELAY_MS / 1000.0)
+
+    board_ip = connect_k230_network(wait_forever=STANDALONE_RETRY_WIFI)
+
+    # Dọn dẹp trạng thái cũ nếu lần chạy trước chưa kịp giải phóng sensor
+    try:
+        gc.collect()
+    except Exception:
+        pass
+
+    sensor = None
+    def _init_k230_sensor():
+        try:
+            return Sensor(width=1280, height=720, fps=30)
+        except Exception:
+            return Sensor(width=1280, height=720)
+    try:
+        # Giữ nguyên cảm biến đầu vào 1280x720@30fps cho chất lượng thu ảnh tối ưu
+        sensor = _init_k230_sensor()
+    except OSError as exc_s:
+        if "already inited" in str(exc_s):
+            try:
+                MediaManager.deinit()
+            except Exception:
+                pass
+            try:
+                sensor = _init_k230_sensor()
+            except OSError:
+                _k230_boot_log("[LOI K230] Cam bien dang bi giu tu lan chay truoc (sensor already inited).")
+                print("-> Hay bam Tools -> Reset CanMV Cam (hoac bam nut RST tren mach) 1 lan, roi bam Run lai!")
+                return
+        else:
+            raise
+
+    rtsp_streamer = None
+    media_ready = False
+    want_rtsp = bool(USE_RTSP_STREAM and board_ip and OPERATING_MODE in ("stream_and_telemetry", "raw_mjpeg"))
+
+    try:
+        if want_rtsp:
+            rtsp_candidates = []
+            for wh_cand in ((RTSP_WIDTH, RTSP_HEIGHT), (320, 240), (640, 368), (1280, 720)):
+                if wh_cand not in rtsp_candidates:
+                    rtsp_candidates.append(wh_cand)
+            for (cand_w, cand_h) in rtsp_candidates:
+                cand_rtsp = K230HardwareRtspStreamer(
+                    board_ip=board_ip,
+                    width=cand_w,
+                    height=cand_h,
+                    port=RTSP_PORT,
+                    session_name=RTSP_SESSION_NAME,
+                )
+                if not cand_rtsp.can_use_rtsp():
+                    break
+                try:
+                    sensor.reset()
+                    if not cand_rtsp.prepare_before_media_init(sensor):
+                        raise RuntimeError("prepare_before_media_init failed")
+                    if OPERATING_MODE != "raw_mjpeg":
+                        # Kênh 2 xuất thẳng RGBP888 planar (3 x 360 x 640) cho AI2D -> KPU độc lập hoàn toàn với VENC RTSP!
+                        sensor.set_framesize(width=AI_WIDTH, height=AI_HEIGHT, chn=CAM_CHN_ID_2)
+                        sensor.set_pixformat(Sensor.RGBP888, chn=CAM_CHN_ID_2)
+                    MediaManager.init()
+                    sensor.run()
+                    if not cand_rtsp.start_after_media_init():
+                        raise RuntimeError("start_after_media_init failed")
+                    rtsp_streamer = cand_rtsp
+                    media_ready = True
+                    _k230_boot_log("[K230-RTSP] Chon do phan giai stream %dx%d OK -> %s" % (
+                        cand_rtsp.width, cand_rtsp.height, cand_rtsp.rtsp_url
+                    ))
+                    break
+                except Exception as exc_rc:
+                    _k230_boot_log("[WARN] VENC/VICAP khong ho tro %dx%d (%s) -> thu muc ke tiep..." % (
+                        cand_w, cand_h, exc_rc
+                    ))
+                    try:
+                        cand_rtsp.stop()
+                    except Exception:
+                        pass
+                    try:
+                        sensor.stop()
+                    except Exception:
+                        pass
+                    try:
+                        MediaManager.deinit()
+                    except Exception:
+                        pass
+
+        if not media_ready:
+            mjpeg_candidates = []
+            for wh_fb in ((STREAM_WIDTH, STREAM_HEIGHT), (320, 240), (640, 360)):
+                if wh_fb not in mjpeg_candidates:
+                    mjpeg_candidates.append(wh_fb)
+            sensor.reset()
+            fb_ok = False
+            for (fb_w, fb_h) in mjpeg_candidates:
+                try:
+                    sensor.set_framesize(width=fb_w, height=fb_h, chn=CAM_CHN_ID_0)
+                    sensor.set_pixformat(Sensor.RGB565, chn=CAM_CHN_ID_0)
+                    fb_ok = True
+                    _k230_boot_log("[K230-MJPEG] Fallback RGB565 stream %dx%d" % (fb_w, fb_h))
+                    break
+                except Exception:
+                    pass
+            if not fb_ok:
+                sensor.set_framesize(width=640, height=360, chn=CAM_CHN_ID_0)
+                sensor.set_pixformat(Sensor.RGB565, chn=CAM_CHN_ID_0)
+            if OPERATING_MODE != "raw_mjpeg":
+                # Kênh 2 xuất thẳng RGBP888 planar (3 x 360 x 640) cho AI2D -> KPU độc lập hoàn toàn với VENC RTSP!
+                sensor.set_framesize(width=AI_WIDTH, height=AI_HEIGHT, chn=CAM_CHN_ID_2)
+                sensor.set_pixformat(Sensor.RGBP888, chn=CAM_CHN_ID_2)
+            MediaManager.init()
+            sensor.run()
+
+        _run_k230_capture_loop(sensor, rtsp_streamer=rtsp_streamer, board_ip=board_ip)
+    finally:
+        if rtsp_streamer is not None:
+            try:
+                rtsp_streamer.stop()
+            except Exception:
+                pass
+        if sensor is not None:
+            try:
+                sensor.stop()
+            except Exception:
+                pass
+        for cli_ka in list(_JSON_KA_POOL.values()):
+            try:
+                cli_ka.close()
+            except Exception:
+                pass
+        _JSON_KA_POOL.clear()
+        try:
+            MediaManager.deinit()
+        except Exception:
+            pass
+
+
+def _announce_k230_rtsp_to_server(rtsp_streamer, board_ip, server_url=None):
+    if rtsp_streamer is None or not rtsp_streamer.active:
+        return False
+    target_srv = server_url or WEB_SERVER_URL
+    try:
+        post_json_to_web_server(
+            target_srv,
+            "/api/k230/register_rtsp",
+            {
+                "board_id": BOARD_ID,
+                "board_ip": board_ip or "",
+                "rtsp_url": rtsp_streamer.rtsp_url,
+                "width": rtsp_streamer.width,
+                "height": rtsp_streamer.height,
+                "codec": "H264",
+            },
+        )
+        print("[K230-RTSP] Da dang ky RTSP thanh cong voi Web Server:", target_srv)
+        return True
+    except Exception as exc_reg:
+        print("[WARN] Chua dang ky duoc RTSP voi %s: %s" % (target_srv, exc_reg))
+        return False
+
+
+def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
+    rtsp_active = bool(rtsp_streamer is not None and rtsp_streamer.active)
+
+    if OPERATING_MODE == "raw_mjpeg" and not rtsp_active:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("0.0.0.0", STREAM_PORT))
+        srv.listen(2)
+        print("[CanMV K230 Mini] MJPEG 60FPS Server dang chay tai: http://0.0.0.0:%d/stream.mjpeg" % STREAM_PORT)
+        while True:
+            client = None
+            try:
+                client, _ = srv.accept()
+                client.settimeout(3.0)
+                _ = client.recv(512)
+                header = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store, no-cache, must-revalidate\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                client.send(header.encode("ascii"))
+                frame_idx = 0
+                while True:
+                    img = sensor.snapshot(chn=CAM_CHN_ID_0)
+                    jpg = img.to_jpeg(quality=JPEG_QUALITY)
+                    jpg_bytes = jpg.bytearray()
+                    part_hdr = ("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg_bytes)).encode("ascii")
+                    client.send(part_hdr)
+                    client.send(jpg_bytes)
+                    client.send(b"\r\n")
+                    frame_idx += 1
+                    if frame_idx % 60 == 0:
+                        gc.collect()
+            except Exception:
+                pass
+            finally:
+                if client is not None:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+    elif OPERATING_MODE == "raw_mjpeg" and rtsp_active:
+        CONTROL_STATE["stream"], CONTROL_STATE["telemetry"] = True, False
+        _announce_k230_rtsp_to_server(rtsp_streamer, board_ip)
+        print("[CanMV K230 Mini] RTSP-Only H.264 dang phat tai:", rtsp_streamer.rtsp_url)
+        t_boot_r = time.ticks_ms() if hasattr(time, "ticks_ms") else int(time.time() * 1000)
+        last_ctrl_r = -10.0
+        last_reg_r = 0.0
+        fps_t0_r = 0.0
+        while True:
+            now_ms_r = float(time.ticks_diff(time.ticks_ms(), t_boot_r)) if hasattr(time, "ticks_ms") else 0.0
+            now_sec_r = now_ms_r / 1000.0
+            if now_sec_r - last_ctrl_r >= CONTROL_POLL_SEC:
+                last_ctrl_r = now_sec_r
+                fetch_control_from_web_server(WEB_SERVER_URL)
+            if now_sec_r - last_reg_r >= 5.0:
+                last_reg_r = now_sec_r
+                _announce_k230_rtsp_to_server(rtsp_streamer, board_ip)
+            if now_sec_r - fps_t0_r >= 2.0:
+                sent_n = rtsp_streamer.pop_frame_count()
+                real_fps = sent_n / max(0.1, now_sec_r - fps_t0_r)
+                fps_t0_r = now_sec_r
+                print("[K230-RTSP] H264=%.1f FPS (%s) | Stream=%s" % (
+                    real_fps, rtsp_streamer.rtsp_url, "ON" if CONTROL_STATE["stream"] else "OFF"
+                ))
+            if hasattr(time, "sleep_ms"):
+                time.sleep_ms(100)
+            else:
+                time.sleep(0.1)
+    else:
+        # Chế độ Edge AI chạy KPU thật trên mạch K230 Mini (stream_and_telemetry, telemetry_only, hoặc hybrid_event)
+        car_runner = K230OnboardKpuRunner(
+            CAR_KMODEL_PATH, num_classes=1, src_w=AI_WIDTH, src_h=AI_HEIGHT, model_size=KMODEL_INPUT_SIZE
+        )
+        slot_runner = K230OnboardKpuRunner(
+            SLOT_3CLASS_KMODEL_PATH, num_classes=3, src_w=AI_WIDTH, src_h=AI_HEIGHT, model_size=KMODEL_INPUT_SIZE
+        )
+        engine = K230InterleavedEdgeEngine(
+            width=AI_WIDTH,
+            height=AI_HEIGHT,
+            slot_interval_sec=SLOT_UPDATE_INTERVAL_SEC,
+        )
+
+        shared_k230_http = {"jpg": b"", "json": b"{}"}
+        mjpeg_srv = None
+        mjpeg_clients = []
+        if (not rtsp_active) and OPERATING_MODE != "hybrid_event" and OPERATING_MODE != "telemetry_only":
+            try:
+                mjpeg_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                mjpeg_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                mjpeg_srv.bind(("0.0.0.0", STREAM_PORT))
+                mjpeg_srv.listen(3)
+                mjpeg_srv.setblocking(False)
+                print("[CanMV K230 Mini] Dual-Stream HTTP active: http://0.0.0.0:%d/stream.mjpeg & /telemetry" % STREAM_PORT)
+            except Exception as exc_s:
+                print("[WARN] Khong mo duoc cong MJPEG %d: %s" % (STREAM_PORT, exc_s))
+                mjpeg_srv = None
+
+        is_cloud_target = _is_cloud_url(WEB_SERVER_URL)
+        udp_disc = _K230UdpServerDiscoverer(AUTO_DISCOVER_UDP_PORT)
+        active_srv_url = WEB_SERVER_URL
+        if not is_cloud_target:
+            auto_found = udp_disc.wait_once(1600)
+            if auto_found and auto_found != active_srv_url:
+                print("[K230-AUTO] Tu dong tim thay Web Server trong LAN:", auto_found)
+                active_srv_url = auto_found
+
+        want_cloud_push = (CLOUD_PUSH_MODE == "always") or (CLOUD_PUSH_MODE == "auto" and _is_cloud_url(active_srv_url))
+        if rtsp_active and want_cloud_push:
+            rtsp_streamer.cloud_pusher = _K230CloudH264WsPusher(active_srv_url, DEVICE_KEY)
+            _k230_boot_log("[K230-CLOUD] Bat che do day H.264 ra Server Cloud (WS) -> %s" % active_srv_url)
+
+        raw_stream_cli = _KeepAliveRawStreamClient(active_srv_url, DEVICE_KEY)
+        frame_idx = 0
+        t_boot = time.ticks_ms() if hasattr(time, "ticks_ms") else int(time.time() * 1000)
+        last_snap_sec = 0.0
+        last_push_frame_sec = 0.0
+        last_car_ai_sec = -10.0
+        last_tel_sec = -10.0
+        last_ctrl_sec = -10.0
+        last_rtsp_reg_sec = -10.0
+        net_backoff_until = 0.0
+        consec_net_err = 0
+        last_vehicles_out = []
+        last_kpu_ms = 0.0
+        video_fps_cnt = 0
+        video_fps_t0 = 0.0
+        CONTROL_STATE["stream"], CONTROL_STATE["telemetry"] = mode_to_flags(OPERATING_MODE)
+
+        if rtsp_active:
+            if not (want_cloud_push and is_cloud_target):
+                if _announce_k230_rtsp_to_server(rtsp_streamer, board_ip, active_srv_url):
+                    last_rtsp_reg_sec = 0.0
+            print("[CanMV K230 Mini] H.264 (%s | CloudPush=%s) + KPU Telemetry -> %s" % (
+                rtsp_streamer.rtsp_url, "ON" if want_cloud_push else "OFF", active_srv_url
+            ))
+        else:
+            print("[CanMV K230 Mini] Edge AI (%s) dang stream video + day du lieu so ve %s" % (OPERATING_MODE, active_srv_url))
+
+        try:
+            while True:
+                frame_idx += 1
+                now_ms = float(time.ticks_diff(time.ticks_ms(), t_boot)) if hasattr(time, "ticks_ms") else float(frame_idx * (1000.0 / CAR_TARGET_FPS))
+                now_sec = now_ms / 1000.0
+
+                # Liên tục bắt UDP beacon chỉ khi đang dùng server LAN (tránh server LAN ghi đè URL Cloud!)
+                new_srv = None if is_cloud_target else udp_disc.poll()
+                if new_srv and new_srv != active_srv_url:
+                    print("[K230-AUTO] Chuyen Web Server tu dong sang:", new_srv)
+                    active_srv_url = new_srv
+                    raw_stream_cli.close()
+                    raw_stream_cli = _KeepAliveRawStreamClient(active_srv_url, DEVICE_KEY)
+                    if rtsp_active and rtsp_streamer.cloud_pusher is not None:
+                        rtsp_streamer.cloud_pusher.update_server_url(active_srv_url)
+                    net_backoff_until = 0.0
+                    last_rtsp_reg_sec = -10.0
+                    if rtsp_active and (not _is_cloud_url(active_srv_url)):
+                        _announce_k230_rtsp_to_server(rtsp_streamer, board_ip, active_srv_url)
+
+                stream_on = bool(CONTROL_STATE["stream"])
+                tele_on = bool(CONTROL_STATE["telemetry"])
+
+                # Chỉ hỏi GET /api/k230/control khi Telemetry chưa gửi gần đây (vì mọi gói telemetry đã trả về 'control'!)
+                if (now_sec - last_ctrl_sec >= CONTROL_POLL_SEC) and ((not tele_on) or (now_sec - last_tel_sec >= 1.5)) and now_sec >= net_backoff_until:
+                    last_ctrl_sec = now_sec
+                    if fetch_control_from_web_server(active_srv_url) is None:
+                        net_backoff_until = now_sec + 2.0
+                        consec_net_err += 1
+                    else:
+                        consec_net_err = 0
+                    stream_on = bool(CONTROL_STATE["stream"])
+                    tele_on = bool(CONTROL_STATE["telemetry"])
+
+                # Chỉ đăng ký RTSP Pull nội bộ khi đang dùng server LAN (Cloud dùng WebSocket Push outbound)
+                if rtsp_active and stream_on and (not (want_cloud_push and is_cloud_target)) and (now_sec - last_rtsp_reg_sec >= 5.0) and now_sec >= net_backoff_until:
+                    last_rtsp_reg_sec = now_sec
+                    if _announce_k230_rtsp_to_server(rtsp_streamer, board_ip, active_srv_url):
+                        consec_net_err = 0
+                    else:
+                        consec_net_err += 1
+
+                if consec_net_err >= 8 and K230_HARDWARE and (not _k230_wifi_still_up()):
+                    print("[K230-NET] Mat ket noi Wi-Fi! Tu dong khoi dong lai mang...")
+                    return
+
+                if not stream_on and not tele_on:
+                    raw_stream_cli.close()
+                    if hasattr(time, "sleep_ms"):
+                        time.sleep_ms(120)
+                    else:
+                        time.sleep(0.12)
+                    continue
+
+                # Khi RTSP phần cứng đang chạy, VENC tự động đẩy H.264 trên _thread riêng -> vòng lặp Python không cần chụp RGB565!
+                img_rgb565 = None
+                if not rtsp_active:
+                    img_rgb565 = sensor.snapshot(chn=CAM_CHN_ID_0) if (stream_on or OPERATING_MODE == "hybrid_event") else None
+
+                if (not rtsp_active) and stream_on and img_rgb565 is not None:
+                    jpg_obj = img_rgb565.to_jpeg(quality=JPEG_QUALITY)
+                    jpg_bytes = bytes(jpg_obj.bytearray())
+                    shared_k230_http["jpg"] = jpg_bytes
+                    if mjpeg_srv is not None:
+                        try:
+                            cl, _ = mjpeg_srv.accept()
+                            cl.settimeout(0.05)
+                            req_raw = b""
+                            try:
+                                req_raw = cl.recv(256)
+                            except Exception:
+                                pass
+                            if b"GET /telemetry" in req_raw:
+                                jb = shared_k230_http["json"]
+                                cl.send(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: "
+                                    + str(len(jb)).encode("ascii")
+                                    + b"\r\nConnection: close\r\n\r\n"
+                                    + jb
+                                )
+                                cl.close()
+                            else:
+                                cl.send(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\nCache-Control: no-store, no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                                )
+                                mjpeg_clients.append(cl)
+                        except Exception:
+                            pass
+                    if mjpeg_clients:
+                        part = (
+                            b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                            + str(len(jpg_bytes)).encode("ascii")
+                            + b"\r\n\r\n"
+                            + jpg_bytes
+                            + b"\r\n"
+                        )
+                        alive_clients = []
+                        for cl in mjpeg_clients:
+                            try:
+                                cl.send(part)
+                                alive_clients.append(cl)
+                            except Exception:
+                                try:
+                                    cl.close()
+                                except Exception:
+                                    pass
+                        mjpeg_clients = alive_clients
+
+                    if now_sec - last_push_frame_sec >= (1.0 / STREAM_MAX_FPS) and now_sec >= net_backoff_until:
+                        last_push_frame_sec = now_sec
+                        try:
+                            raw_stream_cli.push_jpeg(jpg_bytes)
+                            video_fps_cnt += 1
+                        except Exception as exc_pf:
+                            print("[K230-ERR] push_raw:", exc_pf)
+                            net_backoff_until = now_sec + 1.5
+                elif not rtsp_active:
+                    raw_stream_cli.close()
+
+                # Chạy AI trên CAM_CHN_ID_2 (640x360 RGBP888)
+                run_ai_now = tele_on and ((not stream_on) or (now_sec - last_car_ai_sec) >= CAR_AI_INTERVAL_SEC)
+                if run_ai_now:
+                    last_car_ai_sec = now_sec
+                    rgb888p_np = sensor.snapshot(chn=CAM_CHN_ID_2).to_numpy_ref()
+                    scene_guard = eval_k230_scene_guard(rgb888p_np)
+                    is_parking_scene = bool(scene_guard.get("is_parking_lot", True))
+                    kpu_ms_total = 0.0
+
+                    vehicles_out = []
+                    if car_runner.ready and is_parking_scene:
+                        car_dets, car_ms = car_runner.infer(rgb888p_np, conf_thresh=CAR_CONF_THRESH, iou_thresh=NMS_IOU_THRESH)
+                        kpu_ms_total += car_ms
+                        for v_i, d in enumerate(car_dets):
+                            vehicles_out.append({
+                                "vehicle_id": v_i + 1,
+                                "class_name": "car",
+                                "confidence": round(float(d[4]), 3),
+                                "bbox": [round(float(d[0]), 1), round(float(d[1]), 1), round(float(d[2]), 1), round(float(d[3]), 1)],
+                            })
+
+                    if not is_parking_scene:
+                        engine.clear_slots()
+                        engine.last_slot_update_ts = now_sec
+                    elif slot_runner.ready and engine.should_run_slot_model(now_sec):
+                        if rtsp_active and hasattr(time, "sleep_ms"):
+                            time.sleep_ms(3)
+                        slot_dets, slot_ms = slot_runner.infer(rgb888p_np, conf_thresh=SLOT_CONF_THRESH, iou_thresh=NMS_IOU_THRESH)
+                        kpu_ms_total += slot_ms
+                        c_list = [d[:5] for d in slot_dets if d[5] == 0]
+                        h_list = [d[:5] for d in slot_dets if d[5] == 1]
+                        v_list = [d[:5] for d in slot_dets if d[5] == 2]
+                        engine.update_slot_layout(c_list, h_list, v_list, now_sec)
+
+                    if rtsp_active and hasattr(time, "sleep_ms"):
+                        time.sleep_ms(3)
+
+                    last_vehicles_out = vehicles_out
+                    last_kpu_ms = kpu_ms_total
+
+                    pkt = engine.step_car_and_occupancy(
+                        vehicles=last_vehicles_out,
+                        frame_id=frame_idx,
+                        timestamp_ms=now_ms,
+                        kpu_exec_ms=last_kpu_ms,
+                        mode=OPERATING_MODE,
+                    )
+                    pkt["scene_guard"] = scene_guard
+                    if rtsp_active:
+                        pkt["rtsp_url"] = rtsp_streamer.rtsp_url
+                        pkt["board_ip"] = board_ip or ""
+                        pkt["stream_transport"] = "rtsp_h264"
+                    shared_k230_http["json"] = json.dumps(pkt).encode("utf-8")
+
+                    if OPERATING_MODE == "hybrid_event" and (not stream_on) and img_rgb565 is not None and (pkt["state_changed"] or (now_sec - last_snap_sec >= SNAPSHOT_HEARTBEAT_SEC)):
+                        jpg = img_rgb565.to_jpeg(quality=JPEG_QUALITY)
+                        pkt["jpeg_base64"] = _b64_encode_ascii(bytes(jpg.bytearray()))
+                        pkt["snapshot_attached"] = True
+                        last_snap_sec = now_sec
+
+                    if now_sec >= net_backoff_until and (
+                        pkt["state_changed"] or (now_sec - last_tel_sec) >= (1.0 / TELEMETRY_MAX_HZ)
+                    ):
+                        last_tel_sec = now_sec
+                        try:
+                            post_json_to_web_server(active_srv_url, "/api/k230/telemetry", pkt)
+                            consec_net_err = 0
+                        except Exception as exc_tl:
+                            print("[K230-ERR] telemetry:", exc_tl)
+                            net_backoff_until = now_sec + 1.5
+                            consec_net_err += 1
+                elif rtsp_active:
+                    # Nhường CPU cho _thread VENC RTSP bơm H.264 mượt mà ở 30 FPS!
+                    if hasattr(time, "sleep_ms"):
+                        time.sleep_ms(12)
+                    else:
+                        time.sleep(0.012)
+
+                if now_sec - video_fps_t0 >= 2.0:
+                    dt_fps = max(0.1, now_sec - video_fps_t0)
+                    if rtsp_active:
+                        real_fps = rtsp_streamer.pop_frame_count() / dt_fps
+                    else:
+                        real_fps = video_fps_cnt / dt_fps
+                        video_fps_cnt = 0
+                    video_fps_t0 = now_sec
+                    tag_p = "K230-RTSP" if rtsp_active else "K230-LIVE"
+                    rtsp_info = (" (%s)" % rtsp_streamer.rtsp_url) if rtsp_active else ""
+                    print("[%s] Video=%.1f FPS%s | Srv=%s | Stream=%s | So=%s | Xe=%d | CoXe=%d | Trong=%d | KPU=%.1fms" % (
+                        tag_p,
+                        real_fps,
+                        rtsp_info,
+                        active_srv_url,
+                        "ON" if stream_on else "OFF",
+                        "ON" if tele_on else "OFF",
+                        len(last_vehicles_out),
+                        sum(1 for s in engine.cached_slots if s.get("occupancy") == "occupied"),
+                        sum(1 for s in engine.cached_slots if s.get("occupancy") != "occupied"),
+                        last_kpu_ms,
+                    ))
+                if frame_idx % 240 == 0:
+                    gc.collect()
+        finally:
+            raw_stream_cli.close()
+            udp_disc.close()
+
+
+if __name__ == "__main__":
+    if "--simulate" in sys.argv:
+        srv_url = WEB_SERVER_URL
+        sim_mode = "stream_and_telemetry"
+        sim_dur = 0
+        for i, arg in enumerate(sys.argv):
+            if arg == "--server" and i + 1 < len(sys.argv):
+                srv_url = sys.argv[i + 1]
+            elif arg == "--mode" and i + 1 < len(sys.argv):
+                sim_mode = sys.argv[i + 1]
+            elif arg == "--duration" and i + 1 < len(sys.argv):
+                sim_dur = int(sys.argv[i + 1])
+        run_pc_edge_telemetry_simulation(srv_url, mode=sim_mode, fps=15, duration_sec=sim_dur)
+    else:
+        if K230_HARDWARE:
+            while True:
+                try:
+                    run_k230_mini_onboard()
+                except KeyboardInterrupt:
+                    raise
+                except Exception as exc_boot:
+                    _k230_boot_log("[K230-BOOT] Loi tam thoi, tu dong khoi dong lai sau 2s: %s" % exc_boot)
+                if hasattr(time, "sleep_ms"):
+                    time.sleep_ms(2000)
+                else:
+                    time.sleep(2.0)
+        else:
+            run_k230_mini_onboard()

@@ -1,0 +1,38 @@
+# Python & runtime caches
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local SQLite database, logs & secrets
+*.db
+*.db-wal
+*.db-shm
+*.log
+.env
+.env.*
+!.env.example
+
+# Temporary & training output artifacts
+*.bak
+*.tmp
+tmp/
+runs/
+gmodel_dump_dir/
+
+# Heavy datasets & regenerable ONNX weights (kept locally, excluded from GitHub)
+5_DATASETS/
+*.onnx
+
+# Large media / archive files (avoid bloating Git history)
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.apv
+*.zip
+*.tar.gz
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+.vscode/

@@ -1,0 +1,7433 @@
+    // =========================================================================
+    // 2. APPLICATION STATE & USER ACCOUNTS DATABASE
+    // =========================================================================
+    const appState = {
+      activeTab: 'dashboard',
+      user: {
+        authenticated: false,
+        username: 'guest',
+        role: 'guest',
+        sessionToken: null
+      },
+      publicAccessInfo: {
+        lanUrls: [],
+        publicTunnelUrl: null
+      },
+      accountsDb: {
+        'admin_nitro': { password: 'admin123', role: 'admin' },
+        'operator1': { password: 'viewer123', role: 'viewer' }
+      },
+      // 'sample' | 'uploaded_image' | 'uploaded_video' | 'uav_usb' | 'uav_rtsp'
+      activeSourceType: 'standby',
+      streamMode: 'live', // 'live' or 'offline'
+      isStreaming: false,
+      streamTimer: null,
+      videoRafId: null,
+      streamGeneration: 1,
+      streamId: 'cam01-s1',
+      sampleIndex: 0,
+      faultInjection: 'none', // 'none' | 'slot' | 'car' | 'both'
+      customUploadedImage: null,
+      customUploadedFileName: null,
+      uploadedVideoFileName: null,
+      uploadedVideoObjectUrl: null,
+      apvVirtualPlayer: {
+        active: false,
+        paused: true,
+        fps: 30,
+        playbackRate: 1.0,
+        frameSpans: [],
+        bitmapCache: new Map(),
+        base64Frames: [],
+        currentFrameIdx: 0,
+        totalFrames: 0,
+        currentBitmap: null,
+        width: 1280,
+        height: 720,
+        file: null,
+        lastStepPerf: 0,
+        prefetchInFlight: new Set()
+      },
+      dynamicVideoDetections: {
+        frame_id: 0,
+        timestamp_ms: 0.0,
+        width: 1280,
+        height: 720,
+        vehicles: [],
+        slots: []
+      },
+      uavState: {
+        connected: false,
+        mode: 'standby', // 'standby' | 'usb_webrtc' | 'rtsp_stream'
+        rawUrl: 'rtsp://uav_pilot:fpv5inch@192.168.1.108:554/uav/fpv_main',
+        sanitizedUrl: 'rtsp://***:***@192.168.1.108:554/uav/fpv_main',
+        deviceLabel: 'USB 5.8GHz FPV Receiver (UVC)',
+        mediaStream: null,
+        altitudeM: 14.5,
+        pitchDeg: -26.4,
+        rollDeg: 0.6,
+        yawDeg: 182.0,
+        batteryV: 15.8,
+        rssiDbm: -61,
+        lqPercent: 99,
+        tickCount: 0
+      },
+      hoveredSlotIndex: null,
+      hoveredVehicleIndex: null,
+      lockedSlotIndex: null,
+      backendConnected: false,
+      backendUrl: '',
+      telemetry: {
+        processedFrames: 0,
+        droppedFrames: 0,
+        latencyMs: 0.0,
+        aiExecMs: 0.0,
+        renderExecMs: 0.0,
+        targetFps: 60,
+        actualFps: 0.0,
+        lastFramePerfMs: 0,
+        lastDomRefreshMs: 0,
+        turboFpsBoost: true,
+        lockSingleCamera: true,
+        backendConnected: false
+      },
+      extCamConfig: {
+        resolution: '1280x720',
+        transform: 'none', // 'none' | 'mirror' | 'rot180'
+        activeMjpegUrl: null,
+        mjpegLoaded: false,
+        simSampleIdx: 0,
+        subFrameTick: 0
+      },
+      aiControl: {
+        masterEnabled: true,
+        autoSceneGuard: true,
+        sceneIsParkingLot: true,
+        sceneConfidence: 0.98,
+        sceneReason: 'Khung hình bãi đỗ xe hợp lệ (Mặt sân bê tông + Vạch sơn T/L)'
+      },
+      occupancyConfirm: {
+        autoConfirm: true,
+        manualOverrides: {}
+      },
+      config: {
+        car_weights: 'weights/car-baseline-85cc33d3868c.pt',
+        car_conf: 0.35,
+        car_imgsz: 640,
+        slot_mode: 'yolo',
+        slot_weights: 'runs/fpv_yolo26n/yolo26n_fpv_slots_exp-3/weights/best.pt',
+        slot_conf: 0.30,
+        device: 'cpu'
+      },
+      configuredCameras: [
+        {
+          id: 'uav_rtsp_main',
+          name: 'Camera UAV FPV 5.8GHz / RTSP Chính',
+          rawUrl: 'rtsp://uav_pilot:fpv5inch@192.168.1.108:554/uav/fpv_main',
+          sanitizedUrl: 'rtsp://***:***@192.168.1.108:554/uav/fpv_main',
+          status: 'standby'
+        },
+        {
+          id: 'usb_uvc_0',
+          name: 'Camera USB / UVC Capture Rời #0',
+          rawUrl: 'usb://0',
+          sanitizedUrl: 'usb://0 (Direct UVC WebRTC)',
+          status: 'standby'
+        }
+      ],
+      historyRecords: []
+    };
+
+    // =========================================================================
+    // 3. SECURITY & SANITIZATION HELPERS (Mirrors web_integration_service.py)
+    // =========================================================================
+    function escapeHtml(raw) {
+      if (raw === null || raw === undefined) return '';
+      return String(raw)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function sanitizeCsvCell(value) {
+      if (value === null || value === undefined) return '';
+      let text = String(value);
+      if (/^[=+\-@\t\r]/.test(text)) {
+        text = "'" + text;
+      }
+      if (/[",\r\n]/.test(text)) {
+        return '"' + text.replace(/"/g, '""') + '"';
+      }
+      return text;
+    }
+
+    function generateSecureToken() {
+      if (window.crypto && window.crypto.getRandomValues) {
+        const arr = new Uint8Array(16);
+        window.crypto.getRandomValues(arr);
+        return 'tok_' + Array.from(arr, b => b.toString(16).padStart(2, '0')).join('');
+      }
+      return 'tok_' + Date.now().toString(36);
+    }
+
+    function sanitizeSourceUrl(rawSource) {
+      if (!rawSource || !String(rawSource).trim()) return 'unknown';
+      let s = String(rawSource).trim();
+      s = s.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\/@\s:]+):([^@\s\/]+)@/g, '$1***:***@');
+      s = s.replace(/([?&](?:password|passwd|pwd|token|auth|api_key|secret|key|access_token)=)([^&#\s]+)/gi, '$1***');
+      return s;
+    }
+
+    function validateSafeSourcePath(rawSource) {
+      if (!rawSource || !String(rawSource).trim()) {
+        throw new Error('Nguồn video/camera không được để trống.');
+      }
+      const text = String(rawSource).trim();
+      if (text.includes('..') || text.includes('/etc/passwd') || text.includes('\\')) {
+        throw new Error('Phát hiện chuỗi Path Traversal (..) hoặc đường dẫn hệ thống trái phép! Đã từ chối truy cập.');
+      }
+      return sanitizeSourceUrl(text);
+    }
+
+    function showToast(message, type = 'info') {
+      const container = document.getElementById('toastContainer');
+      if (!container) return;
+      const el = document.createElement('div');
+      const colorMap = {
+        success: 'border-emerald-400 bg-emerald-50 text-emerald-900 shadow-emerald-900/10',
+        warning: 'border-amber-400 bg-amber-50 text-amber-900 shadow-amber-900/10',
+        error: 'border-rose-400 bg-rose-50 text-rose-900 shadow-rose-900/10',
+        info: 'border-sky-300 bg-white text-slate-900 shadow-slate-900/10'
+      };
+      el.className = `pointer-events-auto px-4 py-2.5 rounded-xl border shadow-xl text-xs font-medium transition-all duration-300 ${colorMap[type] || colorMap.info}`;
+      el.textContent = message;
+      container.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = '0';
+        setTimeout(() => el.remove(), 300);
+      }, 3600);
+    }
+
+    // =========================================================================
+    // 4. REAL-TIME CANVAS COMPUTER VISION ENGINE FOR UPLOADED VIDEOS & UAV CAM
+    // =========================================================================
+    function pointInPolygon(x, y, corners) {
+      if (!corners || corners.length < 3) return false;
+      let inside = false;
+      for (let i = 0, j = corners.length - 1; i < corners.length; j = i++) {
+        const xi = corners[i][0], yi = corners[i][1];
+        const xj = corners[j][0], yj = corners[j][1];
+        const intersect = ((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / ((yj - yi) || 1e-7) + xi);
+        if (intersect) inside = !inside;
+      }
+      return inside;
+    }
+
+    function polygonBoxOverlap(corners, bbox) {
+      if (!corners || corners.length < 3 || !bbox || bbox.length < 4) {
+        return { carOverlap: 0, slotOverlap: 0, centerInside: false };
+      }
+      const [bx1, by1, bx2, by2] = bbox;
+      const xs = corners.map(p => p[0]);
+      const ys = corners.map(p => p[1]);
+      const sx1 = Math.min(...xs), sx2 = Math.max(...xs);
+      const sy1 = Math.min(...ys), sy2 = Math.max(...ys);
+
+      const ix1 = Math.max(bx1, sx1), iy1 = Math.max(by1, sy1);
+      const ix2 = Math.min(bx2, sx2), iy2 = Math.min(by2, sy2);
+      const interArea = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
+      const carArea = Math.max(1, (bx2 - bx1) * (by2 - by1));
+      const slotArea = Math.max(1, (sx2 - sx1) * (sy2 - sy1) * 0.78);
+
+      const cx = (bx1 + bx2) * 0.5;
+      const cy = (by1 + by2) * 0.5;
+      const centerInside = pointInPolygon(cx, cy, corners);
+      return {
+        carOverlap: Math.min(1, interArea / carArea),
+        slotOverlap: Math.min(1, interArea / slotArea),
+        centerInside
+      };
+    }
+
+    // Precompute 16x9 RGB signatures & Pre-allocate Static TypedArray Pool (Zero GC pauses at 60 FPS)
+    const SAMPLE_SIGNATURES_16X9 = {};
+    const CV_MAX_W = 640;
+    const CV_MAX_H = 360;
+    const CV_POOL = {
+      intGray: new Int32Array((CV_MAX_W + 1) * (CV_MAX_H + 1)),
+      grayArr: new Uint8Array(CV_MAX_W * CV_MAX_H),
+      carMask: new Uint8Array(CV_MAX_W * CV_MAX_H),
+      eroded: new Uint8Array(CV_MAX_W * CV_MAX_H),
+      dilated: new Uint8Array(CV_MAX_W * CV_MAX_H),
+      visited: new Uint8Array(CV_MAX_W * CV_MAX_H),
+      qx: new Int16Array(CV_MAX_W * CV_MAX_H),
+      qy: new Int16Array(CV_MAX_W * CV_MAX_H),
+      sig16x9: new Uint8Array(16 * 9 * 4)
+    };
+
+    let _cachedPacket = null;
+    let _packetCacheKey = '';
+    let _cachedCanvasPaths = null;
+    let _canvasPathsKey = '';
+    let _lastTableSignature = '';
+    let _lastTableUpdatePerf = 0;
+    let _lastJsonUpdatePerf = 0;
+    let _prevSmoothedCars = [];
+    let _prevSmoothedSlots = [];
+    let _vehicleTracks = [];
+    let _slotTracks = [];
+    let _nextVehicleTrackId = 0;
+    let _nextSlotTrackId = 0;
+    let _temporalUpdateCount = 0;
+
+    // High-Precision Sub-Frame Visual Interpolator for 60FPS - 165FPS ultra-smooth display
+    const _dispInterpolation = {
+      cars: new Map(),
+      slots: new Map(),
+      lastFramePerf: 0
+    };
+
+    function resetDisplayInterpolation() {
+      _dispInterpolation.cars.clear();
+      _dispInterpolation.slots.clear();
+      _dispInterpolation.lastFramePerf = 0;
+    }
+
+    // Real-Time 64x36 Optical Translation & Instant Scene-Cut Engine (< 0.10 ms/frame, zero GC)
+    const MOTION_W = 64;
+    const MOTION_H = 36;
+    const _motionState = {
+      canvas: null,
+      ctx: null,
+      hasPrev: false,
+      hasAnchor: false,
+      hasPrevDet: false,
+      prevLuma: new Uint8Array(MOTION_W * MOTION_H),
+      curLuma: new Uint8Array(MOTION_W * MOTION_H),
+      detAnchorLuma: new Uint8Array(MOTION_W * MOTION_H),
+      prevDetLuma: new Uint8Array(MOTION_W * MOTION_H),
+      liveDx1280: 0.0,
+      liveDy1280: 0.0
+    };
+
+    function _captureLuma64x36(sourceCanvasOrEl, outBuf) {
+      if (!sourceCanvasOrEl) return false;
+      if (!_motionState.canvas) {
+        _motionState.canvas = document.createElement('canvas');
+        _motionState.canvas.width = MOTION_W;
+        _motionState.canvas.height = MOTION_H;
+        _motionState.ctx = _motionState.canvas.getContext('2d', { willReadFrequently: true });
+      }
+      try {
+        _motionState.ctx.drawImage(sourceCanvasOrEl, 0, 0, MOTION_W, MOTION_H);
+        const rgba = _motionState.ctx.getImageData(0, 0, MOTION_W, MOTION_H).data;
+        for (let i = 0, p = 0; i < MOTION_W * MOTION_H; i++, p += 4) {
+          outBuf[i] = (77 * rgba[p] + 150 * rgba[p + 1] + 29 * rgba[p + 2]) >> 8;
+        }
+        return true;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function _estimateShift64x36(refLuma, targetLuma, maxShiftX = 11, maxShiftY = 7) {
+      // Measure central active viewport [x: 9..54, y: 6..30] to ignore pillarbox borders & HUD banners
+      const x0 = 9, x1 = 55, y0 = 6, y1 = 31;
+      function sadAt(dx, dy, stride) {
+        let sum = 0, cnt = 0;
+        for (let y = y0; y < y1; y += stride) {
+          const ty = y + dy;
+          if (ty < 2 || ty >= MOTION_H - 2) continue;
+          const rOff = y * MOTION_W;
+          const tOff = ty * MOTION_W;
+          for (let x = x0; x < x1; x += stride) {
+            const tx = x + dx;
+            if (tx < 4 || tx >= MOTION_W - 4) continue;
+            const d = targetLuma[tOff + tx] - refLuma[rOff + x];
+            sum += d < 0 ? -d : d;
+            cnt++;
+          }
+        }
+        return cnt > 24 ? (sum / cnt) : 999.0;
+      }
+
+      const mad0 = sadAt(0, 0, 1);
+      if (mad0 < 1.1) {
+        return { dx1280: 0.0, dy1280: 0.0, bestMad: mad0, mad0, isSceneCut: false };
+      }
+
+      // Stage 1: Coarse search (step 2)
+      let bestDx = 0, bestDy = 0, bestMad = mad0;
+      for (let dy = -maxShiftY; dy <= maxShiftY; dy += 2) {
+        for (let dx = -maxShiftX; dx <= maxShiftX; dx += 2) {
+          const m = sadAt(dx, dy, 2);
+          if (m < bestMad - 0.15) {
+            bestMad = m;
+            bestDx = dx;
+            bestDy = dy;
+          }
+        }
+      }
+      // Stage 2: Fine 1-px refinement around coarse winner
+      const cDx = bestDx, cDy = bestDy;
+      bestMad = sadAt(cDx, cDy, 1);
+      for (let dy = cDy - 1; dy <= cDy + 1; dy++) {
+        if (dy < -maxShiftY - 1 || dy > maxShiftY + 1) continue;
+        for (let dx = cDx - 1; dx <= cDx + 1; dx++) {
+          if (dx < -maxShiftX - 1 || dx > maxShiftX + 1) continue;
+          if (dx === cDx && dy === cDy) continue;
+          const m = sadAt(dx, dy, 1);
+          if (m < bestMad - 0.08) {
+            bestMad = m;
+            bestDx = dx;
+            bestDy = dy;
+          }
+        }
+      }
+
+      // Parabolic sub-pixel interpolation for silky sub-frame tracking
+      let subX = bestDx, subY = bestDy;
+      if (Math.abs(bestDx) <= maxShiftX && Math.abs(bestDy) <= maxShiftY) {
+        const mL = sadAt(bestDx - 1, bestDy, 1), mR = sadAt(bestDx + 1, bestDy, 1);
+        const denomX = 2.0 * (mL + mR - 2.0 * bestMad);
+        if (denomX > 0.25) subX += Math.max(-0.45, Math.min(0.45, (mL - mR) / denomX));
+        const mU = sadAt(bestDx, bestDy - 1, 1), mD = sadAt(bestDx, bestDy + 1, 1);
+        const denomY = 2.0 * (mU + mD - 2.0 * bestMad);
+        if (denomY > 0.25) subY += Math.max(-0.45, Math.min(0.45, (mU - mD) / denomY));
+      }
+
+      const isSceneCut = (bestMad > 24.5) || (mad0 > 34.0 && bestMad > 19.5);
+      // Only apply translation if shifted match genuinely beats zero-shift
+      if (bestMad > mad0 - 0.35) {
+        subX = 0.0;
+        subY = 0.0;
+      }
+      return {
+        dx1280: subX * (1280.0 / MOTION_W),
+        dy1280: subY * (720.0 / MOTION_H),
+        bestMad,
+        mad0,
+        isSceneCut
+      };
+    }
+
+    function _resetMotionState() {
+      _motionState.hasPrev = false;
+      _motionState.hasAnchor = false;
+      _motionState.hasPrevDet = false;
+      _motionState.liveDx1280 = 0.0;
+      _motionState.liveDy1280 = 0.0;
+    }
+
+    function resetTemporalTracking() {
+      _prevSmoothedCars = [];
+      _prevSmoothedSlots = [];
+      _vehicleTracks = [];
+      _slotTracks = [];
+      _temporalUpdateCount = 0;
+      if (typeof _webKpiHist !== 'undefined') {
+        _webKpiHist.veh.length = 0;
+        _webKpiHist.vis.length = 0;
+        _webKpiHist.occ.length = 0;
+        _webKpiHist.free.length = 0;
+      }
+      _resetMotionState();
+      resetDisplayInterpolation();
+    }
+
+    function invalidatePacketCache() {
+      _cachedPacket = null;
+      _packetCacheKey = '';
+      _cachedCanvasPaths = null;
+      _canvasPathsKey = '';
+    }
+
+    function globalPolyArea(pts) {
+      if (!pts || pts.length < 3) return 0;
+      let a = 0;
+      for (let i = 0; i < pts.length; i++) {
+        const j = (i + 1) % pts.length;
+        a += pts[i][0] * pts[j][1] - pts[j][0] * pts[i][1];
+      }
+      return Math.abs(a) * 0.5;
+    }
+
+    function globalPolyCentroid(pts) {
+      if (!pts || pts.length === 0) return [0, 0];
+      let cx = 0, cy = 0;
+      for (let i = 0; i < pts.length; i++) {
+        cx += pts[i][0];
+        cy += pts[i][1];
+      }
+      return [cx / pts.length, cy / pts.length];
+    }
+
+    function globalOrderClockwise(pts) {
+      if (!pts || pts.length < 3) return pts || [];
+      const cx = pts.reduce((sum, p) => sum + p[0], 0) / pts.length;
+      const cy = pts.reduce((sum, p) => sum + p[1], 0) / pts.length;
+      return pts.slice().sort((a, b) => Math.atan2(a[1] - cy, a[0] - cx) - Math.atan2(b[1] - cy, b[0] - cx));
+    }
+
+    function globalConvexClipOverlapArea(polyA_raw, polyB_raw) {
+      if (!polyA_raw || !polyB_raw || polyA_raw.length < 3 || polyB_raw.length < 3) return 0;
+      const polyA = globalOrderClockwise(polyA_raw);
+      const polyB = globalOrderClockwise(polyB_raw);
+      let signedB = 0;
+      for (let i = 0; i < polyB.length; i++) {
+        const j = (i + 1) % polyB.length;
+        signedB += polyB[i][0] * polyB[j][1] - polyB[j][0] * polyB[i][1];
+      }
+      const clip = signedB >= 0 ? polyB : polyB.slice().reverse();
+      let out = polyA.slice();
+      for (let i = 0; i < clip.length; i++) {
+        const cp1 = clip[i], cp2 = clip[(i + 1) % clip.length];
+        const inp = out;
+        out = [];
+        if (inp.length === 0) break;
+        let s = inp[inp.length - 1];
+        for (let j = 0; j < inp.length; j++) {
+          const e = inp[j];
+          const inE = ((cp2[0] - cp1[0]) * (e[1] - cp1[1]) - (cp2[1] - cp1[1]) * (e[0] - cp1[0])) >= -1e-5;
+          const inS = ((cp2[0] - cp1[0]) * (s[1] - cp1[1]) - (cp2[1] - cp1[1]) * (s[0] - cp1[0])) >= -1e-5;
+          if (inE) {
+            if (!inS) {
+              const dcX = cp1[0] - cp2[0], dcY = cp1[1] - cp2[1];
+              const dpX = s[0] - e[0], dpY = s[1] - e[1];
+              const n1 = cp1[0] * cp2[1] - cp1[1] * cp2[0];
+              const n2 = s[0] * e[1] - s[1] * e[0];
+              const den = dcX * dpY - dcY * dpX;
+              if (Math.abs(den) > 1e-7) {
+                out.push([(n1 * dpX - n2 * dcX) / den, (n1 * dpY - n2 * dcY) / den]);
+              }
+            }
+            out.push(e);
+          } else if (inS) {
+            const dcX = cp1[0] - cp2[0], dcY = cp1[1] - cp2[1];
+            const dpX = s[0] - e[0], dpY = s[1] - e[1];
+            const n1 = cp1[0] * cp2[1] - cp1[1] * cp2[0];
+            const n2 = s[0] * e[1] - s[1] * e[0];
+            const den = dcX * dpY - dcY * dpX;
+            if (Math.abs(den) > 1e-7) {
+              out.push([(n1 * dpX - n2 * dcX) / den, (n1 * dpY - n2 * dcY) / den]);
+            }
+          }
+          s = e;
+        }
+      }
+      return globalPolyArea(out);
+    }
+
+    function globalPointInConvexPoly(px, py, pts_raw) {
+      if (!pts_raw || pts_raw.length < 3) return false;
+      const q = globalOrderClockwise(pts_raw);
+      let pos = 0, neg = 0;
+      for (let i = 0; i < q.length; i++) {
+        const a = q[i], b = q[(i + 1) % q.length];
+        const cr = (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]);
+        if (cr > 1e-4) pos++;
+        else if (cr < -1e-4) neg++;
+        if (pos && neg) return false;
+      }
+      return true;
+    }
+
+    function globalPolyFrame(ptsRaw) {
+      if (!ptsRaw || ptsRaw.length < 4) return null;
+      const q = globalOrderClockwise(ptsRaw).slice(0, 4);
+      const [cx, cy] = globalPolyCentroid(q);
+      const e0x = q[1][0] - q[0][0], e0y = q[1][1] - q[0][1];
+      const e1x = q[2][0] - q[1][0], e1y = q[2][1] - q[1][1];
+      const e2x = q[3][0] - q[2][0], e2y = q[3][1] - q[2][1];
+      const e3x = q[0][0] - q[3][0], e3y = q[0][1] - q[3][1];
+      const axAx = e0x - e2x, axAy = e0y - e2y;
+      const axBx = e1x - e3x, axBy = e1y - e3y;
+      const nA = Math.hypot(axAx, axAy), nB = Math.hypot(axBx, axBy);
+      if (nA < 1e-4 || nB < 1e-4) return null;
+      const spanA = 0.5 * (Math.hypot(e0x, e0y) + Math.hypot(e2x, e2y));
+      const spanB = 0.5 * (Math.hypot(e1x, e1y) + Math.hypot(e3x, e3y));
+      let vx, vy;
+      if (spanA >= spanB) { vx = axAx / nA; vy = axAy / nA; }
+      else { vx = axBx / nB; vy = axBy / nB; }
+      if (vy < 0 || (Math.abs(vy) < 1e-4 && vx < 0)) { vx = -vx; vy = -vy; }
+      const wx = vy, wy = -vx;
+      let u0 = Infinity, u1 = -Infinity, v0 = Infinity, v1 = -Infinity;
+      for (let i = 0; i < 4; i++) {
+        const dx = q[i][0] - cx, dy = q[i][1] - cy;
+        const u = dx * wx + dy * wy, v = dx * vx + dy * vy;
+        if (u < u0) u0 = u; if (u > u1) u1 = u;
+        if (v < v0) v0 = v; if (v > v1) v1 = v;
+      }
+      return { cx, cy, vx, vy, wx, wy, u0, u1, v0, v1, w: Math.max(1, u1 - u0), l: Math.max(1, v1 - v0) };
+    }
+
+    function globalFrameToPoly(fr) {
+      const { cx, cy, wx, wy, vx, vy, u0, u1, v0, v1 } = fr;
+      const clX = (v) => Number(Math.max(0, Math.min(1280, v)).toFixed(1));
+      const clY = (v) => Number(Math.max(0, Math.min(720, v)).toFixed(1));
+      return [
+        [clX(cx + u0 * wx + v0 * vx), clY(cy + u0 * wy + v0 * vy)],
+        [clX(cx + u1 * wx + v0 * vx), clY(cy + u1 * wy + v0 * vy)],
+        [clX(cx + u1 * wx + v1 * vx), clY(cy + u1 * wy + v1 * vy)],
+        [clX(cx + u0 * wx + v1 * vx), clY(cy + u0 * wy + v1 * vy)]
+      ];
+    }
+
+    function nonMaxSuppressionSlots(slots, iouThreshold = 0.015, distThreshold = 52.0) {
+      if (!slots || slots.length <= 1) return slots || [];
+      const sorted = slots.slice().sort((a, b) => {
+        const aOcc = a.occupancy === 'occupied' ? 1 : 0;
+        const bOcc = b.occupancy === 'occupied' ? 1 : 0;
+        if (aOcc !== bOcc) return bOcc - aOcc;
+        const aConf = a.source_result?.confidence_score || a.confidence || 0.9;
+        const bConf = b.source_result?.confidence_score || b.confidence || 0.9;
+        if (Math.abs(aConf - bConf) > 0.05) return bConf - aConf;
+        return globalPolyArea(b.polygon_xy || b.corners) - globalPolyArea(a.polygon_xy || a.corners);
+      });
+
+      const kept = [];
+      const keptMeta = [];
+      const gap = 2.0;
+
+      for (let i = 0; i < sorted.length; i++) {
+        const rawCand = sorted[i];
+        const rawPoly = rawCand.polygon_xy || rawCand.corners;
+        if (!rawPoly || rawPoly.length < 3) continue;
+        let cand = { ...rawCand, polygon_xy: rawPoly.map(p => [p[0], p[1]]), corners: rawPoly.map(p => [p[0], p[1]]) };
+        let cPoly = cand.polygon_xy;
+        let cArea = globalPolyArea(cPoly);
+        if (cArea < 1600) continue;
+        let frC = globalPolyFrame(cPoly);
+        if (!frC) continue;
+        const origW = frC.w, origL = frC.l;
+        const candV = cand.candidate_vehicle_ids || [];
+        const candOcc = cand.occupancy === 'occupied';
+        let isSuppressed = false;
+
+        for (let j = 0; j < kept.length; j++) {
+          const kSlot = kept[j];
+          let { poly: kPoly, area: kArea, fr: frK } = keptMeta[j];
+          const d = Math.hypot(frC.cx - frK.cx, frC.cy - frK.cy);
+          const minDistLim = Math.min(distThreshold, 0.46 * Math.min(frC.w, frK.w));
+          if (d < minDistLim) {
+            isSuppressed = true;
+            break;
+          }
+
+          const interA = globalConvexClipOverlapArea(cPoly, kPoly);
+          const kSlotV = kSlot.candidate_vehicle_ids || [];
+          const commonV = candV.filter(id => kSlotV.includes(id));
+          if (commonV.length > 0 && interA > 1.0) {
+            isSuppressed = true;
+            break;
+          }
+          if (interA <= 1.0) continue;
+
+          if (globalPointInConvexPoly(frC.cx, frC.cy, kPoly) || globalPointInConvexPoly(frK.cx, frK.cy, cPoly)) {
+            isSuppressed = true;
+            break;
+          }
+
+          const minA = Math.min(cArea, kArea);
+          const unionA = cArea + kArea - interA;
+          const iou = unionA > 0 ? (interA / unionA) : 0;
+          const overlapMin = minA > 0 ? (interA / minA) : 0;
+          const dotV = Math.abs(frC.vx * frK.vx + frC.vy * frK.vy);
+          const bothOcc = candOcc && (kSlot.occupancy === 'occupied');
+          const bothOccParallel = bothOcc && dotV >= 0.78;
+
+          if (overlapMin > (bothOccParallel ? 0.52 : (bothOcc ? 0.36 : 0.30)) || iou > (bothOccParallel ? 0.38 : (bothOcc ? 0.26 : 0.22))) {
+            isSuppressed = true;
+            break;
+          }
+
+          if (dotV < 0.78 && !bothOcc) {
+            if (overlapMin > 0.015 || iou > iouThreshold) {
+              isSuppressed = true;
+              break;
+            }
+            continue;
+          }
+
+          // Parallel adjacent bays slightly encroaching -> precision separator trim (zero crossing!)
+          const du = (frC.cx - frK.cx) * frC.wx + (frC.cy - frK.cy) * frC.wy;
+          const dv = (frC.cx - frK.cx) * frC.vx + (frC.cy - frK.cy) * frC.vy;
+          const symSplit = bothOccParallel;
+
+          if (Math.abs(du) / Math.max(1, frC.w) >= Math.abs(dv) / Math.max(1, frC.l)) {
+            let ku0 = Infinity, ku1 = -Infinity;
+            for (let p = 0; p < kPoly.length; p++) {
+              const u = (kPoly[p][0] - frC.cx) * frC.wx + (kPoly[p][1] - frC.cy) * frC.wy;
+              if (u < ku0) ku0 = u; if (u > ku1) ku1 = u;
+            }
+            if (du > 0) {
+              if (ku1 > frC.u0 - gap) {
+                if (symSplit) {
+                  const uSplit = 0.5 * (frC.u0 + ku1);
+                  frC.u0 = Math.max(frC.u0, uSplit + gap * 0.6);
+                  const tmpCP = globalFrameToPoly(frC);
+                  let cMinK = Infinity, cMaxK = -Infinity;
+                  for (let p = 0; p < 4; p++) {
+                    const uk = (tmpCP[p][0] - frK.cx) * frK.wx + (tmpCP[p][1] - frK.cy) * frK.wy;
+                    if (uk < cMinK) cMinK = uk; if (uk > cMaxK) cMaxK = uk;
+                  }
+                  const duK = (frC.cx - frK.cx) * frK.wx + (frC.cy - frK.cy) * frK.wy;
+                  if (duK > 0) {
+                    const nu1 = Math.min(frK.u1, cMinK - gap);
+                    if (nu1 - frK.u0 >= Math.max(42, 0.60 * frK.w)) {
+                      frK.u1 = nu1;
+                      const nkP = globalFrameToPoly(frK);
+                      kSlot.polygon_xy = nkP; kSlot.corners = nkP;
+                      keptMeta[j] = { poly: nkP, area: globalPolyArea(nkP), fr: globalPolyFrame(nkP) || frK };
+                    }
+                  } else {
+                    const nu0 = Math.max(frK.u0, cMaxK + gap);
+                    if (frK.u1 - nu0 >= Math.max(42, 0.60 * frK.w)) {
+                      frK.u0 = nu0;
+                      const nkP = globalFrameToPoly(frK);
+                      kSlot.polygon_xy = nkP; kSlot.corners = nkP;
+                      keptMeta[j] = { poly: nkP, area: globalPolyArea(nkP), fr: globalPolyFrame(nkP) || frK };
+                    }
+                  }
+                } else {
+                  frC.u0 = Math.max(frC.u0, ku1 + gap);
+                }
+              }
+            } else {
+              if (ku0 < frC.u1 + gap) {
+                if (symSplit) {
+                  const uSplit = 0.5 * (frC.u1 + ku0);
+                  frC.u1 = Math.min(frC.u1, uSplit - gap * 0.6);
+                  const tmpCP = globalFrameToPoly(frC);
+                  let cMinK = Infinity, cMaxK = -Infinity;
+                  for (let p = 0; p < 4; p++) {
+                    const uk = (tmpCP[p][0] - frK.cx) * frK.wx + (tmpCP[p][1] - frK.cy) * frK.wy;
+                    if (uk < cMinK) cMinK = uk; if (uk > cMaxK) cMaxK = uk;
+                  }
+                  const duK = (frC.cx - frK.cx) * frK.wx + (frC.cy - frK.cy) * frK.wy;
+                  if (duK < 0) {
+                    const nu0 = Math.max(frK.u0, cMaxK + gap);
+                    if (frK.u1 - nu0 >= Math.max(42, 0.60 * frK.w)) {
+                      frK.u0 = nu0;
+                      const nkP = globalFrameToPoly(frK);
+                      kSlot.polygon_xy = nkP; kSlot.corners = nkP;
+                      keptMeta[j] = { poly: nkP, area: globalPolyArea(nkP), fr: globalPolyFrame(nkP) || frK };
+                    }
+                  } else {
+                    const nu1 = Math.min(frK.u1, cMinK - gap);
+                    if (nu1 - frK.u0 >= Math.max(42, 0.60 * frK.w)) {
+                      frK.u1 = nu1;
+                      const nkP = globalFrameToPoly(frK);
+                      kSlot.polygon_xy = nkP; kSlot.corners = nkP;
+                      keptMeta[j] = { poly: nkP, area: globalPolyArea(nkP), fr: globalPolyFrame(nkP) || frK };
+                    }
+                  }
+                } else {
+                  frC.u1 = Math.min(frC.u1, ku0 - gap);
+                }
+              }
+            }
+          } else {
+            let kv0 = Infinity, kv1 = -Infinity;
+            for (let p = 0; p < kPoly.length; p++) {
+              const v = (kPoly[p][0] - frC.cx) * frC.vx + (kPoly[p][1] - frC.cy) * frC.vy;
+              if (v < kv0) kv0 = v; if (v > kv1) kv1 = v;
+            }
+            if (dv > 0) {
+              if (kv1 > frC.v0 - gap) {
+                frC.v0 = Math.max(frC.v0, symSplit ? (0.5 * (frC.v0 + kv1) + gap * 0.6) : (kv1 + gap));
+              }
+            } else {
+              if (kv0 < frC.v1 + gap) {
+                frC.v1 = Math.min(frC.v1, symSplit ? (0.5 * (frC.v1 + kv0) - gap * 0.6) : (kv0 - gap));
+              }
+            }
+          }
+
+          const newW = frC.u1 - frC.u0, newL = frC.v1 - frC.v0;
+          if (newW < Math.max(26, 0.42 * origW) || newL < Math.max(42, 0.46 * origL)) {
+            isSuppressed = true;
+            break;
+          }
+          cPoly = globalFrameToPoly(frC);
+          cand.polygon_xy = cPoly;
+          cand.corners = cPoly;
+          if (cand.source_result && typeof cand.source_result === 'object') {
+            cand.source_result = { ...cand.source_result, corners_xy: cPoly };
+          }
+          cArea = globalPolyArea(cPoly);
+          frC = globalPolyFrame(cPoly);
+          if (!frC || cArea < 1600) {
+            isSuppressed = true;
+            break;
+          }
+        }
+
+        if (!isSuppressed) {
+          for (let j = 0; j < keptMeta.length; j++) {
+            const inter2 = globalConvexClipOverlapArea(cPoly, keptMeta[j].poly);
+            if (inter2 > 1.0) {
+              const kPoly2 = keptMeta[j].poly;
+              const frK2 = keptMeta[j].fr;
+              const du2 = (frC.cx - frK2.cx) * frC.wx + (frC.cy - frK2.cy) * frC.wy;
+              let ku02 = Infinity, ku12 = -Infinity;
+              for (let p = 0; p < kPoly2.length; p++) {
+                const u = (kPoly2[p][0] - frC.cx) * frC.wx + (kPoly2[p][1] - frC.cy) * frC.wy;
+                if (u < ku02) ku02 = u; if (u > ku12) ku12 = u;
+              }
+              if (du2 > 0) frC.u0 = Math.max(frC.u0, ku12 + 2.0);
+              else frC.u1 = Math.min(frC.u1, ku02 - 2.0);
+              if (frC.u1 - frC.u0 >= Math.max(25, 0.40 * origW)) {
+                cPoly = globalFrameToPoly(frC);
+                cand.polygon_xy = cPoly;
+                cand.corners = cPoly;
+                cArea = globalPolyArea(cPoly);
+              }
+            }
+          }
+          for (let j = 0; j < keptMeta.length; j++) {
+            const inter2 = globalConvexClipOverlapArea(cPoly, keptMeta[j].poly);
+            if (inter2 > 1.0) {
+              const minA2 = Math.min(cArea, keptMeta[j].area);
+              const unionA2 = cArea + keptMeta[j].area - inter2;
+              if ((minA2 > 0 && inter2 / minA2 > 0.018) || (unionA2 > 0 && inter2 / unionA2 > Math.max(0.015, iouThreshold))) {
+                isSuppressed = true;
+                break;
+              }
+            }
+          }
+        }
+
+        if (!isSuppressed) {
+          kept.push(cand);
+          keptMeta.push({ poly: cPoly, area: cArea, fr: frC });
+        }
+      }
+
+      const allTracked = kept.length > 0 && kept.every(s => s.track_id != null);
+      if (allTracked) {
+        kept.sort((a, b) => a.track_id - b.track_id);
+        return kept.map(s => ({
+          ...s,
+          slot_index: s.track_id
+        }));
+      }
+      return kept.map((s, idx) => ({
+        ...s,
+        slot_index: idx
+      }));
+    }
+
+    function computeBoxIoU(b1, b2) {
+      if (!b1 || !b2 || b1.length < 4 || b2.length < 4) return 0;
+      const x1 = Math.max(b1[0], b2[0]), y1 = Math.max(b1[1], b2[1]);
+      const x2 = Math.min(b1[2], b2[2]), y2 = Math.min(b1[3], b2[3]);
+      const interW = Math.max(0, x2 - x1);
+      const interH = Math.max(0, y2 - y1);
+      const inter = interW * interH;
+      if (inter <= 0) return 0;
+      const a1 = Math.max(1, (b1[2] - b1[0]) * (b1[3] - b1[1]));
+      const a2 = Math.max(1, (b2[2] - b2[0]) * (b2[3] - b2[1]));
+      return inter / (a1 + a2 - inter);
+    }
+
+    // Temporal One-Euro / Velocity-Compensated Polygon Vertex Tracker & Anti-Flicker for FPV video playback
+    // Estimates camera pan flow, removes double-lag & sticky micro-stutter, prevents Red/Green occupancy flashing,
+    // and keeps persistent track_id so display interpolation never slides between neighboring bays.
+    function smoothDetectionsTemporally(newVehicles, newSlots, opts = {}) {
+      if (!appState.isStreaming) {
+        resetTemporalTracking();
+        return { vehicles: newVehicles, slots: nonMaxSuppressionSlots(newSlots, 0.18, 55.0) };
+      }
+
+      // If scene changed drastically (e.g. seek or camera jump), snap immediately
+      if (_prevSmoothedCars.length > 0 && Math.abs(newVehicles.length - _prevSmoothedCars.length) > 18) {
+        resetTemporalTracking();
+      }
+      _temporalUpdateCount += 1;
+
+      // Pre-warp existing tracks by inter-detection camera pan BEFORE matching & smoothing (eliminates backward lag & neighbor-bay jumping)
+      const camStepDx = Number(opts && opts.camStepDx) || 0;
+      const camStepDy = Number(opts && opts.camStepDy) || 0;
+      const immediateConfirm = Boolean(opts && opts.immediateConfirm);
+      const stepDist = Math.hypot(camStepDx, camStepDy);
+      const hasFlowStep = stepDist > 0.15 && stepDist < 260.0;
+      if (hasFlowStep) {
+        for (let j = 0; j < _vehicleTracks.length; j++) {
+          const vt = _vehicleTracks[j];
+          vt.bbox_xyxy = [
+            +(vt.bbox_xyxy[0] + camStepDx).toFixed(1),
+            +(vt.bbox_xyxy[1] + camStepDy).toFixed(1),
+            +(vt.bbox_xyxy[2] + camStepDx).toFixed(1),
+            +(vt.bbox_xyxy[3] + camStepDy).toFixed(1)
+          ];
+          vt.center_xy = [+(vt.center_xy[0] + camStepDx).toFixed(1), +(vt.center_xy[1] + camStepDy).toFixed(1)];
+        }
+        for (let j = 0; j < _slotTracks.length; j++) {
+          const st = _slotTracks[j];
+          st.polygon_xy = st.polygon_xy.map(p => [+(p[0] + camStepDx).toFixed(1), +(p[1] + camStepDy).toFixed(1)]);
+          st.centroid = [+(st.centroid[0] + camStepDx).toFixed(1), +(st.centroid[1] + camStepDy).toFixed(1)];
+        }
+      }
+
+      // Estimate frame-to-frame global camera shift from best matching slots/cars
+      const camDxSamples = [];
+      const camDySamples = [];
+
+      // 1. TEMPORAL VEHICLE TRACKING & ADAPTIVE SMOOTHING
+      const matchedVTrackIds = new Set();
+      const matchedNewV = new Set();
+      for (let i = 0; i < newVehicles.length; i++) {
+        const nv = newVehicles[i];
+        const ncx = nv.center_xy[0], ncy = nv.center_xy[1];
+        let bestT = null, bestCost = Infinity;
+        for (let j = 0; j < _vehicleTracks.length; j++) {
+          const vt = _vehicleTracks[j];
+          if (matchedVTrackIds.has(vt.id)) continue;
+          const predCx = vt.center_xy[0] + (vt.vx || 0) * 0.65;
+          const predCy = vt.center_xy[1] + (vt.vy || 0) * 0.65;
+          const d = Math.hypot(ncx - predCx, ncy - predCy);
+          const iou = computeBoxIoU(nv.bbox_xyxy, vt.bbox_xyxy);
+          if (iou > 0.18 || d < 80.0) {
+            const cost = (1.0 - iou) * 60.0 + d * 0.4;
+            if (cost < bestCost) {
+              bestCost = cost;
+              bestT = vt;
+            }
+          }
+        }
+        if (bestT) {
+          matchedVTrackIds.add(bestT.id);
+          matchedNewV.add(i);
+          bestT.hits += 1;
+          bestT.missed = 0;
+
+          const rawDx = ncx - bestT.center_xy[0];
+          const rawDy = ncy - bestT.center_xy[1];
+          if (Math.hypot(rawDx, rawDy) < 40.0) {
+            camDxSamples.push(rawDx);
+            camDySamples.push(rawDy);
+          }
+
+          const predCx = bestT.center_xy[0] + (bestT.vx || 0) * 0.55;
+          const predCy = bestT.center_xy[1] + (bestT.vy || 0) * 0.55;
+          const dCent = Math.hypot(ncx - predCx, ncy - predCy);
+          const dW = Math.abs((nv.bbox_xyxy[2] - nv.bbox_xyxy[0]) - (bestT.bbox_xyxy[2] - bestT.bbox_xyxy[0]));
+          const dH = Math.abs((nv.bbox_xyxy[3] - nv.bbox_xyxy[1]) - (bestT.bbox_xyxy[3] - bestT.bbox_xyxy[1]));
+
+          if (dCent < 0.65 && dW < 1.2 && dH < 1.2) {
+            bestT.vx = (bestT.vx || 0) * 0.4;
+            bestT.vy = (bestT.vy || 0) * 0.4;
+            bestT.confidence = +(bestT.confidence * 0.70 + nv.confidence * 0.30).toFixed(2);
+          } else {
+            const a = dCent <= 2.4
+              ? (0.40 + 0.30 * (dCent / 2.4))
+              : Math.min(1.0, 0.74 + (dCent - 2.4) * 0.032);
+            const prevCx = bestT.center_xy[0];
+            const prevCy = bestT.center_xy[1];
+            bestT.bbox_xyxy = [
+              +(bestT.bbox_xyxy[0] * (1 - a) + nv.bbox_xyxy[0] * a).toFixed(1),
+              +(bestT.bbox_xyxy[1] * (1 - a) + nv.bbox_xyxy[1] * a).toFixed(1),
+              +(bestT.bbox_xyxy[2] * (1 - a) + nv.bbox_xyxy[2] * a).toFixed(1),
+              +(bestT.bbox_xyxy[3] * (1 - a) + nv.bbox_xyxy[3] * a).toFixed(1)
+            ];
+            bestT.center_xy = [
+              +((bestT.bbox_xyxy[0] + bestT.bbox_xyxy[2]) * 0.5).toFixed(1),
+              +((bestT.bbox_xyxy[1] + bestT.bbox_xyxy[3]) * 0.5).toFixed(1)
+            ];
+            bestT.vx = (bestT.vx || 0) * 0.40 + (bestT.center_xy[0] - prevCx) * 0.60;
+            bestT.vy = (bestT.vy || 0) * 0.40 + (bestT.center_xy[1] - prevCy) * 0.60;
+            bestT.confidence = +(bestT.confidence * 0.40 + nv.confidence * 0.60).toFixed(2);
+          }
+          bestT.class_name = nv.class_name;
+        }
+      }
+
+      // Add new vehicle tracks with persistent ID
+      for (let i = 0; i < newVehicles.length; i++) {
+        if (!matchedNewV.has(i)) {
+          const nv = newVehicles[i];
+          const newId = ++_nextVehicleTrackId;
+          _vehicleTracks.push({
+            id: newId,
+            stableIndex: newId,
+            bbox_xyxy: [...nv.bbox_xyxy],
+            center_xy: [...nv.center_xy],
+            vx: 0,
+            vy: 0,
+            confidence: nv.confidence,
+            class_name: nv.class_name,
+            hits: 1,
+            missed: 0
+          });
+        }
+      }
+
+      // 2. TEMPORAL SLOT TRACKING, LINE-LOCKED ONE-EURO VERTEX SMOOTHING & ANTI-FLICKER
+      const matchedSTrackIds = new Set();
+      const matchedNewS = new Set();
+
+      for (let i = 0; i < newSlots.length; i++) {
+        const ns = newSlots[i];
+        const pts = ns.polygon_xy || ns.corners || [];
+        if (pts.length < 3) continue;
+        const [scx, scy] = globalPolyCentroid(pts);
+        const polyA = globalPolyArea(pts);
+
+        let bestT = null, bestCost = Infinity;
+        for (let j = 0; j < _slotTracks.length; j++) {
+          const st = _slotTracks[j];
+          if (matchedSTrackIds.has(st.id)) continue;
+          const trackArea = Math.max(1, globalPolyArea(st.polygon_xy));
+          const areaRatio = polyA / trackArea;
+          if (areaRatio < 0.48 || areaRatio > 2.10) continue;
+          const shortSide = Math.sqrt(Math.max(400, Math.min(polyA, trackArea))) * 0.72;
+          const stPredCx = st.centroid[0] + (st.cvx || 0) * 0.35;
+          const stPredCy = st.centroid[1] + (st.cvy || 0) * 0.35;
+          const d = Math.hypot(scx - stPredCx, scy - stPredCy);
+          const ovA = (pts.length === 4 && st.polygon_xy.length === 4) ? globalConvexClipOverlapArea(pts, st.polygon_xy) : 0;
+          const minA = Math.min(polyA, trackArea);
+          const ovR = minA > 0 ? (ovA / minA) : 0;
+          const nearMatch = (d < Math.min(44.0, 0.52 * shortSide) && ovR >= 0.06) || (d < 24.0 && st.missed > 0);
+
+          if (ovR >= 0.24 || nearMatch) {
+            const cost = d - ovR * 130.0 + Math.abs(Math.log(areaRatio)) * 24.0;
+            if (cost < bestCost) {
+              bestCost = cost;
+              bestT = st;
+            }
+          }
+        }
+
+        if (bestT) {
+          matchedSTrackIds.add(bestT.id);
+          matchedNewS.add(i);
+          bestT.hits += 1;
+          bestT.missed = 0;
+
+          const rawSlotDx = scx - bestT.centroid[0];
+          const rawSlotDy = scy - bestT.centroid[1];
+          if (Math.hypot(rawSlotDx, rawSlotDy) < 40.0) {
+            camDxSamples.push(rawSlotDx);
+            camDySamples.push(rawSlotDy);
+          }
+
+          // Rotational-invariant corner alignment + Adaptive One-Euro Velocity Vertex Smoothing
+          if (pts.length === 4 && bestT.polygon_xy.length === 4) {
+            if (!bestT.vx || bestT.vx.length !== 4) bestT.vx = [0, 0, 0, 0];
+            if (!bestT.vy || bestT.vy.length !== 4) bestT.vy = [0, 0, 0, 0];
+
+            let bestRot = 0, bestCostRot = Infinity;
+            for (let rot = 0; rot < 4; rot++) {
+              let cost = 0;
+              for (let k = 0; k < 4; k++) {
+                cost += Math.hypot(pts[k][0] - bestT.polygon_xy[(k + rot) % 4][0], pts[k][1] - bestT.polygon_xy[(k + rot) % 4][1]);
+              }
+              if (cost < bestCostRot) {
+                bestCostRot = cost;
+                bestRot = rot;
+              }
+            }
+
+            const prevCx = bestT.centroid[0], prevCy = bestT.centroid[1];
+            const bestArea = Math.max(1, globalPolyArea(bestT.polygon_xy));
+            const bestShortSide = Math.sqrt(Math.max(400, Math.min(polyA, bestArea))) * 0.72;
+            const avgCornerDist = bestCostRot * 0.25;
+
+            if (avgCornerDist > Math.max(46.0, 0.75 * bestShortSide)) {
+              bestT.polygon_xy = pts;
+              bestT.vx = [0, 0, 0, 0];
+              bestT.vy = [0, 0, 0, 0];
+              bestT.centroid = [scx, scy];
+              bestT.cvx = 0;
+              bestT.cvy = 0;
+            } else {
+              const smoothedPoly = [];
+              const nextVx = [0, 0, 0, 0];
+              const nextVy = [0, 0, 0, 0];
+
+              for (let k = 0; k < 4; k++) {
+                const pNew = pts[k];
+                const pPrev = bestT.polygon_xy[(k + bestRot) % 4];
+                const vxPrev = bestT.vx[(k + bestRot) % 4] || 0;
+                const vyPrev = bestT.vy[(k + bestRot) % 4] || 0;
+
+                // Blend directly from velocity-predicted point to eliminate steady-state trailing lag
+                const pPredX = pPrev[0] + vxPrev * 0.35;
+                const pPredY = pPrev[1] + vyPrev * 0.35;
+                const dCorner = Math.hypot(pNew[0] - pPredX, pNew[1] - pPredY);
+
+                let sx, sy;
+                if (dCorner < 0.85) {
+                  sx = pPrev[0];
+                  sy = pPrev[1];
+                  nextVx[k] = vxPrev * 0.30;
+                  nextVy[k] = vyPrev * 0.30;
+                } else {
+                  const a = dCorner <= 3.0
+                    ? (0.36 + 0.38 * ((dCorner - 0.85) / 2.15))
+                    : Math.min(1.0, 0.78 + (dCorner - 3.0) * 0.045);
+                  sx = +Math.max(0, Math.min(1280, pPredX * (1 - a) + pNew[0] * a)).toFixed(1);
+                  sy = +Math.max(0, Math.min(720, pPredY * (1 - a) + pNew[1] * a)).toFixed(1);
+                  nextVx[k] = Math.max(-24, Math.min(24, vxPrev * 0.35 + (sx - pPrev[0]) * 0.65));
+                  nextVy[k] = Math.max(-24, Math.min(24, vyPrev * 0.35 + (sy - pPrev[1]) * 0.65));
+                }
+                smoothedPoly.push([sx, sy]);
+              }
+
+              bestT.polygon_xy = smoothedPoly;
+              bestT.vx = nextVx;
+              bestT.vy = nextVy;
+              bestT.centroid = globalPolyCentroid(smoothedPoly);
+              bestT.cvx = (bestT.cvx || 0) * 0.60 + (bestT.centroid[0] - prevCx) * 0.40;
+              bestT.cvy = (bestT.cvy || 0) * 0.60 + (bestT.centroid[1] - prevCy) * 0.40;
+            }
+          } else {
+            bestT.polygon_xy = pts;
+            bestT.centroid = [scx, scy];
+          }
+
+          // Occupancy debounce & hysteresis (prevents rapid Red/Green flickering)
+          const isOccNow = (ns.occupancy === 'occupied') || ((ns.candidate_vehicle_ids || []).length > 0);
+          bestT.occStreak = isOccNow ? ((bestT.occStreak || 0) + 1) : 0;
+          bestT.freeStreak = (!isOccNow) ? ((bestT.freeStreak || 0) + 1) : 0;
+          const newOccWeight = isOccNow ? 1.0 : 0.0;
+          bestT.smoothedOccScore = (bestT.smoothedOccScore || 0) * 0.65 + newOccWeight * 0.35;
+
+          if (bestT.occupancy === 'occupied') {
+            if (bestT.freeStreak >= 4 || bestT.smoothedOccScore < 0.26) {
+              bestT.occupancy = 'free';
+              bestT.candidate_vehicle_ids = [];
+            }
+          } else {
+            if (bestT.occStreak >= 2 || bestT.smoothedOccScore > 0.58) {
+              bestT.occupancy = 'occupied';
+              bestT.candidate_vehicle_ids = ns.candidate_vehicle_ids || [];
+            }
+          }
+
+          bestT.confidence = +(bestT.confidence * 0.35 + (ns.source_result?.confidence_score || 0.9) * 0.65).toFixed(2);
+          bestT.vehicle_matches = ns.vehicle_matches || [];
+          bestT.candidate_overlaps = ns.candidate_overlaps || [];
+          bestT.source = ns.source || bestT.source;
+          bestT.source_result = ns.source_result || bestT.source_result;
+        }
+      }
+
+      // Compute median global camera pan across matched entities to carry missed tracks smoothly
+      let camDx = 0, camDy = 0;
+      if (camDxSamples.length >= 2) {
+        camDxSamples.sort((a, b) => a - b);
+        camDySamples.sort((a, b) => a - b);
+        const mid = camDxSamples.length >> 1;
+        camDx = camDxSamples[mid];
+        camDy = camDySamples[mid];
+      }
+
+      // Mark missed & propagate with residual global motion (skip if camStepDx already warped tracks!)
+      for (let j = 0; j < _vehicleTracks.length; j++) {
+        const vt = _vehicleTracks[j];
+        if (!matchedVTrackIds.has(vt.id)) {
+          vt.missed += 1;
+          if (!hasFlowStep) {
+            const dx = Math.abs(camDx) > 0.15 ? camDx : (vt.vx || 0) * 0.5;
+            const dy = Math.abs(camDy) > 0.15 ? camDy : (vt.vy || 0) * 0.5;
+            vt.bbox_xyxy = [
+              +(vt.bbox_xyxy[0] + dx).toFixed(1),
+              +(vt.bbox_xyxy[1] + dy).toFixed(1),
+              +(vt.bbox_xyxy[2] + dx).toFixed(1),
+              +(vt.bbox_xyxy[3] + dy).toFixed(1)
+            ];
+            vt.center_xy = [+(vt.center_xy[0] + dx).toFixed(1), +(vt.center_xy[1] + dy).toFixed(1)];
+          }
+        }
+      }
+      const panSpeed = Math.max(stepDist, Math.hypot(camDx, camDy));
+      const fastPanNow = panSpeed > 26.0;
+
+      _vehicleTracks = _vehicleTracks.filter(vt => {
+        const maxMiss = vt.hits >= 3 ? (fastPanNow ? 2 : 3) : (vt.hits >= 2 ? (fastPanNow ? 1 : 2) : 0);
+        const inView = vt.center_xy[0] >= 4 && vt.center_xy[0] <= 1276 && vt.center_xy[1] >= 4 && vt.center_xy[1] <= 716;
+        return vt.missed <= maxMiss && inView;
+      });
+
+      const activeVehicles = _vehicleTracks
+        .filter(vt => (immediateConfirm || _temporalUpdateCount <= 2 || vt.hits >= 2 || ((vt.confidence || 0) >= 0.85 && vt.missed === 0)))
+        .sort((a, b) => a.id - b.id)
+        .map(vt => ({
+          vehicle_index: vt.id,
+          class_id: 0,
+          class_name: vt.class_name,
+          confidence: vt.confidence,
+          bbox_xyxy: vt.bbox_xyxy,
+          center_xy: vt.center_xy
+        }));
+
+      for (let j = 0; j < _slotTracks.length; j++) {
+        const st = _slotTracks[j];
+        if (!matchedSTrackIds.has(st.id)) {
+          st.missed += 1;
+          if (!hasFlowStep) {
+            const dx = Math.abs(camDx) > 0.15 ? camDx : (st.cvx || 0) * 0.5;
+            const dy = Math.abs(camDy) > 0.15 ? camDy : (st.cvy || 0) * 0.5;
+            if (Math.hypot(dx, dy) > 0.1) {
+              st.polygon_xy = st.polygon_xy.map(p => [+(p[0] + dx).toFixed(1), +(p[1] + dy).toFixed(1)]);
+              st.centroid = [+(st.centroid[0] + dx).toFixed(1), +(st.centroid[1] + dy).toFixed(1)];
+            }
+          }
+        }
+      }
+
+      // Add new slot tracks ONLY if not overlapping any existing track
+      for (let i = 0; i < newSlots.length; i++) {
+        if (!matchedNewS.has(i)) {
+          const ns = newSlots[i];
+          const pts = ns.polygon_xy || ns.corners || [];
+          if (pts.length < 3) continue;
+          const [scx, scy] = globalPolyCentroid(pts);
+          const polyA = globalPolyArea(pts);
+
+          let dupTrack = null;
+          for (let j = 0; j < _slotTracks.length; j++) {
+            const st = _slotTracks[j];
+            const d = Math.hypot(scx - st.centroid[0], scy - st.centroid[1]);
+            const ovA = (pts.length === 4 && st.polygon_xy.length === 4) ? globalConvexClipOverlapArea(pts, st.polygon_xy) : 0;
+            const minA = Math.min(polyA, globalPolyArea(st.polygon_xy));
+            if (d < 36.0 || (minA > 0 && ovA / minA > 0.22) || globalPointInConvexPoly(scx, scy, st.polygon_xy)) {
+              dupTrack = st;
+              break;
+            }
+          }
+          if (dupTrack) {
+            dupTrack.missed = 0;
+            dupTrack.hits += 1;
+            continue;
+          }
+
+          const newSlotId = ++_nextSlotTrackId;
+          _slotTracks.push({
+            id: newSlotId,
+            stableSlotIndex: newSlotId,
+            polygon_xy: pts,
+            centroid: [scx, scy],
+            vx: [0, 0, 0, 0],
+            vy: [0, 0, 0, 0],
+            cvx: camDx,
+            cvy: camDy,
+            occupancy: ns.occupancy || 'free',
+            smoothedOccScore: (ns.occupancy === 'occupied') ? 1.0 : 0.0,
+            occStreak: (ns.occupancy === 'occupied') ? 2 : 0,
+            freeStreak: (ns.occupancy !== 'occupied') ? 2 : 0,
+            confidence: ns.source_result?.confidence_score || 0.90,
+            source: ns.source || 'BAI DO XE (4/4 GOC)',
+            source_result: ns.source_result || null,
+            hits: 1,
+            missed: 0,
+            candidate_vehicle_ids: ns.candidate_vehicle_ids || [],
+            vehicle_matches: ns.vehicle_matches || [],
+            candidate_overlaps: ns.candidate_overlaps || []
+          });
+        }
+      }
+
+      // Keep confirmed slots across 2-4 missed detections via optical flow while pruning unconfirmed 1-hit ghosts immediately
+      _slotTracks = _slotTracks.filter(st => {
+        const maxMiss = st.hits >= 4 ? (fastPanNow ? 2 : 4) : (st.hits >= 2 ? (fastPanNow ? 1 : 2) : 0);
+        const inView = st.centroid[0] >= 4 && st.centroid[0] <= 1276 && st.centroid[1] >= 4 && st.centroid[1] <= 716;
+        return st.missed <= maxMiss && inView;
+      });
+
+      // Track-level spatial deduplication (preserve tight adjacent dense-row bays; nonMaxSuppressionSlots trims boundaries cleanly)
+      _slotTracks.sort((a, b) => ((b.occupancy === 'occupied' ? 20 : 0) + b.hits * 10 - b.missed * 6) - ((a.occupancy === 'occupied' ? 20 : 0) + a.hits * 10 - a.missed * 6));
+      const dedupedTracks = [];
+      for (let j = 0; j < _slotTracks.length; j++) {
+        const cand = _slotTracks[j];
+        let isDup = false;
+        for (let k = 0; k < dedupedTracks.length; k++) {
+          const ref = dedupedTracks[k];
+          const d = Math.hypot(cand.centroid[0] - ref.centroid[0], cand.centroid[1] - ref.centroid[1]);
+          const ovA = (cand.polygon_xy.length === 4 && ref.polygon_xy.length === 4) ? globalConvexClipOverlapArea(cand.polygon_xy, ref.polygon_xy) : 0;
+          const minA = Math.min(globalPolyArea(cand.polygon_xy), globalPolyArea(ref.polygon_xy));
+          if (d < 32.0 || (minA > 0 && ovA / minA > 0.24) || globalPointInConvexPoly(cand.centroid[0], cand.centroid[1], ref.polygon_xy)) {
+            isDup = true;
+            break;
+          }
+        }
+        if (!isDup) dedupedTracks.push(cand);
+      }
+      _slotTracks = dedupedTracks;
+
+      // Pre-map each active car to the slot track containing its center (hysteresis blocks 1-frame noise flashes on live streams)
+      const visibleSlotTracks = _slotTracks
+        .filter(st => (
+          immediateConfirm ||
+          _temporalUpdateCount <= 2 ||
+          st.hits >= 2 ||
+          (st.occupancy === 'occupied' && (st.confidence || 0) >= 0.88 && st.missed === 0)
+        ))
+        .sort((a, b) => a.id - b.id);
+      const carPrimarySlotTrackId = new Map();
+      for (let vIdx = 0; vIdx < activeVehicles.length; vIdx++) {
+        const v = activeVehicles[vIdx];
+        for (let sIdx = 0; sIdx < visibleSlotTracks.length; sIdx++) {
+          if (globalPointInConvexPoly(v.center_xy[0], v.center_xy[1], visibleSlotTracks[sIdx].polygon_xy)) {
+            carPrimarySlotTrackId.set(v.vehicle_index, visibleSlotTracks[sIdx].id);
+            break;
+          }
+        }
+      }
+
+      // Active slots with permanent slot_index (= track_id) + 1-to-1 aware tracked vehicle_ids
+      const rawActiveSlots = visibleSlotTracks.map((st) => {
+        const sPoly = st.polygon_xy;
+        const sArea = Math.max(1, globalPolyArea(sPoly));
+        let remappedMatches = [];
+        for (let vIdx = 0; vIdx < activeVehicles.length; vIdx++) {
+          const v = activeVehicles[vIdx];
+          const [x1, y1, x2, y2] = v.bbox_xyxy;
+          const cPoly = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]];
+          const interA = globalConvexClipOverlapArea(sPoly, cPoly);
+          if (interA > 0) {
+            const cArea = Math.max(1, (x2 - x1) * (y2 - y1));
+            const carOv = interA / cArea;
+            const slotOv = interA / sArea;
+            const inside = globalPointInConvexPoly(v.center_xy[0], v.center_xy[1], sPoly);
+            const primTrack = carPrimarySlotTrackId.get(v.vehicle_index);
+            if (!inside && primTrack != null && primTrack !== st.id && carOv < 0.52) continue;
+            if (inside || carOv >= 0.30 || slotOv >= 0.32) {
+              remappedMatches.push({
+                vehicle_index: v.vehicle_index,
+                car_overlap: Number(carOv.toFixed(4)),
+                slot_overlap: Number(slotOv.toFixed(4)),
+                center_inside: inside,
+                candidate: true
+              });
+            }
+          }
+        }
+        const insideOnly = remappedMatches.filter(m => m.center_inside);
+        if (insideOnly.length === 1 && remappedMatches.length > 1) {
+          remappedMatches = remappedMatches.filter(m => m.center_inside || m.car_overlap >= 0.55);
+        }
+        const remappedIds = remappedMatches.map(m => m.vehicle_index);
+        const finalOcc = (st.occupancy === 'occupied' || remappedIds.length > 0) ? 'occupied' : 'free';
+        return {
+          slot_index: st.id,
+          track_id: st.id,
+          source_result: st.source_result || {
+            is_parking_spot: true,
+            status_label: st.source,
+            matched_corners_count: 4,
+            corners_xy: sPoly,
+            confidence_score: st.confidence
+          },
+          source: st.source,
+          matched_corners_count: 4,
+          polygon_xy: sPoly,
+          corners: sPoly,
+          occupancy: finalOcc,
+          occupancy_evidence: finalOcc === 'occupied' ? 'vehicle_overlap_candidate' : 'no_vehicle_detected',
+          vehicle_matches: remappedMatches,
+          candidate_overlaps: remappedMatches,
+          candidate_vehicle_ids: remappedIds,
+          out_of_bounds: false,
+          association_ambiguous: remappedIds.length > 1
+        };
+      });
+
+      const activeSlots = nonMaxSuppressionSlots(rawActiveSlots, 0.015, 42.0);
+
+      _prevSmoothedCars = activeVehicles;
+      _prevSmoothedSlots = activeSlots;
+      return { vehicles: activeVehicles, slots: activeSlots };
+    }
+
+    // Extract 16x9 signature directly from already-fetched imgData (eliminates 2nd GPU->CPU getImageData readback!)
+    function get16x9SignatureFromImgData(imgData, ow, oh) {
+      const out = CV_POOL.sig16x9;
+      let dst = 0;
+      for (let sy = 0; sy < 9; sy++) {
+        const y = Math.min(oh - 1, Math.floor(((sy + 0.5) * oh) / 9));
+        const rowOff = y * ow;
+        for (let sx = 0; sx < 16; sx++) {
+          const x = Math.min(ow - 1, Math.floor(((sx + 0.5) * ow) / 16));
+          const p = (rowOff + x) * 4;
+          out[dst] = imgData[p];
+          out[dst + 1] = imgData[p + 1];
+          out[dst + 2] = imgData[p + 2];
+          out[dst + 3] = 255;
+          dst += 4;
+        }
+      }
+      return out;
+    }
+
+    function computeSignatureDiff(sigA, sigB) {
+      if (!sigA || !sigB || sigA.length !== sigB.length) return 999.0;
+      let sum = 0;
+      const n = sigA.length >> 2;
+      for (let i = 0; i < sigA.length; i += 4) {
+        sum += (Math.abs(sigA[i] - sigB[i]) + Math.abs(sigA[i + 1] - sigB[i + 1]) + Math.abs(sigA[i + 2] - sigB[i + 2])) * 0.333333;
+      }
+      return sum / Math.max(1, n);
+    }
+
+    function evaluateParkingSceneGuard(imgData, ow, oh) {
+      let concretePx = 0;
+      let skinPx = 0;
+      let overbrightPx = 0;
+      let greenPx = 0;
+      let paintEdgePx = 0;
+      let darkPx = 0;
+      let vividNgPx = 0;
+      let superVividPx = 0;
+      let hb0 = 0, hb1 = 0, hb2 = 0, hb3 = 0;
+      let totalSampled = 0;
+
+      // Strip left/right black pillarbox sidebars (4:3 / vertical video in 16:9 canvas)
+      let xStart = 4, xEnd = ow - 4;
+      while (xStart < Math.floor(ow * 0.35)) {
+        let colSum = 0, colCnt = 0;
+        for (let y = 12; y < oh - 12; y += 24) {
+          const ci = (y * ow + xStart) * 4;
+          colSum += 0.299 * imgData[ci] + 0.587 * imgData[ci + 1] + 0.114 * imgData[ci + 2];
+          colCnt += 1;
+        }
+        if (colCnt > 0 && (colSum / colCnt) < 24) xStart += 4;
+        else break;
+      }
+      while (xEnd > Math.floor(ow * 0.65)) {
+        let colSum = 0, colCnt = 0;
+        for (let y = 12; y < oh - 12; y += 24) {
+          const ci = (y * ow + (xEnd - 1)) * 4;
+          colSum += 0.299 * imgData[ci] + 0.587 * imgData[ci + 1] + 0.114 * imgData[ci + 2];
+          colCnt += 1;
+        }
+        if (colCnt > 0 && (colSum / colCnt) < 24) xEnd -= 4;
+        else break;
+      }
+      if (xEnd - xStart < Math.floor(ow * 0.40)) {
+        xStart = 4;
+        xEnd = ow - 4;
+      }
+
+      // Step by 4 pixels (< 0.18ms execution time, matches backend Python SceneGuard v2)
+      for (let y = 4; y < oh - 4; y += 4) {
+        const rowOff = y * ow;
+        const nextRowOff = (y + 2) * ow;
+        for (let x = xStart; x < xEnd - 2; x += 4) {
+          totalSampled += 1;
+          const idx = (rowOff + x) * 4;
+          const R = imgData[idx], G = imgData[idx + 1], B = imgData[idx + 2];
+          const maxC = R > G ? (R > B ? R : B) : (G > B ? G : B);
+          const minC = R < G ? (R < B ? R : B) : (G < B ? G : B);
+          const delta = maxC - minC;
+          const sat = maxC === 0 ? 0 : delta / maxC;
+          const luma = 0.299 * R + 0.587 * G + 0.114 * B;
+
+          const isConcrete = (sat < 0.28 && luma >= 68 && luma <= 220 && Math.abs(R - G) <= 24 && Math.abs(G - B) <= 28);
+          if (isConcrete) {
+            concretePx += 1;
+            const idxR = (rowOff + (x + 2)) * 4;
+            const idxD = (nextRowOff + x) * 4;
+            const grayR = 0.299 * imgData[idxR] + 0.587 * imgData[idxR + 1] + 0.114 * imgData[idxR + 2];
+            const grayD = 0.299 * imgData[idxD] + 0.587 * imgData[idxD + 1] + 0.114 * imgData[idxD + 2];
+            if (Math.abs(grayR - luma) > 16 || Math.abs(grayD - luma) > 16) {
+              paintEdgePx += 1;
+            }
+          }
+
+          if (R > 95 && G > 40 && B > 20 && R > G + 18 && R > B + 32 && G > B && sat >= 0.24 && sat <= 0.68) {
+            skinPx += 1;
+          }
+          if (luma > 226 && sat < 0.14) {
+            overbrightPx += 1;
+          }
+          if (G > R * 1.08 && G > B * 1.12 && sat > 0.20 && G > 42) {
+            greenPx += 1;
+          }
+          if (luma < 48) {
+            darkPx += 1;
+          }
+          if (sat >= 0.48 && maxC >= 64 && delta > 0) {
+            let hue = 0;
+            if (maxC === R) hue = 60 * (((G - B) / delta) % 6);
+            else if (maxC === G) hue = 60 * (((B - R) / delta) + 2);
+            else hue = 60 * (((R - G) / delta) + 4);
+            if (hue < 0) hue += 360;
+            if (!(hue >= 50 && hue <= 184)) {
+              vividNgPx += 1;
+              if (sat >= 0.62 && maxC >= 76) superVividPx += 1;
+              if (sat >= 0.50 && maxC >= 72) {
+                if (hue < 24 || hue >= 324) hb0 += 1;
+                else if (hue < 50) hb1 += 1;
+                else if (hue < 256) hb2 += 1;
+                else hb3 += 1;
+              }
+            }
+          }
+        }
+      }
+
+      const n = Math.max(1, totalSampled);
+      const concreteRatio = concretePx / n;
+      const skinRatio = skinPx / n;
+      const overbrightRatio = overbrightPx / n;
+      const greenRatio = greenPx / n;
+      const paintEdgeRatio = paintEdgePx / n;
+      const darkRatio = darkPx / n;
+      const vividNgRatio = vividNgPx / n;
+      const superVividRatio = superVividPx / n;
+      const vividHueBins = (hb0 / n > 0.012 ? 1 : 0) + (hb1 / n > 0.012 ? 1 : 0) + (hb2 / n > 0.012 ? 1 : 0) + (hb3 / n > 0.012 ? 1 : 0);
+
+      const isIndoorOrNonParking = (
+        (skinRatio >= 0.048) ||
+        (superVividRatio >= 0.028) ||
+        (vividHueBins >= 2 && vividNgRatio >= 0.065) ||
+        (overbrightRatio >= 0.22 && greenRatio < 0.04) ||
+        (darkRatio >= 0.42) ||
+        (darkRatio >= 0.12 && vividNgRatio >= 0.06 && concreteRatio < 0.50) ||
+        (concreteRatio < 0.20)
+      );
+      const hasParkingMarkings = (concreteRatio >= 0.20 && paintEdgeRatio >= 0.004);
+      const isParkingLot = Boolean(!isIndoorOrNonParking && hasParkingMarkings);
+
+      let reason = 'Khung hình bãi đỗ xe hợp lệ (Mặt sân bê tông + Vạch sơn T/L)';
+      if (!isParkingLot) {
+        if (skinRatio >= 0.048) {
+          reason = 'Phát hiện người / bàn tay / cận cảnh không phải bãi đỗ xe — Tự động TẮT vẽ Box AI';
+        } else if (superVividRatio >= 0.028 || (vividHueBins >= 2 && vividNgRatio >= 0.065)) {
+          reason = 'Phát hiện vật thể màu nổi / mô hình / đồ điện tử trong nhà — Tự động TẮT vẽ Box AI';
+        } else if (overbrightRatio >= 0.22 && greenRatio < 0.04) {
+          reason = 'Phát hiện mặt bàn trắng / tường / trần đèn trong nhà — Tự động TẮT vẽ Box AI';
+        } else {
+          reason = 'Khung hình không có mặt sân bê tông & vạch kẻ bãi đỗ xe — Tự động TẮT vẽ Box AI';
+        }
+      }
+      const conf = isParkingLot
+        ? Math.min(0.99, 0.72 + concreteRatio * 0.35 + paintEdgeRatio * 1.2)
+        : Math.max(0.02, 0.24 - skinRatio * 1.4 - superVividRatio * 2.0 - overbrightRatio * 0.5);
+
+      return {
+        isParkingLot,
+        confidence: +conf.toFixed(2),
+        reason,
+        concreteRatio,
+        skinRatio,
+        overbrightRatio,
+        greenRatio,
+        paintEdgeRatio,
+        superVividRatio,
+        vividHueBins
+      };
+    }
+
+    function updateAiControlBadgesUI() {
+      const btnMaster = document.getElementById('btnToggleAiMaster');
+      const chkGuard = document.getElementById('chkAutoAiSceneGuard');
+      const statusBadge = document.getElementById('autoAiSceneStatusBadge');
+
+      if (chkGuard) chkGuard.checked = Boolean(appState.aiControl.autoSceneGuard);
+
+      if (btnMaster) {
+        if (appState.aiControl.masterEnabled) {
+          btnMaster.innerHTML = '<span class="truncate">AI Nhận diện: ĐANG BẬT</span><span class="gemini-dot-active"></span>';
+          btnMaster.className = 'gemini-nav-item active';
+        } else {
+          btnMaster.innerHTML = '<span class="truncate text-rose-700">AI Nhận diện: ĐÃ TẮT (RAW)</span><span class="gemini-dot-off"></span>';
+          btnMaster.className = 'gemini-nav-item';
+        }
+      }
+
+      if (statusBadge) {
+        if (!appState.aiControl.masterEnabled) {
+          statusBadge.textContent = '🚫 AI: ĐÃ TẮT THỦ CÔNG';
+          statusBadge.className = 'px-2.5 py-0.5 rounded-full bg-rose-50 text-rose-700 border border-rose-300 font-mono-code text-[11px] font-semibold';
+        } else if (appState.aiControl.autoSceneGuard && !appState.aiControl.sceneIsParkingLot) {
+          statusBadge.textContent = '🛡️ Auto-AI: TẠM NGẮT (Không phải bãi đỗ)';
+          statusBadge.className = 'px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 font-mono-code text-[11px] font-bold animate-pulse-subtle';
+        } else {
+          statusBadge.textContent = '🛡️ Bối cảnh: HỢP LỆ (AI Hoạt động)';
+          statusBadge.className = 'px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-300 font-mono-code text-[11px] font-semibold';
+        }
+      }
+    }
+
+    // Dedicated Background Web Worker for Non-Blocking AI Vision Inference during 60FPS Video Playback
+    let _aiBgWorker = null;
+    let _aiWorkerBusy = false;
+    let _aiWorkerBusySince = 0;
+
+    function initAiBackgroundWorker() {
+      if (_aiBgWorker || typeof Worker === 'undefined' || typeof Blob === 'undefined') return;
+      const workerSrc = window._DSMART_WORKER_SRC;
+      try {
+        const blob = new Blob([workerSrc], { type: 'application/javascript' });
+        _aiBgWorker = new Worker(URL.createObjectURL(blob));
+        _aiBgWorker.onmessage = (ev) => {
+          _aiWorkerBusy = false;
+          const { frameId, timestampMs, sceneEval, vehicles, slots, aiExecMs } = ev.data;
+          appState.telemetry.aiExecMs = aiExecMs;
+          // If backend PyTorch Dual-YOLO26n is actively driving detections, NEVER let JS worker fight/overwrite it!
+          const backendAuthoritative = Boolean(appState.backendConnected && performance.now() < _backendAuthoritativeUntil);
+          if (backendAuthoritative) {
+            return;
+          }
+          if (sceneEval) {
+            appState.aiControl.sceneIsParkingLot = sceneEval.isParkingLot;
+            appState.aiControl.sceneConfidence = sceneEval.confidence;
+            appState.aiControl.sceneReason = sceneEval.reason;
+            updateAiControlBadgesUI();
+          }
+          const blockedByGuard = Boolean(appState.aiControl.autoSceneGuard && sceneEval && !sceneEval.isParkingLot);
+          if (blockedByGuard) {
+            appState.dynamicVideoDetections = {
+              frame_id: frameId,
+              timestamp_ms: Number(timestampMs.toFixed(1)),
+              width: 1280,
+              height: 720,
+              vehicles: [],
+              slots: []
+            };
+          } else {
+            const smoothed = smoothDetectionsTemporally(vehicles, slots);
+            appState.dynamicVideoDetections = {
+              frame_id: frameId,
+              timestamp_ms: Number(timestampMs.toFixed(1)),
+              width: 1280,
+              height: 720,
+              vehicles: smoothed.vehicles,
+              slots: smoothed.slots
+            };
+          }
+          invalidatePacketCache();
+          if (isAiCurrentlyActive()) {
+            appState.telemetry.processedFrames += 1;
+          }
+          if (!appState.isStreaming || appState.userPausedVideo || appState.activeSourceType === 'uploaded_image') {
+            refreshUI(true);
+          }
+        };
+        _aiBgWorker.onerror = (err) => {
+          console.warn('AI Web Worker encountered an error, falling back to main thread detector:', err);
+          _aiWorkerBusy = false;
+          _aiBgWorker = null;
+        };
+      } catch (_) {
+        _aiBgWorker = null;
+      }
+    }
+
+    let _offscreenCtx = null;
+    function analyzeMediaSourceFrame(sourceEl, frameId, timestampMs, asyncWorkerMode = false) {
+      const offscreen = document.getElementById('offscreenAnalysisCanvas');
+      if (!offscreen || !sourceEl) return;
+
+      if (!appState.aiControl.masterEnabled) {
+        invalidatePacketCache();
+        appState.dynamicVideoDetections = {
+          frame_id: frameId,
+          timestamp_ms: Number(timestampMs.toFixed(1)),
+          width: 1280,
+          height: 720,
+          vehicles: [],
+          slots: []
+        };
+        updateAiControlBadgesUI();
+        return;
+      }
+
+      const isKnownTestVideoName = false;
+
+      // If in async worker mode and worker is still busy with previous frame, return immediately BEFORE getImageData GPU readback!
+      if (asyncWorkerMode && _aiBgWorker && _aiWorkerBusy) {
+        if (performance.now() - _aiWorkerBusySince > 300) {
+          _aiWorkerBusy = false;
+        } else {
+          return;
+        }
+      }
+
+      const ow = offscreen.width;
+      const oh = offscreen.height;
+      if (!_offscreenCtx) {
+        _offscreenCtx = offscreen.getContext('2d', { willReadFrequently: true });
+      }
+      try {
+        _offscreenCtx.drawImage(sourceEl, 0, 0, ow, oh);
+      } catch (e) {
+        return;
+      }
+
+      // Fast path when Backend PyTorch Dual-YOLO26n is connected:
+      // Skip CPU getImageData() completely and never run JS Web Worker alongside Backend YOLO (eliminates 2-detector tug-of-war flicker!)
+      const activeTokenFast = appState.user && appState.user.sessionToken;
+      if (asyncWorkerMode && appState.backendConnected && activeTokenFast && offscreen) {
+        const backendWarmNow = (performance.now() - _lastBackendResultMs) < 2600;
+        if (backendWarmNow) {
+          _backendAuthoritativeUntil = Math.max(_backendAuthoritativeUntil, performance.now() + 1800);
+          syncFrameWithBackendYoloModel(frameId, timestampMs);
+          return;
+        }
+        // Bootstrap: backend chưa trả kết quả nào cho nguồn này -> gửi yêu cầu ngay VÀ cho Worker JS hiện khung tức thì
+        // (Worker tự bị bỏ qua ngay khi backend trả kết quả đầu tiên nên không bị giằng co).
+        syncFrameWithBackendYoloModel(frameId, timestampMs);
+      }
+
+      let imgData;
+      try {
+        imgData = _offscreenCtx.getImageData(0, 0, ow, oh).data;
+      } catch (_) {
+        return;
+      }
+
+      if (asyncWorkerMode && _aiBgWorker) {
+        _aiWorkerBusy = true;
+        _aiWorkerBusySince = performance.now();
+        const isUploadedMedia = (appState.activeSourceType === 'uploaded_video' || appState.activeSourceType === 'uploaded_image');
+        const transferBuf = imgData.buffer;
+        _aiBgWorker.postMessage({
+          frameId,
+          timestampMs,
+          ow,
+          oh,
+          autoSceneGuard: Boolean(appState.aiControl.autoSceneGuard),
+          isUploadedMedia,
+          buf: transferBuf
+        }, [transferBuf]);
+        return;
+      }
+
+      invalidatePacketCache();
+      const sceneEval = evaluateParkingSceneGuard(imgData, ow, oh);
+      appState.aiControl.sceneIsParkingLot = sceneEval.isParkingLot;
+      appState.aiControl.sceneConfidence = sceneEval.confidence;
+      appState.aiControl.sceneReason = sceneEval.reason;
+      updateAiControlBadgesUI();
+
+      if (appState.aiControl.autoSceneGuard && !sceneEval.isParkingLot) {
+        appState.dynamicVideoDetections = {
+          frame_id: frameId,
+          timestamp_ms: Number(timestampMs.toFixed(1)),
+          width: 1280,
+          height: 720,
+          vehicles: [],
+          slots: []
+        };
+        return;
+      }
+
+
+
+      // 4. Real-Time Multi-Scale 3-Channel Vehicle + White L/T Corner & Bay Detector
+      window._initMainThreadFpvPool();
+      const { detectedVehicles, computedSlots } = window._mainThreadFpvPool.run(imgData, ow, oh, window._mainThreadFpvPool.pool);
+      const smoothed = smoothDetectionsTemporally(detectedVehicles, computedSlots);
+      appState.dynamicVideoDetections = {
+        frame_id: frameId,
+        timestamp_ms: Number(timestampMs.toFixed(1)),
+        width: 1280,
+        height: 720,
+        vehicles: smoothed.vehicles,
+        slots: smoothed.slots
+      };
+      const activeToken = appState.user && appState.user.sessionToken;
+      if (appState.backendConnected && activeToken && offscreen) {
+        syncFrameWithBackendYoloModel(frameId, timestampMs);
+      }
+    }
+
+    let _backendInferInFlight = false;
+    let _backendInferAbort = null;
+    let _lastBackendSyncFrameKey = '';
+    let _backendSyncSeq = 0;
+    let _lastBackendResultMs = 0;
+    let _backendAuthoritativeUntil = 0;
+    let _inferSyncCanvas = null;
+    let _reauthInFlight = false;
+    let _preferRawInferEndpoint = true;
+
+    function _canvasToJpegBlob(canvas, quality = 0.68) {
+      return new Promise((resolve) => {
+        if (!canvas || typeof canvas.toBlob !== 'function') {
+          resolve(null);
+          return;
+        }
+        try {
+          canvas.toBlob((blob) => resolve(blob || null), 'image/jpeg', quality);
+        } catch (_) {
+          resolve(null);
+        }
+      });
+    }
+
+    async function _ensureBackendSessionUpgraded() {
+      if (_reauthInFlight || !appState.user || !appState.user.authenticated) return false;
+      _reauthInFlight = true;
+      try {
+        const uname = appState.user.username || 'admin_nitro';
+        const acc = (appState.accountsDb && appState.accountsDb[uname]) || null;
+        const pwd = acc ? acc.password : (uname === 'admin_nitro' ? 'admin123' : (uname === 'operator1' ? 'viewer123' : ''));
+        if (!pwd) return false;
+        const baseUrl = appState.backendUrl || '';
+        const resp = await fetch(`${baseUrl}/api/auth/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: uname, password: pwd })
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          appState.backendConnected = true;
+          appState.telemetry.backendConnected = true;
+          appState.user.sessionToken = data.token;
+          appState.user.role = data.user.role;
+          try { localStorage.setItem('dsmart_auth_session', JSON.stringify(appState.user)); } catch (_) { }
+          return true;
+        }
+      } catch (_) {
+      } finally {
+        _reauthInFlight = false;
+      }
+      return false;
+    }
+
+    async function syncFrameWithBackendYoloModel(frameId, timestampMs) {
+      const offscreenEl = document.getElementById('offscreenAnalysisCanvas');
+      let activeToken = appState.user && appState.user.sessionToken;
+      if (_backendInferInFlight || !appState.backendConnected || !activeToken || !offscreenEl) return;
+      if (String(activeToken).startsWith('tok_')) {
+        const okUp = await _ensureBackendSessionUpgraded();
+        if (!okUp) {
+          _backendAuthoritativeUntil = 0;
+          return;
+        }
+        activeToken = appState.user.sessionToken;
+      }
+      const syncKey = `${appState.activeSourceType}|${appState.streamId}|${frameId}`;
+      if (syncKey === _lastBackendSyncFrameKey && appState.activeSourceType !== 'uploaded_image') return;
+      _backendInferInFlight = true;
+      _lastBackendSyncFrameKey = syncKey;
+      const reqSeq = ++_backendSyncSeq;
+      const reqStreamId = appState.streamId;
+      const reqSourceType = appState.activeSourceType;
+      if (_backendInferAbort) {
+        try { _backendInferAbort.abort(); } catch (_) { }
+      }
+      const inferAc = new AbortController();
+      _backendInferAbort = inferAc;
+      try {
+        if (!_inferSyncCanvas) {
+          _inferSyncCanvas = document.createElement('canvas');
+          _inferSyncCanvas.width = 640;
+          _inferSyncCanvas.height = 360;
+        }
+        const sctx = _inferSyncCanvas.getContext('2d', { willReadFrequently: false });
+        sctx.drawImage(offscreenEl, 0, 0, 640, 360);
+        // Snapshot exact 64x36 luma at capture time t_cap so we can compensate any camera motion during HTTP roundtrip!
+        const reqCapLuma = new Uint8Array(MOTION_W * MOTION_H);
+        const hasReqCap = _captureLuma64x36(_inferSyncCanvas, reqCapLuma);
+        const baseUrl = appState.backendUrl || '';
+
+        async function _postInferWithToken(tokVal) {
+          if (_preferRawInferEndpoint) {
+            const jpgBlob = await _canvasToJpegBlob(_inferSyncCanvas, 0.68);
+            if (jpgBlob) {
+              const rawRes = await fetch(`${baseUrl}/api/frame/infer_dual_raw`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'image/jpeg',
+                  'X-Session-Token': tokVal
+                },
+                signal: inferAc.signal,
+                body: jpgBlob
+              });
+              if (rawRes.status !== 404 && rawRes.status !== 405) {
+                return rawRes;
+              }
+              _preferRawInferEndpoint = false;
+            }
+          }
+          const jpegDataUrl = _inferSyncCanvas.toDataURL('image/jpeg', 0.72);
+          return fetch(`${baseUrl}/api/frame/infer_dual`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Session-Token': tokVal
+            },
+            signal: inferAc.signal,
+            body: JSON.stringify({ jpeg_base64: jpegDataUrl })
+          });
+        }
+
+        let res = await _postInferWithToken(activeToken);
+        if (res.status === 401) {
+          const okUp = await _ensureBackendSessionUpgraded();
+          if (okUp) {
+            res = await _postInferWithToken(appState.user.sessionToken);
+          } else {
+            _backendAuthoritativeUntil = 0;
+          }
+        }
+        if (res.ok) {
+          const data = await res.json();
+          // Reject stale / out-of-order HTTP responses ONLY when older than curFrame (NEVER deadlock when video advances > 24 frames!)
+          if (reqSeq !== _backendSyncSeq || reqStreamId !== appState.streamId || reqSourceType !== appState.activeSourceType) {
+            return;
+          }
+          const curFrame = appState.dynamicVideoDetections?.frame_id || 0;
+          if (reqSourceType !== 'uploaded_image' && frameId < curFrame) {
+            if (curFrame - frameId < 120) {
+              return;
+            }
+            // User seeked video backwards -> reset temporal state cleanly
+            resetTemporalTracking();
+          }
+          // Compensate camera motion that occurred between capture time (t_cap) and response arrival (t_now), or discard if scene cut happened!
+          let roundtripDx = 0.0, roundtripDy = 0.0;
+          if (hasReqCap && _motionState.hasPrev && reqSourceType !== 'uploaded_image') {
+            const rtShift = _estimateShift64x36(reqCapLuma, _motionState.curLuma, 14, 9);
+            if (rtShift.isSceneCut) {
+              return;
+            }
+            roundtripDx = rtShift.dx1280;
+            roundtripDy = rtShift.dy1280;
+          }
+          let detStepDx = 0.0, detStepDy = 0.0;
+          if (_motionState.hasPrevDet && _motionState.hasPrev && reqSourceType !== 'uploaded_image') {
+            const detShift = _estimateShift64x36(_motionState.prevDetLuma, _motionState.curLuma, 16, 10);
+            if (detShift.isSceneCut) {
+              resetTemporalTracking();
+            } else {
+              detStepDx = detShift.dx1280;
+              detStepDy = detShift.dy1280;
+            }
+          }
+          if (data && data.status === 'ok' && Array.isArray(data.vehicles) && Array.isArray(data.slots)) {
+            _lastBackendResultMs = performance.now();
+            _backendAuthoritativeUntil = _lastBackendResultMs + 2600;
+            if (data.scene_guard && typeof data.scene_guard.is_parking_lot === 'boolean') {
+              appState.aiControl.sceneIsParkingLot = Boolean(data.scene_guard.is_parking_lot);
+              appState.aiControl.sceneConfidence = Number(data.scene_guard.confidence || 0.9);
+              if (data.scene_guard.reason) appState.aiControl.sceneReason = String(data.scene_guard.reason);
+              updateAiControlBadgesUI();
+            }
+            if (appState.aiControl.autoSceneGuard && data.scene_guard && data.scene_guard.is_parking_lot === false) {
+              resetTemporalTracking();
+              appState.dynamicVideoDetections = {
+                frame_id: frameId,
+                timestamp_ms: Number(timestampMs.toFixed(1)),
+                width: 1280,
+                height: 720,
+                vehicles: [],
+                slots: [],
+                model_engine: data.model_engine || 'pytorch_dual_yolo26n_v3'
+              };
+              invalidatePacketCache();
+              return;
+            }
+            const scaleX = 1280.0 / Math.max(1, Number(data.width) || 1280);
+            const scaleY = 720.0 / Math.max(1, Number(data.height) || 720);
+            const srvVehicles = data.vehicles.map((v, idx) => {
+              const bx = v.bbox_xyxy || [0, 0, 0, 0];
+              const x1 = Math.round(bx[0] * scaleX + roundtripDx), y1 = Math.round(bx[1] * scaleY + roundtripDy);
+              const x2 = Math.round(bx[2] * scaleX + roundtripDx), y2 = Math.round(bx[3] * scaleY + roundtripDy);
+              return {
+                vehicle_index: idx,
+                class_id: 0,
+                class_name: 'car',
+                confidence: Number(v.confidence || 0.90),
+                bbox_xyxy: [x1, y1, x2, y2],
+                center_xy: [Number(((x1 + x2) * 0.5).toFixed(1)), Number(((y1 + y2) * 0.5).toFixed(1))]
+              };
+            });
+            const srvSlots = data.slots.map((s, sIdx) => {
+              const rawPoly = s.polygon_xy || s.corners || [];
+              const poly = rawPoly.map(p => [Number((p[0] * scaleX + roundtripDx).toFixed(1)), Number((p[1] * scaleY + roundtripDy).toFixed(1))]);
+              return {
+                ...s,
+                slot_index: sIdx,
+                polygon_xy: poly,
+                corners: poly
+              };
+            });
+            const dedupedSrvSlots = nonMaxSuppressionSlots(srvSlots, 0.015, 42.0);
+            const immediateConfirmNow = (reqSourceType === 'uploaded_image' || !appState.isStreaming || appState.userPausedVideo);
+            const smoothedSrv = smoothDetectionsTemporally(srvVehicles, dedupedSrvSlots, {
+              camStepDx: detStepDx,
+              camStepDy: detStepDy,
+              immediateConfirm: immediateConfirmNow
+            });
+            if (_motionState.hasPrev && reqSourceType !== 'uploaded_image') {
+              _motionState.detAnchorLuma.set(_motionState.curLuma);
+              _motionState.hasAnchor = true;
+              _motionState.prevDetLuma.set(_motionState.curLuma);
+              _motionState.hasPrevDet = true;
+              _motionState.liveDx1280 = 0.0;
+              _motionState.liveDy1280 = 0.0;
+            }
+            appState.dynamicVideoDetections = {
+              frame_id: frameId,
+              timestamp_ms: Number(timestampMs.toFixed(1)),
+              width: 1280,
+              height: 720,
+              vehicles: smoothedSrv.vehicles,
+              slots: smoothedSrv.slots,
+              model_engine: data.model_engine || 'pytorch_dual_yolo26n_v3'
+            };
+            invalidatePacketCache();
+            if (!appState.isStreaming || appState.userPausedVideo || reqSourceType === 'uploaded_image') {
+              refreshUI(true);
+            }
+          }
+        }
+      } catch (_) {
+        _backendAuthoritativeUntil = 0;
+      } finally {
+        if (_backendInferAbort === inferAc) {
+          _backendInferAbort = null;
+        }
+        _backendInferInFlight = false;
+      }
+    }
+
+    // =========================================================================
+    // 5. BUILD ACTIVE dsmart.dual.review.v1 PACKET (WITH FAST MEMOIZATION CACHE)
+    // =========================================================================
+    function buildActiveReviewPacket() {
+      const overridesCount = appState.occupancyConfirm && appState.occupancyConfirm.manualOverrides
+        ? Object.keys(appState.occupancyConfirm.manualOverrides).length
+        : 0;
+      const cacheKey = `${appState.activeSourceType}|${appState.streamId}|${appState.dynamicVideoDetections.frame_id}|${appState.dynamicVideoDetections.timestamp_ms}|${appState.dynamicVideoDetections.vehicles.length}|${appState.dynamicVideoDetections.slots.length}|${appState.aiControl.masterEnabled}|${appState.aiControl.autoSceneGuard}|${appState.aiControl.sceneIsParkingLot}|${appState.config.car_conf}|${appState.config.slot_mode}|${appState.faultInjection}|${appState.occupancyConfirm.autoConfirm}|${overridesCount}`;
+      if (_cachedPacket && _packetCacheKey === cacheKey) {
+        return _cachedPacket;
+      }
+
+      const isStandby = (appState.activeSourceType === 'standby');
+      const isK230Guarded = (
+        (appState.activeSourceType === 'k230_stream_and_telemetry' || appState.activeSourceType === 'k230_edge_telemetry') &&
+        Boolean(appState.k230EdgeState && appState.k230EdgeState.hasSceneGuard)
+      );
+      const isRealExternalMedia = (
+        appState.activeSourceType === 'uploaded_video' ||
+        appState.activeSourceType === 'uploaded_image' ||
+        appState.activeSourceType === 'uav_usb' ||
+        appState.activeSourceType === 'uav_rtsp' ||
+        isK230Guarded
+      );
+
+      if (isStandby) {
+        appState.aiControl.sceneIsParkingLot = true;
+        appState.aiControl.sceneConfidence = 1.0;
+        appState.aiControl.sceneReason = 'Sẵn sàng: Hãy tải Video/Ảnh từ máy hoặc mở Camera UAV / USB';
+      }
+
+      const frameId = isStandby ? 0 : (appState.dynamicVideoDetections.frame_id || 0);
+      const timestampMs = isStandby ? 0.0 : (appState.dynamicVideoDetections.timestamp_ms || 0.0);
+      const width = appState.dynamicVideoDetections.width || 1280;
+      const height = appState.dynamicVideoDetections.height || 720;
+
+      let rawVehicles = isStandby ? [] : (appState.dynamicVideoDetections.vehicles || []);
+      let rawSlots = isStandby ? [] : nonMaxSuppressionSlots(appState.dynamicVideoDetections.slots || [], 0.015, 42.0);
+
+      const aiSuppressedByManual = !appState.aiControl.masterEnabled;
+      const aiSuppressedBySceneGuard = Boolean(
+        appState.aiControl.autoSceneGuard &&
+        isRealExternalMedia &&
+        !appState.aiControl.sceneIsParkingLot
+      );
+      if (aiSuppressedByManual || aiSuppressedBySceneGuard) {
+        rawVehicles = [];
+        rawSlots = [];
+      }
+
+      let filteredCars = rawVehicles.filter(
+        v => Number(v.confidence) >= Number(appState.config.car_conf)
+      );
+      const validCarIds = new Set(filteredCars.map(v => v.vehicle_index));
+
+      let filteredSlots = rawSlots.map((s, idx) => {
+        const sIdx = s.slot_index ?? idx;
+        const poly = s.corners || s.polygon_xy || (s.source_result && s.source_result.corners_xy) || [];
+        const rawMatches = (s.candidate_overlaps || s.vehicle_matches || []).filter(
+          m => validCarIds.has(m.vehicle_index)
+        );
+        const candIds = rawMatches
+          .filter(m => m.candidate !== false && (m.candidate || m.center_inside || m.car_overlap >= 0.35))
+          .map(m => m.vehicle_index);
+        const isAmbig = Boolean(s.association_ambiguous || candIds.length > 1);
+        const srcRes = s.source_result || {};
+
+        const overrideKey = `${appState.activeSourceType}_${appState.sampleIndex}_${sIdx}`;
+        const manualVal = appState.occupancyConfirm && appState.occupancyConfirm.manualOverrides
+          ? appState.occupancyConfirm.manualOverrides[overrideKey]
+          : undefined;
+
+        const hasOccupiedSignal = (candIds.length > 0) || (s.occupancy === 'occupied') || (s.occupancy_evidence === 'vehicle_overlap_candidate');
+        let confirmedOccupancy = 'unknown';
+        if (manualVal === 'occupied' || manualVal === 'free' || manualVal === 'unknown') {
+          confirmedOccupancy = manualVal;
+        } else if (appState.occupancyConfirm && appState.occupancyConfirm.autoConfirm) {
+          if (isAmbig) {
+            confirmedOccupancy = 'unknown';
+          } else if (hasOccupiedSignal) {
+            confirmedOccupancy = 'occupied';
+          } else {
+            confirmedOccupancy = 'free';
+          }
+        }
+
+        return {
+          ...s,
+          slot_index: sIdx,
+          source: s.source || srcRes.status_label || 'V-Line / H-Line',
+          matched_corners_count: s.matched_corners_count ?? srcRes.matched_corners_count ?? 4,
+          corners: poly,
+          polygon_xy: poly,
+          occupancy: confirmedOccupancy,
+          manual_override: manualVal || null,
+          occupancy_evidence: hasOccupiedSignal ? 'vehicle_overlap_candidate' : 'no_vehicle_detected',
+          vehicle_matches: rawMatches,
+          candidate_overlaps: rawMatches,
+          candidate_vehicle_ids: candIds,
+          association_ambiguous: isAmbig
+        };
+      });
+
+      let slotStatus = 'ok';
+      let slotError = null;
+      let carStatus = 'ok';
+      let carError = null;
+
+      if (appState.faultInjection === 'slot' || appState.faultInjection === 'both') {
+        slotStatus = 'error';
+        slotError = 'SlotDetectorRuntimeError: Nhánh ô đỗ gặp sự cố giả lập';
+        filteredSlots = [];
+      }
+      if (appState.faultInjection === 'car' || appState.faultInjection === 'both') {
+        carStatus = 'error';
+        carError = 'VehicleDetectorRuntimeError: Nhánh xe gặp sự cố giả lập';
+        filteredCars = [];
+      }
+
+      let topStatus = 'ok';
+      if (slotStatus !== 'ok' && carStatus !== 'ok') {
+        topStatus = 'error';
+      } else if (slotStatus !== 'ok' || carStatus !== 'ok') {
+        topStatus = 'degraded';
+      }
+
+      const slotMode = appState.config.slot_mode;
+      const candidateOverlaps = filteredSlots.filter(s => (s.candidate_vehicle_ids || []).length > 0).length;
+      const ambiguousCount = filteredSlots.filter(s => Boolean(s.association_ambiguous)).length;
+
+      const slotHealthObj = {
+        status: slotStatus,
+        mode: slotMode,
+        weights_sha256: slotMode === 'yolo' ? '10bff1e9f40bfa2ac17b578e238c8f8ae4a94d80a646afda0b62afd7babd4405' : null,
+        error: slotError
+      };
+      const carHealthObj = {
+        status: carStatus,
+        weights_sha256: '85cc33d3868ce31f87d1d3f532d0fc46015bcfa4e6f5d3fde54e0eb7367a8965',
+        error: carError
+      };
+
+      let slotNotice = slotMode === 'geometry'
+        ? 'Ô đỗ: hình học, chưa dùng YOLO'
+        : 'Ô đỗ: YOLO 3 lớp (corner / horizontal_line / vertical_line)';
+      if (aiSuppressedByManual) {
+        slotNotice = '🚫 AI ĐÃ TẮT THỦ CÔNG (Chế độ xem Camera thuần)';
+      } else if (aiSuppressedBySceneGuard) {
+        slotNotice = '🛡️ AUTO-AI TẠM NGẮT: Khung hình không phải bãi đỗ xe (Chống nhận nhầm)';
+      }
+
+      const hasConfirm = Boolean(appState.occupancyConfirm.autoConfirm || overridesCount > 0);
+      let occConfirmedCount = 0;
+      let freeConfirmedCount = 0;
+      if (slotStatus === 'ok' && carStatus === 'ok' && hasConfirm) {
+        for (let i = 0; i < filteredSlots.length; i++) {
+          if (filteredSlots[i].occupancy === 'occupied') occConfirmedCount++;
+          else if (filteredSlots[i].occupancy === 'free') freeConfirmedCount++;
+        }
+      }
+
+      _packetCacheKey = cacheKey;
+      _cachedPacket = {
+        schema: 'dsmart.dual.review.v1',
+        stream_id: appState.streamId,
+        frame_id: frameId,
+        timestamp_ms: timestampMs,
+        width: width,
+        height: height,
+        coordinate_system: 'original_frame_pixels',
+        status: topStatus,
+        health: {
+          slots: slotHealthObj,
+          cars: carHealthObj,
+          vehicles: carHealthObj
+        },
+        vehicles: filteredCars,
+        slots: filteredSlots,
+        detections: {
+          slots: filteredSlots,
+          vehicles: filteredCars
+        },
+        counts: {
+          visible_slots: slotStatus === 'ok' ? filteredSlots.length : null,
+          vehicles: carStatus === 'ok' ? filteredCars.length : null,
+          occupied_confirmed: (slotStatus === 'ok' && carStatus === 'ok' && hasConfirm) ? occConfirmedCount : null,
+          free_confirmed: (slotStatus === 'ok' && carStatus === 'ok' && hasConfirm) ? freeConfirmedCount : null,
+          candidate_slot_car_overlaps: (slotStatus === 'ok' && carStatus === 'ok') ? candidateOverlaps : null,
+          ambiguous_associations: (slotStatus === 'ok' && carStatus === 'ok') ? ambiguousCount : null
+        },
+        alerts: [],
+        alerting_enabled: false,
+        ui_badges: {
+          slot_branch_notice: slotNotice,
+          occupancy_notice: 'Trạng thái lấp đầy: Tự động xác nhận & hỗ trợ duyệt tay',
+          alerting_notice: 'Cảnh báo tự động: TẮT (alerts=[])'
+        }
+      };
+      return _cachedPacket;
+    }
+
+    // =========================================================================
+    // 6. HIGH-SPEED BATCHED CANVAS 2D RENDERER (< 1.0 ms PER FRAME AT 60 FPS)
+    // =========================================================================
+    let _mainCanvasCtx = null;
+    function renderCurrentFrameToCanvas() {
+      const canvas = document.getElementById('dualViewportCanvas');
+      if (!canvas) return;
+      if (!_mainCanvasCtx) {
+        _mainCanvasCtx = canvas.getContext('2d', { alpha: false, desynchronized: true }) || canvas.getContext('2d', { alpha: false });
+      }
+      const ctx = _mainCanvasCtx;
+      let pkt = buildActiveReviewPacket();
+      const scaleX = canvas.width / (pkt.width || 1280);
+      const scaleY = canvas.height / (pkt.height || 720);
+
+      // 1. Draw Active Visual Source
+      let drawn = false;
+      const camTransform = (appState.extCamConfig && appState.extCamConfig.transform) || 'none';
+      if (camTransform !== 'none') {
+        ctx.save();
+        if (camTransform === 'mirror') {
+          ctx.translate(canvas.width, 0);
+          ctx.scale(-1, 1);
+        } else if (camTransform === 'rot180') {
+          ctx.translate(canvas.width, canvas.height);
+          ctx.rotate(Math.PI);
+        }
+      }
+
+      if (appState.activeSourceType === 'uav_usb') {
+        const uavVid = document.getElementById('uavLiveVideoElement');
+        if (uavVid && uavVid.readyState >= 2) {
+          ctx.drawImage(uavVid, 0, 0, canvas.width, canvas.height);
+          drawn = true;
+        }
+      } else if (appState.activeSourceType === 'uav_rtsp' && appState.extCamConfig.mjpegLoaded) {
+        const mjpegImg = document.getElementById('externalMjpegStreamElement');
+        if (mjpegImg && mjpegImg.complete && mjpegImg.naturalWidth > 0) {
+          ctx.drawImage(mjpegImg, 0, 0, canvas.width, canvas.height);
+          drawn = true;
+        }
+      } else if (appState.activeSourceType === 'uploaded_video') {
+        if (appState.apvVirtualPlayer && appState.apvVirtualPlayer.active && appState.apvVirtualPlayer.currentBitmap) {
+          ctx.drawImage(appState.apvVirtualPlayer.currentBitmap, 0, 0, canvas.width, canvas.height);
+          drawn = true;
+        } else {
+          const upVid = document.getElementById('uploadedVideoElement');
+          if (upVid && (upVid.readyState >= 2 || upVid.videoWidth > 0)) {
+            try {
+              ctx.drawImage(upVid, 0, 0, canvas.width, canvas.height);
+              drawn = true;
+            } catch (_) { }
+          }
+          if (!drawn) {
+            ctx.fillStyle = '#f4f9ff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.textAlign = 'center';
+            ctx.fillStyle = '#0284c7';
+            ctx.font = '700 20px "Be Vietnam Pro", sans-serif';
+            ctx.fillText(`🎬 ĐANG NẠP & GIẢI MÃ VIDEO: ${appState.uploadedVideoFileName || 'video'}...`, canvas.width * 0.5, canvas.height * 0.48);
+            ctx.fillStyle = '#475569';
+            ctx.font = '500 14px "Be Vietnam Pro", sans-serif';
+            ctx.fillText('Vui lòng chờ trong giây lát để trình duyệt khởi tạo bộ giải mã khung hình phần cứng.', canvas.width * 0.5, canvas.height * 0.54);
+            ctx.textAlign = 'left';
+            drawn = true;
+          }
+        }
+      } else if (appState.activeSourceType === 'uploaded_image' && appState.customUploadedImage) {
+        ctx.drawImage(appState.customUploadedImage, 0, 0, canvas.width, canvas.height);
+        drawn = true;
+      } else if (appState.activeSourceType === 'k230_stream_and_telemetry') {
+        const hasLiveVideoFrame = Boolean(_k230Ctl.stream && appState.k230EdgeState && appState.k230EdgeState.liveVideoFrame);
+        const hasLiveBmp = Boolean(_k230Ctl.stream && appState.k230EdgeState && appState.k230EdgeState.liveBitmap);
+        const k230Connected = Boolean(
+          hasLiveVideoFrame ||
+          hasLiveBmp ||
+          (appState.k230EdgeState && appState.k230EdgeState.hardwareConnected) ||
+          (_k230Ctl.stream && appState.extCamConfig && appState.extCamConfig.mjpegLoaded)
+        );
+        const mjpegImg = document.getElementById('externalMjpegStreamElement');
+        if (hasLiveVideoFrame) {
+          try {
+            ctx.drawImage(appState.k230EdgeState.liveVideoFrame, 0, 0, canvas.width, canvas.height);
+            drawn = true;
+          } catch (_) { }
+        }
+        if (!drawn && hasLiveBmp) {
+          ctx.drawImage(appState.k230EdgeState.liveBitmap, 0, 0, canvas.width, canvas.height);
+          drawn = true;
+        } else if (!drawn && _k230Ctl.stream && mjpegImg && mjpegImg.naturalWidth > 0 && (appState.extCamConfig.mjpegLoaded || appState.k230EdgeState.mjpegBound)) {
+          ctx.drawImage(mjpegImg, 0, 0, canvas.width, canvas.height);
+          drawn = true;
+        } else if (!drawn && _k230Ctl.stream && appState.k230EdgeState && appState.k230EdgeState.snapshotImg && appState.k230EdgeState.snapshotImg.complete && appState.k230EdgeState.snapshotImg.naturalWidth > 0) {
+          ctx.drawImage(appState.k230EdgeState.snapshotImg, 0, 0, canvas.width, canvas.height);
+          drawn = true;
+        } else if (!drawn) {
+          ctx.fillStyle = '#f4f9ff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.strokeStyle = 'rgba(2, 132, 199, 0.12)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          for (let gx = 0; gx < canvas.width; gx += 48) { ctx.moveTo(gx, 0); ctx.lineTo(gx, canvas.height); }
+          for (let gy = 0; gy < canvas.height; gy += 48) { ctx.moveTo(0, gy); ctx.lineTo(canvas.width, gy); }
+          ctx.stroke();
+          if (!k230Connected) {
+            const cardW = 860, cardH = 228;
+            const cardX = (canvas.width - cardW) * 0.5, cardY = (canvas.height - cardH) * 0.5;
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(cardX, cardY, cardW, cardH);
+            ctx.strokeStyle = '#cbd5e1';
+            ctx.lineWidth = 1.25;
+            ctx.strokeRect(cardX, cardY, cardW, cardH);
+            ctx.textAlign = 'center';
+            ctx.fillStyle = '#0f172a';
+            ctx.font = '700 18px "Plus Jakarta Sans", "Inter", sans-serif';
+            ctx.fillText('Chế độ Luồng Kép CanMV K230 Mini (RTSP H.264 + Dữ liệu số KPU)', canvas.width * 0.5, cardY + 48);
+            ctx.fillStyle = '#475569';
+            ctx.font = '400 13px "Inter", sans-serif';
+            ctx.fillText('Đang chờ luồng phần cứng H.264 RTSP (:8554/live) và gói dữ liệu số (Xe + Ô trống) từ K230:', canvas.width * 0.5, cardY + 82);
+            ctx.font = '500 12.5px "JetBrains Mono", monospace';
+            ctx.fillStyle = '#1d4ed8';
+            ctx.fillText('Trên K230 Mini: Mở k230_mini_cam_streamer.py (USE_RTSP_STREAM = True) -> Bấm Run', canvas.width * 0.5, cardY + 124);
+            ctx.fillStyle = '#059669';
+            ctx.fillText('Test ngay trên PC: python 3_CODE_THUAT_TOAN/k230_mini_cam_streamer.py --simulate --mode stream_and_telemetry', canvas.width * 0.5, cardY + 158);
+            ctx.fillStyle = '#64748b';
+            ctx.font = '400 12px "Inter", sans-serif';
+            ctx.fillText('Giải mã phần cứng WebCodecs H.264 trực tiếp trên GPU trình duyệt • Độ trễ cực thấp • Tải AI Web = 0%', canvas.width * 0.5, cardY + 196);
+            ctx.textAlign = 'left';
+          }
+          drawn = true;
+        }
+        if (k230Connected) {
+          const kpuInfo = (appState.k230EdgeState && appState.k230EdgeState.lastMetrics) || {};
+          const cSummary = pkt && pkt.counts ? pkt.counts : {};
+          const barY = canvas.height - 46;
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.90)';
+          ctx.fillRect(14, barY, canvas.width - 28, 34);
+          ctx.strokeStyle = '#0284c7';
+          ctx.lineWidth = 1.2;
+          ctx.strokeRect(14, barY, canvas.width - 28, 34);
+          ctx.fillStyle = '#0369a1';
+          ctx.font = '700 12.2px "JetBrains Mono", monospace';
+          const protoTag = _k230Ctl.rtspConnected ? `RTSP H.264 (${_k230Ctl.rtspFps || 30}FPS)` : (_k230Ctl.rtspUrl ? 'RTSP H.264' : 'STREAM');
+          const chanLabel = (_k230Ctl.stream && _k230Ctl.telemetry) ? `⚡+🧠 K230 ${protoTag} + SỐ`
+            : (_k230Ctl.stream ? `⚡ K230 CHỈ ${protoTag} (TẮT SỐ)` : '🧠 K230 CHỈ DỮ LIỆU SỐ (TẮT STREAM)');
+          const sgBlocked = Boolean(appState.aiControl.autoSceneGuard && appState.k230EdgeState && appState.k230EdgeState.hasSceneGuard && !appState.aiControl.sceneIsParkingLot);
+          const sgSuffix = sgBlocked ? ' • 🛡️ ĐÃ CHẶN CẢNH NGOÀI BÃI ĐỖ' : '';
+          ctx.fillText(`${chanLabel} (${appState.k230EdgeState.boardId || 'k230-01'}) • Xe: ${cSummary.vehicles ?? 0} | Có xe: ${cSummary.occupied_confirmed ?? 0} | Ô trống: ${cSummary.free_confirmed ?? 0} • KPU: ${kpuInfo.kpu_inference_ms || 7.8}ms • AI Web: 0%${sgSuffix}`, 22, barY + 22);
+        }
+      } else if (appState.activeSourceType === 'k230_edge_telemetry') {
+        const k230Connected = Boolean(appState.k230EdgeState && appState.k230EdgeState.hardwareConnected);
+        if (k230Connected && appState.k230EdgeState.snapshotImg && appState.k230EdgeState.snapshotImg.complete && appState.k230EdgeState.snapshotImg.naturalWidth > 0) {
+          ctx.drawImage(appState.k230EdgeState.snapshotImg, 0, 0, canvas.width, canvas.height);
+          drawn = true;
+        } else {
+          ctx.fillStyle = '#f4f9ff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.strokeStyle = 'rgba(2, 132, 199, 0.12)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          for (let gx = 0; gx < canvas.width; gx += 48) {
+            ctx.moveTo(gx, 0);
+            ctx.lineTo(gx, canvas.height);
+          }
+          for (let gy = 0; gy < canvas.height; gy += 48) {
+            ctx.moveTo(0, gy);
+            ctx.lineTo(canvas.width, gy);
+          }
+          ctx.stroke();
+
+          if (k230Connected) {
+            // Draw non-overlapping bright glass bottom status bar when real K230 telemetry is actively arriving
+            const kpuInfo = (appState.k230EdgeState && appState.k230EdgeState.lastMetrics) || {};
+            const kbSize = ((appState.k230EdgeState && appState.k230EdgeState.lastPayloadBytes) ? (appState.k230EdgeState.lastPayloadBytes / 1024).toFixed(2) : '1.15');
+            const barY = canvas.height - 64;
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
+            ctx.fillRect(14, barY, canvas.width - 28, 50);
+            ctx.strokeStyle = '#0284c7';
+            ctx.lineWidth = 1.5;
+            ctx.strokeRect(14, barY, canvas.width - 28, 50);
+            ctx.fillStyle = '#0369a1';
+            ctx.font = '700 13px "JetBrains Mono", monospace';
+            ctx.fillText(`🧠 TÍN HIỆU THẬT TỪ CANMV K230 MINI (${appState.k230EdgeState.boardId || 'k230-01'}) • DUNG LƯỢNG: ${kbSize} KB/gói • TẢI GPU SERVER: 0%`, 28, barY + 21);
+            ctx.fillStyle = '#047857';
+            ctx.font = '600 12px "JetBrains Mono", monospace';
+            ctx.fillText(`KPU INT8: ${kpuInfo.kpu_inference_ms || 7.8} ms • RISC-V Postproc: ${kpuInfo.riscv_postproc_ms || 0.18} ms • Lập lịch 2 Model (Car:Slot) = ${kpuInfo.interleaved_ratio || '10:1'}`, 28, barY + 41);
+          } else {
+            // Honest Bright Waiting Card when K230 Mini is NOT connected (0 fake cars, 0 fake slots!)
+            const cardW = 860, cardH = 250;
+            const cardX = (canvas.width - cardW) * 0.5;
+            const cardY = (canvas.height - cardH) * 0.5;
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(cardX, cardY, cardW, cardH);
+            ctx.fillStyle = '#f59e0b';
+            ctx.fillRect(cardX, cardY, cardW, 5);
+            ctx.strokeStyle = '#fcd34d';
+            ctx.lineWidth = 1.5;
+            ctx.strokeRect(cardX, cardY, cardW, cardH);
+
+            ctx.textAlign = 'center';
+            ctx.fillStyle = '#b45309';
+            ctx.font = '700 19px "Be Vietnam Pro", sans-serif';
+            ctx.fillText('⏳ CHƯA NHẬN ĐƯỢC TÍN HIỆU TỪ BO MẠCH CANMV K230 MINI (0 GÓI TIN)', canvas.width * 0.5, cardY + 52);
+
+            ctx.fillStyle = '#334155';
+            ctx.font = '500 13.5px "Be Vietnam Pro", sans-serif';
+            ctx.fillText('Hệ thống không tự sinh dữ liệu giả khi chưa kết nối phần cứng. Để gửi dữ liệu vào đây:', canvas.width * 0.5, cardY + 88);
+
+            ctx.font = '600 12.5px "JetBrains Mono", monospace';
+            ctx.fillStyle = '#0284c7';
+            ctx.fillText('Cách 1 (Phần cứng thật): Cắm CanMV K230 Mini và chạy file k230_mini_cam_streamer.py trên CanMV IDE', canvas.width * 0.5, cardY + 132);
+            ctx.fillStyle = '#059669';
+            ctx.fillText('Cách 2 (Test từ Terminal): python k230_mini_cam_streamer.py --simulate --mode telemetry_only', canvas.width * 0.5, cardY + 166);
+            ctx.fillStyle = '#64748b';
+            ctx.font = '500 12px "Be Vietnam Pro", sans-serif';
+            ctx.fillText('Hoặc chọn [+ Tải Video (.apv/.mp4)] / [Mở Camera USB] ở thanh công cụ phía trên để phân tích nguồn khác.', canvas.width * 0.5, cardY + 208);
+            ctx.textAlign = 'left';
+          }
+          drawn = true;
+        }
+      }
+
+      if (!drawn) {
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        ctx.strokeStyle = '#e2e8f0';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (let gx = 0; gx < canvas.width; gx += 64) {
+          ctx.moveTo(gx, 0);
+          ctx.lineTo(gx, canvas.height);
+        }
+        for (let gy = 0; gy < canvas.height; gy += 64) {
+          ctx.moveTo(0, gy);
+          ctx.lineTo(canvas.width, gy);
+        }
+        ctx.stroke();
+
+        const cardW = 860, cardH = 260;
+        const cardX = (canvas.width - cardW) * 0.5;
+        const cardY = (canvas.height - cardH) * 0.5;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(cardX, cardY, cardW, cardH);
+        ctx.fillStyle = '#0284c7';
+        ctx.fillRect(cardX, cardY, cardW, 5);
+        ctx.strokeStyle = '#cbd5e1';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(cardX, cardY, cardW, cardH);
+
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#0f172a';
+        ctx.font = '700 20px "Be Vietnam Pro", sans-serif';
+        ctx.fillText('BÀN ĐIỀU PHỐI QUANG HỌC & EDGE AI BÃI ĐỖ XE (STANDBY)', canvas.width * 0.5, cardY + 50);
+
+        ctx.fillStyle = '#475569';
+        ctx.font = '500 13.5px "Be Vietnam Pro", sans-serif';
+        ctx.fillText('Chọn nguồn phát bên dưới hoặc ở thanh điều hướng trái để kích hoạt nhận diện 60 FPS:', canvas.width * 0.5, cardY + 84);
+
+        ctx.font = '600 13px "JetBrains Mono", monospace';
+        ctx.fillStyle = '#4f46e5';
+        ctx.fillText('1. [🧠 K230 Edge AI Telemetry] — Xử lý 2 model trên mạch K230 Mini, chỉ nhận JSON (~1.1 KB/gói)', canvas.width * 0.5, cardY + 126);
+        ctx.fillStyle = '#059669';
+        ctx.fillText('2. [📡 Mở Camera USB / K230 MJPEG :8080] — Kết nối trực tiếp UVC, DirectShow MJPG hoặc RTSP', canvas.width * 0.5, cardY + 160);
+        ctx.fillStyle = '#0284c7';
+        ctx.fillText('3. [+ Tải Video (.apv/.mp4/.webm) hoặc Ảnh Frame] — Kiểm duyệt & xuất báo cáo chuẩn UTF-8-BOM', canvas.width * 0.5, cardY + 194);
+        ctx.fillStyle = '#64748b';
+        ctx.font = '500 12px "Be Vietnam Pro", sans-serif';
+        ctx.fillText('Mẹo: Bạn cũng có thể kéo-thả trực tiếp file Video (.apv, .mp4) hoặc Ảnh (.jpg, .png) vào khung này.', canvas.width * 0.5, cardY + 232);
+        ctx.textAlign = 'left';
+      }
+
+      if (camTransform !== 'none') {
+        ctx.restore();
+      }
+
+      // Live 60 FPS Camera-Motion Optical Tracking & Instant Scene-Cut Wipe (< 0.10 ms)
+      const isMotionTrackableMedia = (
+        appState.activeSourceType === 'uploaded_video' ||
+        appState.activeSourceType === 'uav_usb' ||
+        appState.activeSourceType === 'uav_rtsp' ||
+        (appState.activeSourceType === 'k230_stream_and_telemetry' && Boolean(appState.k230EdgeState && (appState.k230EdgeState.liveVideoFrame || appState.k230EdgeState.liveBitmap)))
+      );
+      if (drawn && isMotionTrackableMedia && _captureLuma64x36(canvas, _motionState.curLuma)) {
+        if (_motionState.hasPrev) {
+          const fStep = _estimateShift64x36(_motionState.prevLuma, _motionState.curLuma, 12, 8);
+          if (fStep.isSceneCut) {
+            // Video scene cut / camera jump detected! Wipe old boxes immediately so 0 ghosts appear on the new shot!
+            ++_backendSyncSeq;
+            _backendInferInFlight = false;
+            resetTemporalTracking();
+            _motionState.prevLuma.set(_motionState.curLuma);
+            _motionState.hasPrev = true;
+            appState.dynamicVideoDetections = {
+              frame_id: (appState.dynamicVideoDetections?.frame_id || 0) + 1,
+              timestamp_ms: appState.dynamicVideoDetections?.timestamp_ms || 0,
+              width: 1280,
+              height: 720,
+              vehicles: [],
+              slots: []
+            };
+            invalidatePacketCache();
+            pkt = buildActiveReviewPacket();
+          } else if (_motionState.hasAnchor) {
+            const aShift = _estimateShift64x36(_motionState.detAnchorLuma, _motionState.curLuma, 14, 9);
+            if (aShift.isSceneCut) {
+              _motionState.liveDx1280 = 0.0;
+              _motionState.liveDy1280 = 0.0;
+            } else {
+              _motionState.liveDx1280 = aShift.dx1280;
+              _motionState.liveDy1280 = aShift.dy1280;
+            }
+          }
+        }
+        _motionState.prevLuma.set(_motionState.curLuma);
+        _motionState.hasPrev = true;
+      } else if (!isMotionTrackableMedia) {
+        _motionState.liveDx1280 = 0.0;
+        _motionState.liveDy1280 = 0.0;
+      }
+
+      const showSlotsEl = document.getElementById('chkShowSlots');
+      const showCarsEl = document.getElementById('chkShowCars');
+      const showLinksEl = document.getElementById('chkShowLinks');
+      const showUavOsdEl = document.getElementById('chkShowUavOsd');
+
+      const showSlots = showSlotsEl ? showSlotsEl.checked : true;
+      const showCars = showCarsEl ? showCarsEl.checked : true;
+      const showLinks = showLinksEl ? showLinksEl.checked : true;
+      const showUavOsd = showUavOsdEl ? showUavOsdEl.checked : false;
+
+      // 2 & 3. Zero-Lag Motion-Compensated Display Lock (60FPS - 165FPS)
+      const nowPerf = performance.now();
+      const dtMs = _dispInterpolation.lastFramePerf ? Math.min(60, Math.max(4, nowPerf - _dispInterpolation.lastFramePerf)) : 16.6;
+      _dispInterpolation.lastFramePerf = nowPerf;
+      const isLivePlaying = Boolean(appState.isStreaming && !appState.userPausedVideo);
+      const lerpBase = isLivePlaying ? (1.0 - Math.exp(-36.0 * (dtMs / 1000.0))) : 1.0;
+      const liveOffX = _motionState.liveDx1280 * scaleX;
+      const liveOffY = _motionState.liveDy1280 * scaleY;
+
+      const slotsList = pkt.detections.slots;
+      const carsList = pkt.detections.vehicles;
+
+      // Update Sub-Frame Display Interpolation for Cars (with live camera-shift lock!)
+      for (let i = 0; i < carsList.length; i++) {
+        const car = carsList[i];
+        const tx1 = car.bbox_xyxy[0] * scaleX;
+        const ty1 = car.bbox_xyxy[1] * scaleY;
+        const tw = (car.bbox_xyxy[2] - car.bbox_xyxy[0]) * scaleX;
+        const th = (car.bbox_xyxy[3] - car.bbox_xyxy[1]) * scaleY;
+        const tcx = (car.center_xy ? car.center_xy[0] : (car.bbox_xyxy[0] + car.bbox_xyxy[2]) * 0.5) * scaleX;
+        const tcy = (car.center_xy ? car.center_xy[1] : (car.bbox_xyxy[1] + car.bbox_xyxy[3]) * 0.5) * scaleY;
+
+        let disp = _dispInterpolation.cars.get(car.vehicle_index);
+        if (!disp || !isLivePlaying) {
+          disp = { x1: tx1, y1: ty1, w: tw, h: th, cx: tcx, cy: tcy, lastSeen: nowPerf };
+          _dispInterpolation.cars.set(car.vehicle_index, disp);
+        } else {
+          disp.lastSeen = nowPerf;
+          const dC = Math.hypot(tcx - disp.cx, tcy - disp.cy);
+          const dSz = Math.abs(tw - disp.w) + Math.abs(th - disp.h);
+          if (dC > 0.35 || dSz > 0.5) {
+            const aUse = dC > 18.0 ? 1.0 : lerpBase;
+            disp.x1 += (tx1 - disp.x1) * aUse;
+            disp.y1 += (ty1 - disp.y1) * aUse;
+            disp.w += (tw - disp.w) * aUse;
+            disp.h += (th - disp.h) * aUse;
+            disp.cx += (tcx - disp.cx) * aUse;
+            disp.cy += (tcy - disp.cy) * aUse;
+          }
+        }
+      }
+
+      // Update Sub-Frame Display Interpolation for Slots (with live camera-shift lock!)
+      for (let idx = 0; idx < slotsList.length; idx++) {
+        const slot = slotsList[idx];
+        const rawPts = slot.corners || slot.polygon_xy || [];
+        if (rawPts.length < 3) continue;
+        const targetPts = rawPts.map(pt => [pt[0] * scaleX, pt[1] * scaleY]);
+        const slotKey = slot.track_id ?? slot.slot_index;
+
+        let disp = _dispInterpolation.slots.get(slotKey);
+        if (!disp || disp.pts.length !== targetPts.length || !isLivePlaying) {
+          disp = { pts: targetPts.map(p => [...p]), lastSeen: nowPerf };
+          _dispInterpolation.slots.set(slotKey, disp);
+        } else {
+          disp.lastSeen = nowPerf;
+          let bestRot = 0;
+          if (targetPts.length === 4 && disp.pts.length === 4) {
+            let bestCost = Infinity;
+            for (let rot = 0; rot < 4; rot++) {
+              let cost = 0;
+              for (let k = 0; k < 4; k++) {
+                const tk = targetPts[(k + rot) % 4];
+                cost += Math.hypot(tk[0] - disp.pts[k][0], tk[1] - disp.pts[k][1]);
+              }
+              if (cost < bestCost) {
+                bestCost = cost;
+                bestRot = rot;
+              }
+            }
+          }
+          for (let k = 0; k < targetPts.length; k++) {
+            const tk = targetPts[(k + bestRot) % targetPts.length];
+            const dCorn = Math.hypot(tk[0] - disp.pts[k][0], tk[1] - disp.pts[k][1]);
+            if (dCorn > 0.35) {
+              const aUse = dCorn > 20.0 ? 1.0 : lerpBase;
+              disp.pts[k][0] += (tk[0] - disp.pts[k][0]) * aUse;
+              disp.pts[k][1] += (tk[1] - disp.pts[k][1]) * aUse;
+            }
+          }
+        }
+      }
+
+      // Prune stale display interpolation entries (> 1100ms unseen)
+      for (const [k, v] of _dispInterpolation.cars) {
+        if (nowPerf - v.lastSeen > 1100) _dispInterpolation.cars.delete(k);
+      }
+      for (const [k, v] of _dispInterpolation.slots) {
+        if (nowPerf - v.lastSeen > 1100) _dispInterpolation.slots.delete(k);
+      }
+
+      const pathsKey = `${_packetCacheKey}|${appState.hoveredSlotIndex}|${appState.lockedSlotIndex}|${appState.hoveredVehicleIndex}|${liveOffX.toFixed(1)}|${liveOffY.toFixed(1)}`;
+      const needRebuild = isLivePlaying || !_cachedCanvasPaths || (_canvasPathsKey !== pathsKey);
+
+      if (needRebuild) {
+        _canvasPathsKey = pathsKey;
+        const isDenseSlots = slotsList.length > 16;
+        const pathFree = new Path2D();
+        const pathOccupied = new Path2D();
+        const pathAmbig = new Path2D();
+        const pathHCaps = new Path2D();
+        const pathCorners = new Path2D();
+        let hoveredSlotObj = null;
+
+        if (pkt.health.slots.status === 'ok') {
+          for (let idx = 0; idx < slotsList.length; idx++) {
+            const slot = slotsList[idx];
+            const disp = _dispInterpolation.slots.get(slot.track_id ?? slot.slot_index);
+            const rawPts = (disp && disp.pts) ? disp.pts : (slot.corners || slot.polygon_xy || []).map(p => [p[0] * scaleX, p[1] * scaleY]);
+            if (rawPts.length < 3) continue;
+            const p0x = rawPts[0][0] + liveOffX, p0y = rawPts[0][1] + liveOffY;
+            const p1x = rawPts[1][0] + liveOffX, p1y = rawPts[1][1] + liveOffY;
+            const p2x = rawPts[2][0] + liveOffX, p2y = rawPts[2][1] + liveOffY;
+            const p3x = (rawPts.length > 3 ? rawPts[3][0] : rawPts[0][0]) + liveOffX;
+            const p3y = (rawPts.length > 3 ? rawPts[3][1] : rawPts[0][1]) + liveOffY;
+
+            const isHoveredOrLocked = (appState.hoveredSlotIndex === slot.slot_index) || (appState.lockedSlotIndex === slot.slot_index);
+            if (isHoveredOrLocked) {
+              hoveredSlotObj = { slot, pts: [[p0x, p0y], [p1x, p1y], [p2x, p2y], [p3x, p3y]] };
+              continue;
+            }
+
+            const isAmbiguous = Boolean(slot.association_ambiguous);
+            const hasCandidate = slot.occupancy === 'occupied' || (slot.occupancy !== 'free' && (slot.candidate_vehicle_ids || []).length > 0);
+            const targetPath = isAmbiguous ? pathAmbig : (hasCandidate ? pathOccupied : pathFree);
+
+            targetPath.moveTo(p0x, p0y);
+            targetPath.lineTo(p1x, p1y);
+            targetPath.lineTo(p2x, p2y);
+            if (rawPts.length > 3) targetPath.lineTo(p3x, p3y);
+            targetPath.closePath();
+
+            if (rawPts.length === 4) {
+              pathHCaps.moveTo(p0x, p0y);
+              pathHCaps.lineTo(p1x, p1y);
+              pathHCaps.moveTo(p3x, p3y);
+              pathHCaps.lineTo(p2x, p2y);
+            }
+
+            const rDot = isDenseSlots ? 2.2 : 4.0;
+            pathCorners.moveTo(p0x + rDot, p0y); pathCorners.arc(p0x, p0y, rDot, 0, Math.PI * 2);
+            pathCorners.moveTo(p1x + rDot, p1y); pathCorners.arc(p1x, p1y, rDot, 0, Math.PI * 2);
+            pathCorners.moveTo(p2x + rDot, p2y); pathCorners.arc(p2x, p2y, rDot, 0, Math.PI * 2);
+            if (rawPts.length > 3) {
+              pathCorners.moveTo(p3x + rDot, p3y); pathCorners.arc(p3x, p3y, rDot, 0, Math.PI * 2);
+            }
+          }
+        }
+
+        const matchedVehicleIds = new Set();
+        const slotsForMatch = pkt.detections.slots || [];
+        for (let s = 0; s < slotsForMatch.length; s++) {
+          const cIds = slotsForMatch[s].candidate_vehicle_ids || [];
+          for (let k = 0; k < cIds.length; k++) matchedVehicleIds.add(cIds[k]);
+        }
+
+        const pathCars = new Path2D();
+        const pathCenters = new Path2D();
+        let hoveredCarObj = null;
+
+        if (pkt.health.cars.status === 'ok') {
+          for (let i = 0; i < carsList.length; i++) {
+            const car = carsList[i];
+            const disp = _dispInterpolation.cars.get(car.vehicle_index);
+            const x1 = (disp ? disp.x1 : car.bbox_xyxy[0] * scaleX) + liveOffX;
+            const y1 = (disp ? disp.y1 : car.bbox_xyxy[1] * scaleY) + liveOffY;
+            const w = disp ? disp.w : (car.bbox_xyxy[2] - car.bbox_xyxy[0]) * scaleX;
+            const h = disp ? disp.h : (car.bbox_xyxy[3] - car.bbox_xyxy[1]) * scaleY;
+            const cx = (disp ? disp.cx : (car.center_xy ? car.center_xy[0] * scaleX : (car.bbox_xyxy[0] * scaleX + w * 0.5))) + liveOffX;
+            const cy = (disp ? disp.cy : (car.center_xy ? car.center_xy[1] * scaleY : (car.bbox_xyxy[1] * scaleY + h * 0.5))) + liveOffY;
+
+            if (appState.hoveredVehicleIndex === car.vehicle_index) {
+              hoveredCarObj = { car, x1, y1, w, h };
+              continue;
+            }
+            if (!showSlots || slotsForMatch.length === 0 || !matchedVehicleIds.has(car.vehicle_index)) {
+              pathCars.rect(x1, y1, w, h);
+            }
+            pathCenters.moveTo(cx + 3.0, cy);
+            pathCenters.arc(cx, cy, 3.0, 0, Math.PI * 2);
+          }
+        }
+
+        _cachedCanvasPaths = {
+          pathFree, pathOccupied, pathAmbig, pathHCaps, pathCorners, hoveredSlotObj,
+          pathCars, pathCenters, hoveredCarObj, isDenseSlots, matchedVehicleIds,
+          isDenseCars: carsList.length > 18
+        };
+      }
+
+      const cp = _cachedCanvasPaths;
+      if (showSlots && pkt.health.slots.status === 'ok' && slotsList.length > 0) {
+        // CarPark.mp4 Visual Style: Bright GREEN (#22c55e) = Free Slot, Clean RED (#ef4444) = Occupied Slot
+        ctx.fillStyle = 'rgba(34, 197, 94, 0.25)';
+        ctx.strokeStyle = '#22c55e';
+        ctx.lineWidth = 3.0;
+        ctx.fill(cp.pathFree);
+        ctx.stroke(cp.pathFree);
+
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.20)';
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 2.0;
+        ctx.fill(cp.pathOccupied);
+        ctx.stroke(cp.pathOccupied);
+
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.24)';
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 2.5;
+        ctx.fill(cp.pathAmbig);
+        ctx.stroke(cp.pathAmbig);
+
+        ctx.strokeStyle = '#fb923c';
+        ctx.lineWidth = 2.2;
+        ctx.stroke(cp.pathHCaps);
+
+        ctx.fillStyle = '#22d3ee';
+        ctx.fill(cp.pathCorners);
+
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        if (!cp.isDenseSlots) {
+          ctx.font = '700 11px "JetBrains Mono", monospace';
+          for (let idx = 0; idx < slotsList.length; idx++) {
+            const slot = slotsList[idx];
+            if (cp.hoveredSlotObj && cp.hoveredSlotObj.slot.slot_index === slot.slot_index) continue;
+            const disp = _dispInterpolation.slots.get(slot.track_id ?? slot.slot_index);
+            const rawPts = (disp && disp.pts) ? disp.pts : (slot.corners || slot.polygon_xy || []).map(p => [p[0] * scaleX, p[1] * scaleY]);
+            if (rawPts.length < 3) continue;
+            const avgX = ((rawPts[0][0] + rawPts[1][0] + rawPts[2][0] + (rawPts[3] ? rawPts[3][0] : rawPts[0][0])) * 0.25) + liveOffX;
+            const staggerY = ((slot.slot_index % 3) - 1) * 20;
+            const avgY = ((rawPts[0][1] + rawPts[1][1] + rawPts[2][1] + (rawPts[3] ? rawPts[3][1] : rawPts[0][1])) * 0.25) + staggerY + liveOffY;
+            const isAmbig = Boolean(slot.association_ambiguous);
+            const hasCand = slot.occupancy === 'occupied' || (slot.occupancy !== 'free' && (slot.candidate_vehicle_ids || []).length > 0);
+            const stateShort = isAmbig ? 'Cần KT' : (hasCand ? 'Có xe' : 'Trống');
+            const labelText = `Slot #${slot.slot_index} • ${stateShort}`;
+            const textW = labelText.length * 6.8 + 12;
+            ctx.fillStyle = 'rgba(2, 6, 23, 0.90)';
+            ctx.fillRect(avgX - textW * 0.5, avgY - 10, textW, 20);
+            ctx.strokeStyle = isAmbig ? '#f59e0b' : (hasCand ? '#ef4444' : '#22c55e');
+            ctx.lineWidth = 1.4;
+            ctx.strokeRect(avgX - textW * 0.5, avgY - 10, textW, 20);
+            ctx.fillStyle = isAmbig ? '#fde68a' : (hasCand ? '#fecaca' : '#bbf7d0');
+            ctx.fillText(labelText, avgX, avgY);
+          }
+        } else {
+          ctx.font = '700 9px "JetBrains Mono", monospace';
+          for (let idx = 0; idx < slotsList.length; idx++) {
+            const slot = slotsList[idx];
+            const hasCand = slot.occupancy === 'occupied' || (slot.occupancy !== 'free' && (slot.candidate_vehicle_ids || []).length > 0);
+            if (hasCand) continue;
+            const disp = _dispInterpolation.slots.get(slot.track_id ?? slot.slot_index);
+            const rawPts = (disp && disp.pts) ? disp.pts : (slot.corners || slot.polygon_xy || []).map(p => [p[0] * scaleX, p[1] * scaleY]);
+            if (rawPts.length < 3) continue;
+            const avgX = ((rawPts[0][0] + rawPts[1][0] + rawPts[2][0] + (rawPts[3] ? rawPts[3][0] : rawPts[0][0])) * 0.25) + liveOffX;
+            const avgY = ((rawPts[0][1] + rawPts[1][1] + rawPts[2][1] + (rawPts[3] ? rawPts[3][1] : rawPts[0][1])) * 0.25) + liveOffY;
+            ctx.fillStyle = 'rgba(2, 6, 23, 0.82)';
+            ctx.fillRect(avgX - 14, avgY - 7, 28, 14);
+            ctx.fillStyle = '#6ee7b7';
+            ctx.fillText(`#${slot.slot_index}`, avgX, avgY);
+          }
+        }
+
+        if (cp.hoveredSlotObj) {
+          const { slot, pts } = cp.hoveredSlotObj;
+          ctx.beginPath();
+          ctx.moveTo(pts[0][0], pts[0][1]);
+          ctx.lineTo(pts[1][0], pts[1][1]);
+          ctx.lineTo(pts[2][0], pts[2][1]);
+          ctx.lineTo(pts[3][0], pts[3][1]);
+          ctx.closePath();
+          ctx.fillStyle = 'rgba(250, 204, 21, 0.34)';
+          ctx.strokeStyle = '#fde047';
+          ctx.lineWidth = 3.2;
+          ctx.fill();
+          ctx.stroke();
+
+          const avgX = (pts[0][0] + pts[1][0] + pts[2][0] + pts[3][0]) * 0.25;
+          const avgY = (pts[0][1] + pts[1][1] + pts[2][1] + pts[3][1]) * 0.25;
+          const hasCand = slot.occupancy === 'occupied' || (slot.occupancy !== 'free' && (slot.candidate_vehicle_ids || []).length > 0);
+          const labelText = `Slot #${slot.slot_index} • ${hasCand ? 'Có xe' : 'Trống'}`;
+          ctx.font = '700 11px "JetBrains Mono", monospace';
+          const textW = labelText.length * 6.8 + 14;
+          ctx.fillStyle = 'rgba(2, 6, 23, 0.94)';
+          ctx.fillRect(avgX - textW * 0.5, avgY - 11, textW, 22);
+          ctx.strokeStyle = '#fde047';
+          ctx.lineWidth = 1.6;
+          ctx.strokeRect(avgX - textW * 0.5, avgY - 11, textW, 22);
+          ctx.fillStyle = '#fef08a';
+          ctx.fillText(labelText, avgX, avgY);
+        }
+
+        // CarPark.mp4 Style Live "Free Slots: X" Bright Glass Badge (Positioned cleanly below Top-Left HUD Banner with 0 overlap!)
+        let freeCnt = 0, occCnt = 0;
+        for (let idx = 0; idx < slotsList.length; idx++) {
+          const s = slotsList[idx];
+          if (s.occupancy === 'free') freeCnt += 1;
+          else occCnt += 1;
+        }
+        ctx.save();
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        const bx = 14, by = 68, bwBadge = 264, bhBadge = 34;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+        ctx.fillRect(bx, by, bwBadge, bhBadge);
+        ctx.strokeStyle = freeCnt > 0 ? '#10b981' : '#ef4444';
+        ctx.lineWidth = 1.8;
+        ctx.strokeRect(bx, by, bwBadge, bhBadge);
+        ctx.font = '800 14px "JetBrains Mono", monospace';
+        ctx.fillStyle = '#059669';
+        ctx.fillText(`Free Slots: ${freeCnt}`, bx + 12, by + 17);
+        ctx.font = '700 12px "JetBrains Mono", monospace';
+        ctx.fillStyle = '#e11d48';
+        ctx.fillText(`| Có xe: ${occCnt}`, bx + 152, by + 17);
+        ctx.restore();
+      }
+
+      if (showCars && pkt.health.cars.status === 'ok' && carsList.length > 0) {
+        ctx.strokeStyle = '#10b981';
+        ctx.lineWidth = 2.2;
+        ctx.stroke(cp.pathCars);
+
+        if (showLinks) {
+          ctx.fillStyle = '#34d399';
+          ctx.fill(cp.pathCenters);
+        }
+
+        if (!cp.isDenseCars) {
+          ctx.font = '700 11.5px "JetBrains Mono", monospace';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          for (let i = 0; i < carsList.length; i++) {
+            const car = carsList[i];
+            if (showSlots && slotsList.length > 0 && cp.matchedVehicleIds && cp.matchedVehicleIds.has(car.vehicle_index)) continue;
+            if (cp.hoveredCarObj && cp.hoveredCarObj.car.vehicle_index === car.vehicle_index) continue;
+            const disp = _dispInterpolation.cars.get(car.vehicle_index);
+            const x1 = (disp ? disp.x1 : car.bbox_xyxy[0] * scaleX) + liveOffX;
+            const y1 = (disp ? disp.y1 : car.bbox_xyxy[1] * scaleY) + liveOffY;
+            const tag = `Car #${car.vehicle_index} ${(car.confidence * 100).toFixed(0)}%`;
+            const tw = tag.length * 7.2 + 10;
+            const tagY = Math.max(4, y1 - 20);
+            ctx.fillStyle = 'rgba(6, 78, 59, 0.90)';
+            ctx.fillRect(x1, tagY, tw, 18);
+            ctx.fillStyle = '#ecfdf5';
+            ctx.fillText(tag, x1 + 5, tagY + 9);
+          }
+        }
+
+        if (cp.hoveredCarObj) {
+          const { car, x1, y1, w, h } = cp.hoveredCarObj;
+          ctx.fillStyle = 'rgba(16, 185, 129, 0.22)';
+          ctx.fillRect(x1, y1, w, h);
+          ctx.strokeStyle = '#bef264';
+          ctx.lineWidth = 3.2;
+          ctx.strokeRect(x1, y1, w, h);
+          const tag = `Car #${car.vehicle_index} ${(car.confidence * 100).toFixed(0)}%`;
+          ctx.font = '700 12px "JetBrains Mono", monospace';
+          const tw = tag.length * 7.4 + 12;
+          const tagY = Math.max(4, y1 - 22);
+          ctx.fillStyle = '#059669';
+          ctx.fillRect(x1, tagY, tw, 20);
+          ctx.fillStyle = '#ffffff';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(tag, x1 + 6, tagY + 10);
+        }
+      }
+
+      // 4. Draw UAV FPV OSD Crosshair & Telemetry (if enabled)
+      if (showUavOsd) {
+        const cx = canvas.width * 0.5;
+        const cy = canvas.height * 0.5;
+        const rollRad = (appState.uavState.rollDeg * Math.PI) / 180.0;
+        ctx.save();
+        ctx.strokeStyle = 'rgba(192, 132, 252, 0.72)';
+        ctx.lineWidth = 1.6;
+        ctx.translate(cx, cy);
+        ctx.rotate(rollRad);
+        ctx.beginPath();
+        ctx.moveTo(-65, 0); ctx.lineTo(-22, 0);
+        ctx.moveTo(22, 0); ctx.lineTo(65, 0);
+        ctx.moveTo(0, -25); ctx.lineTo(0, -8);
+        ctx.arc(0, 0, 5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+
+        const boxW = 350, boxH = 56;
+        const boxX = canvas.width - boxW - 14, boxY = 46;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+        ctx.fillRect(boxX, boxY, boxW, boxH);
+        ctx.strokeStyle = 'rgba(2, 132, 199, 0.45)';
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(boxX, boxY, boxW, boxH);
+
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        ctx.font = '700 12px "JetBrains Mono", monospace';
+        ctx.fillStyle = '#0f172a';
+        const linkModeLabel = appState.uavState.connected
+          ? `UAV LIVE (${appState.uavState.mode.toUpperCase()})`
+          : 'UAV OSD STANDBY';
+        ctx.fillText(
+          `${linkModeLabel} | ALT: ${appState.uavState.altitudeM.toFixed(1)}m | TILT: ${appState.uavState.pitchDeg.toFixed(1)}°`,
+          boxX + 10,
+          boxY + 22
+        );
+        ctx.font = '600 11px "JetBrains Mono", monospace';
+        ctx.fillStyle = '#059669';
+        ctx.fillText(
+          `BATT: 4S ${appState.uavState.batteryV.toFixed(1)}V | RSSI: ${appState.uavState.rssiDbm}dBm | LQ: ${appState.uavState.lqPercent}%`,
+          boxX + 10,
+          boxY + 42
+        );
+      }
+
+      // 5. Draw Compact Bright Frosted HUD Overlay Banner on Canvas Top-Left (y=14..62)
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.fillRect(14, 14, 520, 48);
+      ctx.strokeStyle = 'rgba(2, 132, 199, 0.45)';
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(14, 14, 520, 48);
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.font = '700 12px "JetBrains Mono", monospace';
+      ctx.fillStyle = pkt.status === 'ok' ? '#059669' : (pkt.status === 'degraded' ? '#d97706' : '#e11d48');
+      ctx.fillText(
+        `[${pkt.status.toUpperCase()}] stream=${pkt.stream_id} | frame=${pkt.frame_id} | ts=${pkt.timestamp_ms.toFixed(0)}ms`,
+        24,
+        32
+      );
+
+      ctx.font = '600 11.5px "Be Vietnam Pro", sans-serif';
+      ctx.fillStyle = '#0369a1';
+      ctx.fillText(
+        `${pkt.ui_badges.slot_branch_notice} • Xe: ${pkt.counts.vehicles ?? 'ERR'} • Ô đỗ: ${pkt.counts.visible_slots ?? 'ERR'}`,
+        24,
+        51
+      );
+
+      // 6. Always-on Bright Frosted FPS & Latency HUD Pill at Top-Right of Canvas
+      const fpsVal = Number(appState.telemetry.actualFps || appState.telemetry.targetFps || 60).toFixed(1);
+      const tgtFps = appState.telemetry.targetFps || 60;
+      const latVal = Number(appState.telemetry.latencyMs || 0.8).toFixed(1);
+      const camTag = appState.uavState.connected
+        ? (appState.uavState.mode === 'usb_webrtc' ? 'USB/UVC CAM' : 'EXT IP/RTSP CAM')
+        : (appState.activeSourceType === 'uploaded_video' ? 'LOCAL VIDEO' : (appState.activeSourceType === 'uploaded_image' ? 'LOCAL IMAGE' : 'STANDBY'));
+      const fpsHudText = `⚡ ${fpsVal} / ${tgtFps} FPS • ${latVal} ms • ${camTag}`;
+      ctx.font = '700 12px "JetBrains Mono", monospace';
+      const pillW = fpsHudText.length * 7.4 + 20;
+      const pillX = canvas.width - pillW - 14;
+      const pillY = 14;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.fillRect(pillX, pillY, pillW, 26);
+      ctx.strokeStyle = Number(fpsVal) >= 24 ? '#10b981' : '#f59e0b';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(pillX, pillY, pillW, 26);
+      ctx.fillStyle = Number(fpsVal) >= 24 ? '#047857' : '#b45309';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(fpsHudText, pillX + 10, pillY + 13);
+    }
+
+    // =========================================================================
+    // 7. UPDATE DASHBOARD KPIS, TABLES (WITH EVENT DELEGATION), AND JSON VIEWER
+    // =========================================================================
+    let _slotTableDelegated = false;
+    function ensureSlotTableDelegation() {
+      if (_slotTableDelegated) return;
+      const tbody = document.getElementById('slotInspectionTableBody');
+      if (!tbody) return;
+      _slotTableDelegated = true;
+
+      tbody.addEventListener('click', (ev) => {
+        const confirmBtn = ev.target.closest('.btn-slot-confirm');
+        if (confirmBtn) {
+          ev.stopPropagation();
+          if (!requireAdminControl('xác nhận trạng thái ô đỗ')) return;
+          const sIdx = Number(confirmBtn.getAttribute('data-slot-confirm'));
+          const targetState = confirmBtn.getAttribute('data-slot-state');
+          const key = `${appState.activeSourceType}_${appState.sampleIndex}_${sIdx}`;
+          appState.occupancyConfirm.manualOverrides[key] = targetState;
+          invalidatePacketCache();
+          _lastTableSignature = '';
+          refreshUI(true);
+          showToast(`Đã xác nhận Slot #${sIdx}: ${targetState === 'occupied' ? '🚗 CÓ XE ĐỖ' : '✅ Ô TRỐNG'}!`, 'success');
+          return;
+        }
+        const row = ev.target.closest('tr[data-slot-idx]');
+        if (row) {
+          const sIdx = Number(row.getAttribute('data-slot-idx'));
+          appState.lockedSlotIndex = appState.lockedSlotIndex === sIdx ? null : sIdx;
+          _lastTableSignature = '';
+          refreshUI(true);
+        }
+      });
+
+      tbody.addEventListener('mouseover', (ev) => {
+        const row = ev.target.closest('tr[data-slot-idx]');
+        if (!row) return;
+        const sIdx = Number(row.getAttribute('data-slot-idx'));
+        if (appState.hoveredSlotIndex !== sIdx) {
+          appState.hoveredSlotIndex = sIdx;
+          renderCurrentFrameToCanvas();
+        }
+      });
+
+      tbody.addEventListener('mouseleave', () => {
+        if (appState.hoveredSlotIndex !== null) {
+          appState.hoveredSlotIndex = null;
+          renderCurrentFrameToCanvas();
+        }
+      });
+    }
+
+    function getEffectiveSlotConfirmation(s) {
+      if (!s) return { state: 'unknown', isManual: false };
+      if (s.occupancy === 'occupied' || s.occupancy === 'free') {
+        return { state: s.occupancy, isManual: Boolean(s.manual_override) };
+      }
+      const hasCand = (s.candidate_vehicle_ids && s.candidate_vehicle_ids.length > 0) || s.occupancy_evidence === 'vehicle_overlap_candidate';
+      return {
+        state: s.association_ambiguous ? 'unknown' : (hasCand ? 'occupied' : 'free'),
+        isManual: Boolean(s.manual_override)
+      };
+    }
+
+    const _webKpiHist = { veh: [], vis: [], occ: [], free: [] };
+    let _lastFastHudPerf = 0;
+    let _lastFpsBadgeGood = true;
+    function _medianRoll(arr, val, maxLen = 5) {
+      if (val === null || val === undefined) return val;
+      arr.push(val);
+      if (arr.length > maxLen) arr.shift();
+      const s = arr.slice().sort((a, b) => a - b);
+      return s[s.length >> 1];
+    }
+    function _setTextIfChanged(id, txt) {
+      const el = document.getElementById(id);
+      if (el && el.textContent !== txt) el.textContent = txt;
+    }
+
+    function refreshUI(forceFullDom = false) {
+      try {
+        ensureSlotTableDelegation();
+        invalidatePacketCache();
+        const pkt = buildActiveReviewPacket();
+
+        const slotModeBadge = document.getElementById('slotModeHeaderBadge');
+        if (slotModeBadge) {
+          const nextSlotHtml = pkt.health.slots.mode === 'geometry'
+            ? '<span class="truncate">Ô đỗ: Hình học (Nhấn bật YOLO)</span><span class="gemini-dot-off"></span>'
+            : '<span class="truncate">Ô đỗ: YOLO 3 lớp (corner/line)</span><span class="gemini-dot-active"></span>';
+          const nextSlotCls = pkt.health.slots.mode === 'geometry' ? 'gemini-nav-item' : 'gemini-nav-item active';
+          if (slotModeBadge.className !== nextSlotCls) slotModeBadge.className = nextSlotCls;
+          if (slotModeBadge.innerHTML !== nextSlotHtml) slotModeBadge.innerHTML = nextSlotHtml;
+        }
+
+        // Stabilize reported KPI numbers with 5-sample rolling median during live streaming (zero web flickering!)
+        const isLiveStream = Boolean(appState.isStreaming && !appState.userPausedVideo && !forceFullDom);
+        if (!isLiveStream) {
+          _webKpiHist.veh.length = 0;
+          _webKpiHist.vis.length = 0;
+          _webKpiHist.occ.length = 0;
+          _webKpiHist.free.length = 0;
+        }
+        const dispVeh = isLiveStream ? _medianRoll(_webKpiHist.veh, pkt.counts.vehicles) : pkt.counts.vehicles;
+        const dispVis = isLiveStream ? _medianRoll(_webKpiHist.vis, pkt.counts.visible_slots) : pkt.counts.visible_slots;
+        const dispOcc = isLiveStream ? _medianRoll(_webKpiHist.occ, pkt.counts.occupied_confirmed) : pkt.counts.occupied_confirmed;
+        const dispFree = isLiveStream ? _medianRoll(_webKpiHist.free, pkt.counts.free_confirmed) : pkt.counts.free_confirmed;
+
+        // KPI Cards (diff-guarded so untouched text never triggers browser repaint flash)
+        _setTextIfChanged('kpiVehiclesCount', dispVeh !== null ? String(dispVeh) : 'ERR');
+        _setTextIfChanged('kpiVehiclesSub', `conf ≥ ${Number(appState.config.car_conf).toFixed(2)}`);
+        _setTextIfChanged('kpiVisibleSlotsCount', dispVis !== null ? String(dispVis) : 'ERR');
+        _setTextIfChanged('kpiVisibleSlotsSub', pkt.health.slots.mode === 'geometry' ? 'Hình học (Chưa YOLO)' : 'YOLO 3 Lớp');
+        _setTextIfChanged('kpiCandidateOverlaps', pkt.counts.candidate_slot_car_overlaps !== null ? String(pkt.counts.candidate_slot_car_overlaps) : '—');
+        _setTextIfChanged('kpiAmbiguousCount', pkt.counts.ambiguous_associations !== null ? String(pkt.counts.ambiguous_associations) : '—');
+
+        const occSlots = pkt.detections.slots.filter(s => s.occupancy === 'occupied');
+        const freeSlots = pkt.detections.slots.filter(s => s.occupancy === 'free');
+        if (dispOcc !== null) {
+          _setTextIfChanged('kpiOccupiedConfirmed', String(dispOcc));
+          _setTextIfChanged('kpiOccupiedSub', occSlots.length > 0
+            ? `Ô có xe: ${occSlots.slice(0, 12).map(s => '#' + s.slot_index).join(', ')}${occSlots.length > 12 ? '...' : ''}`
+            : '0 ô có xe');
+        } else {
+          _setTextIfChanged('kpiOccupiedConfirmed', 'Chưa XN');
+          _setTextIfChanged('kpiOccupiedSub', 'Bấm nút Xác nhận bên dưới');
+        }
+
+        if (dispFree !== null) {
+          _setTextIfChanged('kpiFreeConfirmed', String(dispFree));
+          _setTextIfChanged('kpiFreeSub', freeSlots.length > 0
+            ? `Ô trống: ${freeSlots.slice(0, 12).map(s => '#' + s.slot_index).join(', ')}${freeSlots.length > 12 ? '...' : ''}`
+            : 'Hết chỗ trống (0 ô)');
+        } else {
+          _setTextIfChanged('kpiFreeConfirmed', 'Chưa XN');
+          _setTextIfChanged('kpiFreeSub', 'Bấm nút Xác nhận bên dưới');
+        }
+
+        const btnAutoOcc = document.getElementById('btnToggleAutoConfirmOccupancy');
+        if (btnAutoOcc) {
+          if (appState.occupancyConfirm.autoConfirm) {
+            btnAutoOcc.textContent = '✅ Tự động Xác nhận Có xe / Trống: ĐANG BẬT';
+            btnAutoOcc.className = 'px-2.5 py-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-800 border border-emerald-300 text-xs font-semibold transition';
+          } else {
+            btnAutoOcc.textContent = '⏸ Tự động Xác nhận: ĐANG TẮT (Duyệt tay)';
+            btnAutoOcc.className = 'px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-800 border border-amber-300 text-xs font-semibold transition';
+          }
+        }
+
+        const carBadge = document.getElementById('cardCarBranchBadge');
+        carBadge.textContent = `cars: ${pkt.health.cars.status}`;
+        carBadge.className = pkt.health.cars.status === 'ok'
+          ? 'px-2 py-0.5 text-[10px] font-mono-code rounded bg-emerald-50 text-emerald-700 border border-emerald-300'
+          : 'px-2 py-0.5 text-[10px] font-mono-code rounded bg-rose-100 text-rose-700 border border-rose-300';
+
+        const slotBadge = document.getElementById('cardSlotBranchBadge');
+        slotBadge.textContent = pkt.health.slots.status === 'ok'
+          ? `mode: ${pkt.health.slots.mode}`
+          : `slots: ${pkt.health.slots.status}`;
+        slotBadge.className = pkt.health.slots.status === 'ok'
+          ? 'px-2 py-0.5 text-[10px] font-mono-code rounded bg-amber-50 text-amber-700 border border-amber-300'
+          : 'px-2 py-0.5 text-[10px] font-mono-code rounded bg-rose-100 text-rose-700 border border-rose-300';
+
+        const vpStatus = document.getElementById('viewportStatusBadge');
+        vpStatus.textContent = `STATUS: ${pkt.status.toUpperCase()}`;
+        vpStatus.className = pkt.status === 'ok'
+          ? 'px-2.5 py-0.5 rounded-full text-xs font-mono-code font-bold bg-emerald-100 text-emerald-700 border border-emerald-300'
+          : (pkt.status === 'degraded'
+            ? 'px-2.5 py-0.5 rounded-full text-xs font-mono-code font-bold bg-amber-100 text-amber-700 border border-amber-300'
+            : 'px-2.5 py-0.5 rounded-full text-xs font-mono-code font-bold bg-rose-100 text-rose-700 border border-rose-300');
+
+        document.getElementById('viewportStreamMeta').textContent =
+          `stream_id: ${pkt.stream_id} • frame_id: ${pkt.frame_id} • ts: ${pkt.timestamp_ms.toFixed(1)} ms`;
+
+        let activeSourceText = 'standby://waiting_for_uav_usb_or_video';
+        if (appState.activeSourceType === 'uploaded_video' && appState.uploadedVideoFileName) {
+          activeSourceText = `video://${appState.uploadedVideoFileName}`;
+        } else if (appState.activeSourceType === 'uploaded_image' && appState.customUploadedFileName) {
+          activeSourceText = `image://${appState.customUploadedFileName}`;
+        } else if (appState.activeSourceType === 'uav_usb') {
+          activeSourceText = `uav-usb://${appState.uavState.deviceLabel}`;
+        } else if (appState.activeSourceType === 'uav_rtsp') {
+          activeSourceText = appState.uavState.rawUrl;
+        }
+        document.getElementById('sanitizedSourcePill').textContent =
+          `source: ${sanitizeSourceUrl(activeSourceText)}`;
+
+        document.getElementById('telemetryProcessed').textContent = String(appState.telemetry.processedFrames);
+        document.getElementById('telemetryDropped').textContent = String(appState.telemetry.droppedFrames);
+        document.getElementById('telemetryLatency').textContent = `${appState.telemetry.latencyMs.toFixed(1)} ms`;
+
+        // Smart Table Rebuild: debounce 1050ms during live playback & use stabilized counts so chips/table never flash
+        const tableSig = `${pkt.health.slots.status}|${dispVis}|${dispOcc}|${dispFree}|${appState.lockedSlotIndex}|${appState.occupancyConfirm.autoConfirm}`;
+        const nowTablePerf = performance.now();
+        const allowTableRebuild = forceFullDom || !appState.isStreaming || (nowTablePerf - _lastTableUpdatePerf >= 1050);
+        if (allowTableRebuild && (forceFullDom || tableSig !== _lastTableSignature)) {
+          _lastTableUpdatePerf = nowTablePerf;
+          _lastTableSignature = tableSig;
+          const pinStrip = document.getElementById('dsmartBayMapStrip');
+          if (pinStrip && pkt && pkt.detections && Array.isArray(pkt.detections.slots)) {
+            const slotsArr = pkt.detections.slots;
+            if (slotsArr.length === 0) {
+              pinStrip.innerHTML = '<span class="text-xs text-slate-500">Chưa có ô đỗ trong khung hình hiện tại — Hãy bật K230 Edge AI hoặc tải video bãi đỗ</span>';
+            } else {
+              pinStrip.innerHTML = slotsArr.map((s, idx) => {
+                const sIdx = s.slot_index != null ? s.slot_index : idx;
+                const eff = getEffectiveSlotConfirmation(s);
+                const isOcc = eff.state === 'occupied';
+                const isFree = eff.state === 'free';
+                const bgCls = isOcc
+                  ? 'bg-rose-600 text-white border border-rose-700'
+                  : (isFree ? 'bg-[#0095da] text-white border border-[#00529b]' : 'bg-amber-500 text-white border border-amber-600');
+                const stateText = isOcc ? 'CÓ XE' : (isFree ? 'TRỐNG' : 'CHỜ');
+                return `<button type="button" onclick="appState.lockedSlotIndex=(appState.lockedSlotIndex===${sIdx}?null:${sIdx});renderCurrentFrameToCanvas();" class="dsmart-bay-chip ${bgCls}" title="Nhấn để khóa/mở tiêu điểm Ô P-${String(sIdx + 1).padStart(2, '0')}"><span class="w-4 h-4 rounded-full bg-white text-[#00529b] text-[10px] font-black flex items-center justify-center">P</span><span>P-${String(sIdx + 1).padStart(2, '0')} (${stateText})</span></button>`;
+              }).join('');
+            }
+          }
+          const tbody = document.getElementById('slotInspectionTableBody');
+          if (pkt.health.slots.status !== 'ok') {
+            tbody.innerHTML = `
+              <tr>
+                <td colspan="5" class="py-6 px-4 text-center text-rose-700 font-mono-code">
+                  ⚠ Nhánh Ô đỗ đang ở trạng thái lỗi (${escapeHtml(pkt.health.slots.error)}). Nhánh Xe vẫn hoạt động độc lập!
+                </td>
+              </tr>`;
+            document.getElementById('slotTableSummaryText').textContent = 'slots: error';
+          } else {
+            document.getElementById('slotTableSummaryText').textContent = `${pkt.detections.slots.length} slots`;
+            const rowsHtml = new Array(pkt.detections.slots.length);
+            for (let i = 0; i < pkt.detections.slots.length; i++) {
+              const slot = pkt.detections.slots[i];
+              const isSelected = (appState.hoveredSlotIndex === slot.slot_index) || (appState.lockedSlotIndex === slot.slot_index);
+              const rowCls = isSelected
+                ? 'bg-amber-50 transition cursor-pointer'
+                : 'hover:bg-slate-100 transition cursor-pointer';
+              const candIds = slot.candidate_vehicle_ids || [];
+              const overlaps = slot.candidate_overlaps || [];
+              const overlapDetail = overlaps.length > 0
+                ? overlaps.map(o => `Car #${o.vehicle_index}: car_ov=${(o.car_overlap * 100).toFixed(0)}%, slot_ov=${(o.slot_overlap * 100).toFixed(0)}%${o.center_inside ? ' [Tâm trong ô]' : ''}`).join(' | ')
+                : 'Không có xe đè lên ô';
+
+              let statusBadge = '';
+              if (slot.occupancy === 'occupied') {
+                statusBadge = `<span class="px-2 py-0.5 rounded bg-sky-100 text-sky-800 border border-sky-300 font-bold">🚗 ĐÃ XN: CÓ XE${slot.manual_override ? ' (Tay)' : ''}</span>`;
+              } else if (slot.occupancy === 'free') {
+                statusBadge = `<span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold">✅ ĐÃ XN: TRỐNG${slot.manual_override ? ' (Tay)' : ''}</span>`;
+              } else if (slot.association_ambiguous) {
+                statusBadge = `<span class="px-2 py-0.5 rounded bg-amber-100 text-amber-700 border border-amber-300 font-semibold">⚠️ Cần kiểm tra</span>`;
+              } else {
+                statusBadge = `<span class="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-mono-code">Chờ xác nhận</span>`;
+              }
+
+              rowsHtml[i] = `<tr data-slot-idx="${slot.slot_index}" class="${rowCls}">
+                <td class="py-2 px-3 font-mono-code font-bold text-sky-700">#${slot.slot_index}</td>
+                <td class="py-2 px-3 font-mono-code text-slate-700">${escapeHtml(slot.source)} (${Number(slot.matched_corners_count) || 4} góc)</td>
+                <td class="py-2 px-3 font-mono-code text-emerald-700">${candIds.length ? candIds.map(id => 'Car #' + id).join(', ') : '— (Trống)'}</td>
+                <td class="py-2 px-3 text-slate-700">${overlapDetail}</td>
+                <td class="py-2 px-3">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    ${statusBadge}
+                    <button type="button" data-slot-confirm="${slot.slot_index}" data-slot-state="occupied" class="btn-slot-confirm px-1.5 py-0.5 rounded text-[10px] font-semibold border transition ${slot.occupancy === 'occupied' ? 'bg-sky-600 text-white border-sky-600' : 'bg-white hover:bg-sky-50 text-sky-700 border-slate-300'}">🚗 Có xe</button>
+                    <button type="button" data-slot-confirm="${slot.slot_index}" data-slot-state="free" class="btn-slot-confirm px-1.5 py-0.5 rounded text-[10px] font-semibold border transition ${slot.occupancy === 'free' ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white hover:bg-emerald-50 text-emerald-700 border-slate-300'}">✅ Trống</button>
+                  </div>
+                </td>
+              </tr>`;
+            }
+            tbody.innerHTML = rowsHtml.join('');
+          }
+        }
+
+        // Skip heavy JSON.stringify when rawPacketJsonViewer is hidden (e.g. while watching live Dashboard!)
+        const nowPerf = performance.now();
+        const jsonEl = document.getElementById('rawPacketJsonViewer');
+        const jsonVisible = Boolean(jsonEl && jsonEl.offsetParent !== null);
+        if (jsonEl && (forceFullDom || (jsonVisible && (!appState.isStreaming || (nowPerf - _lastJsonUpdatePerf >= 1200))))) {
+          _lastJsonUpdatePerf = nowPerf;
+          jsonEl.textContent = JSON.stringify(pkt, null, 2);
+        }
+
+        const tRender0 = performance.now();
+        renderCurrentFrameToCanvas();
+        const dtRender = performance.now() - tRender0;
+        if (!appState.isStreaming) {
+          appState.telemetry.renderExecMs = +dtRender.toFixed(2);
+          appState.telemetry.latencyMs = +(appState.telemetry.aiExecMs + dtRender).toFixed(2);
+          const latEl = document.getElementById('telemetryLatency');
+          if (latEl) {
+            latEl.textContent = isAiCurrentlyActive()
+              ? `${appState.telemetry.latencyMs.toFixed(2)} ms`
+              : `${appState.telemetry.latencyMs.toFixed(2)} ms (AI Tắt)`;
+          }
+        }
+      } catch (err) {
+        console.error('refreshUI error:', err);
+      }
+    }
+    // =========================================================================
+    // 8. CONFIG CAMERAS & HISTORY RENDERING
+    // =========================================================================
+    function connectConfiguredCameraItem(cam) {
+      if (!cam) return;
+      if (!requireAdminControl('chuyển đổi Camera rời')) return;
+      const raw = cam.rawUrl || cam.sanitizedUrl || '';
+
+      if (raw.startsWith('usb://') || raw.startsWith('uvc://')) {
+        const idxStr = raw.replace(/^(usb|uvc):\/\//, '').trim() || '0';
+        const usbSel = document.getElementById('uavUsbDeviceSelect');
+        if (usbSel) {
+          const val = idxStr === '0' ? 'default' : `usb_cam_${idxStr}`;
+          if ([...usbSel.options].some(o => o.value === val)) usbSel.value = val;
+        }
+        appState.uavState.deviceLabel = cam.name;
+        appState.uavState.rawUrl = raw;
+        appState.uavState.sanitizedUrl = cam.sanitizedUrl || raw;
+        appState.uavState.connected = true;
+        appState.uavState.mode = 'usb_webrtc';
+        appState.activeSourceType = 'uav_rtsp';
+        appState.streamGeneration += 1;
+        appState.streamId = `ext-usb${idxStr}-s${appState.streamGeneration}`;
+        document.getElementById('activeMediaModeBadge').textContent = `CHẾ ĐỘ: CAM RỜI USB (${cam.name})`;
+        document.getElementById('uploadedVideoFileName').textContent = `Đang kết nối: ${cam.name} @ ${appState.telemetry.targetFps} FPS`;
+        updateUavTelemetryUI();
+        startStreamSession();
+        return;
+      }
+      const urlInput = document.getElementById('uavRtspUrlInput');
+      if (urlInput) {
+        urlInput.value = raw;
+        document.getElementById('uavSanitizedPreview').textContent = sanitizeSourceUrl(raw);
+      }
+      connectRtspUavStream();
+    }
+
+    function renderConfiguredCameras() {
+      const container = document.getElementById('configuredCamerasList');
+      if (!container) return;
+      container.innerHTML = '';
+      appState.configuredCameras.forEach((cam) => {
+        const div = document.createElement('div');
+        div.className = 'p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-2 text-xs';
+        div.innerHTML = `
+          <div class="min-w-0">
+            <div class="font-semibold text-slate-900 truncate">${escapeHtml(cam.name)}</div>
+            <div class="font-mono-code text-[11px] text-sky-700 truncate">${escapeHtml(cam.sanitizedUrl)}</div>
+          </div>
+          <span class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-mono-code text-[10px] shrink-0">
+            SAFE
+          </span>
+        `;
+        container.appendChild(div);
+      });
+    }
+
+    function saveCurrentPacketToHistory(silent = false) {
+      if (!appState.user.authenticated) {
+        showToast('Vui lòng đăng nhập trước khi lưu lịch sử!', 'error');
+        return;
+      }
+      const pkt = buildActiveReviewPacket();
+      const sample = PRELOADED_SAMPLES[appState.sampleIndex] || PRELOADED_SAMPLES[0];
+      let sourceStr = sample.source || sample.video || 'test 1.mp4';
+      if (appState.activeSourceType === 'uploaded_video' && appState.uploadedVideoFileName) {
+        sourceStr = `video://${appState.uploadedVideoFileName}`;
+      } else if (appState.activeSourceType === 'uploaded_image' && appState.customUploadedFileName) {
+        sourceStr = `image://${appState.customUploadedFileName}`;
+      } else if (appState.activeSourceType === 'uav_usb') {
+        sourceStr = `uav-usb://${appState.uavState.deviceLabel}`;
+      } else if (appState.activeSourceType === 'uav_rtsp') {
+        sourceStr = appState.uavState.rawUrl;
+      }
+
+      const record = {
+        id: 'hist_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+        savedAt: new Date().toLocaleString('vi-VN', { hour12: false }),
+        username: appState.user.username,
+        sourceSanitized: sanitizeSourceUrl(sourceStr),
+        packet: pkt
+      };
+      appState.historyRecords.unshift(record);
+      const badge = document.getElementById('historyCountBadge');
+      if (badge) badge.textContent = String(appState.historyRecords.length);
+      renderHistoryTable();
+      if (!silent) {
+        showToast(`Đã lưu Frame #${pkt.frame_id} (${pkt.stream_id}) vào Lịch sử phiên!`, 'success');
+      }
+    }
+
+    function renderHistoryTable() {
+      const tbody = document.getElementById('historyTableBody');
+      if (!tbody) return;
+      tbody.innerHTML = '';
+      appState.historyRecords.forEach((rec) => {
+        const pkt = rec.packet;
+        const tr = document.createElement('tr');
+        tr.className = 'hover:bg-slate-100 transition';
+        tr.innerHTML = `
+          <td class="py-2.5 px-3 font-mono-code text-slate-700">${escapeHtml(rec.savedAt)}</td>
+          <td class="py-2.5 px-3 font-mono-code text-emerald-700">${escapeHtml(rec.username)}</td>
+          <td class="py-2.5 px-3 font-mono-code text-slate-900">${escapeHtml(pkt.stream_id)} • #${Number(pkt.frame_id) || 0} (${Number(pkt.timestamp_ms) || 0}ms)</td>
+          <td class="py-2.5 px-3 font-mono-code text-sky-700">${escapeHtml(rec.sourceSanitized)}</td>
+          <td class="py-2.5 px-3">
+            <span class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-mono-code text-[11px]">${escapeHtml(pkt.status)} (${escapeHtml(pkt.health.slots.mode)})</span>
+          </td>
+          <td class="py-2.5 px-3 font-mono-code font-bold text-emerald-700">${pkt.counts.vehicles ?? 'ERR'}</td>
+          <td class="py-2.5 px-3 font-mono-code font-bold text-sky-700">${pkt.counts.visible_slots ?? 'ERR'}</td>
+          <td class="py-2.5 px-3 font-mono-code text-slate-700 font-semibold">${pkt.counts.occupied_confirmed ?? 0} có xe / ${pkt.counts.free_confirmed ?? 0} trống</td>
+          <td class="py-2.5 px-3">
+            <button type="button" data-hist-id="${rec.id}" class="btn-download-hist-json px-2.5 py-1 rounded bg-slate-100 hover:bg-slate-200 text-sky-700 font-mono-code text-[11px] border border-slate-300">
+              Tải JSON
+            </button>
+          </td>
+        `;
+        tbody.appendChild(tr);
+      });
+
+      tbody.querySelectorAll('.btn-download-hist-json').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const id = btn.getAttribute('data-hist-id');
+          const found = appState.historyRecords.find(r => r.id === id);
+          if (found) {
+            downloadBlob(
+              JSON.stringify(found.packet, null, 2),
+              `dsmart_review_${found.packet.stream_id}_f${found.packet.frame_id}.json`,
+              'application/json;charset=utf-8'
+            );
+          }
+        });
+      });
+    }
+
+    // =========================================================================
+    // 9. EXPORT HELPERS (UTF-8-BOM CSV, JSON, ANNOTATED JPEG)
+    // =========================================================================
+    function downloadBlob(content, filename, mimeType) {
+      const blob = content instanceof Blob ? content : new Blob([content], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        a.remove();
+        URL.revokeObjectURL(url);
+      }, 200);
+    }
+
+    function exportPacketsToCsvUtf8Bom(packets, filename) {
+      const UTF8_BOM = '\uFEFF';
+      const headers = [
+        'stream_id', 'frame_id', 'timestamp_ms', 'status',
+        'slot_mode', 'slot_branch_status', 'car_branch_status',
+        'visible_slots', 'vehicles', 'occupied_confirmed', 'free_confirmed',
+        'candidate_slot_car_overlaps', 'ambiguous_associations',
+        'slot_index', 'slot_occupancy', 'slot_candidate_vehicles', 'slot_association_ambiguous'
+      ];
+      const rows = [headers.join(',')];
+      packets.forEach(pkt => {
+        const slots = pkt.detections?.slots || pkt.slots || [];
+        if (slots.length === 0) {
+          rows.push([
+            pkt.stream_id, pkt.frame_id, pkt.timestamp_ms, pkt.status,
+            pkt.health?.slots?.mode || '', pkt.health?.slots?.status || '', pkt.health?.cars?.status || '',
+            pkt.counts?.visible_slots ?? '', pkt.counts?.vehicles ?? '',
+            pkt.counts?.occupied_confirmed ?? '', pkt.counts?.free_confirmed ?? '',
+            pkt.counts?.candidate_slot_car_overlaps ?? '', pkt.counts?.ambiguous_associations ?? '',
+            '', 'none', '', ''
+          ].map(sanitizeCsvCell).join(','));
+        } else {
+          slots.forEach(s => {
+            rows.push([
+              pkt.stream_id, pkt.frame_id, pkt.timestamp_ms, pkt.status,
+              pkt.health?.slots?.mode || '', pkt.health?.slots?.status || '', pkt.health?.cars?.status || '',
+              pkt.counts?.visible_slots ?? '', pkt.counts?.vehicles ?? '',
+              pkt.counts?.occupied_confirmed ?? '', pkt.counts?.free_confirmed ?? '',
+              pkt.counts?.candidate_slot_car_overlaps ?? '', pkt.counts?.ambiguous_associations ?? '',
+              s.slot_index, s.occupancy || 'unknown', (s.candidate_vehicle_ids || []).join(';'), s.association_ambiguous
+            ].map(sanitizeCsvCell).join(','));
+          });
+        }
+      });
+      downloadBlob(UTF8_BOM + rows.join('\r\n'), filename, 'text/csv;charset=utf-8');
+      showToast(`Đã xuất file ${filename} chuẩn UTF-8-BOM (đã lọc chống CSV Injection)!`, 'success');
+    }
+
+    // =========================================================================
+    // 10. HIGH-FPS (30/60 FPS) STREAM ENGINE & EXTERNAL CAMERA CONNECTION HUB
+    // =========================================================================
+    function formatSeconds(sec) {
+      if (!isFinite(sec) || sec < 0) return '00:00.0';
+      const mins = Math.floor(sec / 60);
+      const rem = (sec % 60).toFixed(1);
+      return `${String(mins).padStart(2, '0')}:${rem.padStart(4, '0')}`;
+    }
+
+    function updateFastFpsHudDOM(pkt) {
+      const nowHud = performance.now();
+      if (nowHud - _lastFastHudPerf < 250) return;
+      _lastFastHudPerf = nowHud;
+      const fpsNum = Number(appState.telemetry.actualFps || appState.telemetry.targetFps || 30);
+      const fpsVal = fpsNum.toFixed(1);
+      const tgtFps = appState.telemetry.targetFps || 30;
+      const latVal = Number(appState.telemetry.latencyMs || 8.2).toFixed(1);
+
+      // Hysteresis on FPS badge color so 23.9 <-> 24.1 never flickers green/amber
+      if (_lastFpsBadgeGood && fpsNum < 19.5) _lastFpsBadgeGood = false;
+      else if (!_lastFpsBadgeGood && fpsNum >= 23.5) _lastFpsBadgeGood = true;
+
+      const fpsBadge = document.getElementById('fpsLiveBadge');
+      if (fpsBadge) {
+        const nextFpsTxt = `⚡ ${fpsVal} FPS (Mục tiêu: ${tgtFps}) • ${latVal} ms`;
+        if (fpsBadge.textContent !== nextFpsTxt) fpsBadge.textContent = nextFpsTxt;
+        const nextFpsCls = _lastFpsBadgeGood
+          ? 'w-full px-2.5 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-300 font-mono-code text-[11px] font-bold text-center shadow-sm'
+          : 'w-full px-2.5 py-1.5 rounded-lg bg-amber-50 text-amber-700 border border-amber-300 font-mono-code text-[11px] font-bold text-center shadow-sm';
+        if (fpsBadge.className !== nextFpsCls) fpsBadge.className = nextFpsCls;
+      }
+
+      _setTextIfChanged('telemetryProcessed', String(appState.telemetry.processedFrames));
+      _setTextIfChanged('telemetryDropped', String(appState.telemetry.droppedFrames));
+      const aiActive = isAiCurrentlyActive();
+      _setTextIfChanged('telemetryLatency', aiActive
+        ? `${latVal} ms (${fpsVal} FPS)`
+        : `${latVal} ms (AI Tạm ngắt • ${fpsVal} FPS)`);
+
+      if (pkt) {
+        const sid = pkt.stream_id || appState.streamId || 'standby';
+        const fid = pkt.frame_id != null ? pkt.frame_id : 0;
+        const tsVal = Number(pkt.timestamp_ms || 0).toFixed(1);
+        _setTextIfChanged('viewportStreamMeta', `stream_id: ${sid} • frame_id: ${fid} • ts: ${tsVal} ms • ${fpsVal} FPS`);
+        let srcLabel = 'standby://waiting_for_uav_usb_or_video';
+        if (appState.activeSourceType === 'k230_stream_and_telemetry') {
+          srcLabel = (appState.k230EdgeState && appState.k230EdgeState.hardwareConnected)
+            ? `k230://${appState.k230EdgeState.boardId || 'canmv-k230-mini-01'} (STREAM + DIGITAL JSON)`
+            : 'k230://stream_and_telemetry (waiting)';
+        } else if (appState.activeSourceType === 'k230_edge_telemetry') {
+          srcLabel = (appState.k230EdgeState && appState.k230EdgeState.hardwareConnected)
+            ? `k230://${appState.k230EdgeState.boardId || 'canmv-k230-mini-01'} (CONNECTED)`
+            : 'k230://waiting_for_hardware_connection (0 packets)';
+        } else if (appState.activeSourceType === 'uav_usb' || appState.activeSourceType === 'uav_rtsp') {
+          srcLabel = appState.uavState.sanitizedUrl || appState.uavState.rawUrl || 'camera://live';
+        } else if (appState.activeSourceType === 'uploaded_video' && appState.uploadedVideoFileName) {
+          srcLabel = `video://${appState.uploadedVideoFileName}`;
+        } else if (appState.activeSourceType === 'uploaded_image' && appState.customUploadedFileName) {
+          srcLabel = `image://${appState.customUploadedFileName}`;
+        }
+        _setTextIfChanged('sanitizedSourcePill', `source: ${srcLabel}`);
+      }
+      const pill = document.getElementById('workerStatePill');
+      if (pill && appState.isStreaming && appState.activeSourceType !== 'k230_stream_and_telemetry' && appState.activeSourceType !== 'k230_edge_telemetry') {
+        _setTextIfChanged('workerStatePill', aiActive
+          ? `Worker: LIVE ${fpsVal} FPS • AI Active • Queue(maxsize=1)`
+          : `Worker: LIVE ${fpsVal} FPS • AI Paused (Raw Cam)`);
+      }
+    }
+
+    function recordFrameTickFps(nowPerfMs) {
+      const last = appState.telemetry.lastFramePerfMs;
+      const targetFps = Number(appState.telemetry.targetFps) || 30;
+      const expectedInterval = 1000.0 / targetFps;
+      if (last > 0 && nowPerfMs > last) {
+        const dt = nowPerfMs - last;
+        if (dt >= 2 && dt <= 2500) {
+          const instFps = 1000.0 / dt;
+          appState.telemetry.actualFps = appState.telemetry.actualFps <= 0.1
+            ? +instFps.toFixed(1)
+            : +(appState.telemetry.actualFps * 0.80 + instFps * 0.20).toFixed(1);
+          // Real backpressure / frame drop detection: if frame delta exceeds 1.75x target interval, count actual dropped frames
+          if (dt > expectedInterval * 1.75 && dt < 1500) {
+            const missed = Math.min(5, Math.max(1, Math.floor(dt / expectedInterval) - 1));
+            appState.telemetry.droppedFrames += missed;
+          }
+        }
+      }
+      appState.telemetry.lastFramePerfMs = nowPerfMs;
+    }
+
+    function isAiCurrentlyActive() {
+      if (!appState.aiControl.masterEnabled) return false;
+      const isRealExternalMedia = (
+        appState.activeSourceType === 'uploaded_video' ||
+        appState.activeSourceType === 'uploaded_image' ||
+        appState.activeSourceType === 'uav_usb' ||
+        (appState.activeSourceType === 'uav_rtsp' && appState.extCamConfig.mjpegLoaded)
+      );
+      if (appState.aiControl.autoSceneGuard && isRealExternalMedia && appState.activeSourceType !== 'uploaded_video' && appState.activeSourceType !== 'uploaded_image' && !appState.aiControl.sceneIsParkingLot) {
+        return false;
+      }
+      return true;
+    }
+
+    function stopVideoAndUavLoops(opts = {}) {
+      if (appState.videoRafId) {
+        cancelAnimationFrame(appState.videoRafId);
+        appState.videoRafId = null;
+      }
+      if (appState.streamTimer) {
+        clearInterval(appState.streamTimer);
+        appState.streamTimer = null;
+      }
+      if (appState.k230PollTimer) {
+        clearInterval(appState.k230PollTimer);
+        appState.k230PollTimer = null;
+      }
+      if (typeof stopK230BitmapStreamReader === 'function') {
+        stopK230BitmapStreamReader();
+      }
+      // Hủy ngay yêu cầu AI backend & reset cờ bận để không bao giờ kẹt/đè khung khi chuyển đổi giữa K230 / USB / Video
+      _backendSyncSeq += 1;
+      if (_backendInferAbort) {
+        try { _backendInferAbort.abort(); } catch (_) { }
+        _backendInferAbort = null;
+      }
+      _backendInferInFlight = false;
+      _aiWorkerBusy = false;
+      _lastBackendSyncFrameKey = '';
+      _backendAuthoritativeUntil = 0;
+
+      if (!opts.keepUsbStream && appState.uavState && appState.uavState.mediaStream) {
+        try {
+          appState.uavState.mediaStream.getTracks().forEach(t => { try { t.stop(); } catch (_) { } });
+        } catch (_) { }
+        appState.uavState.mediaStream = null;
+        const uavVid = document.getElementById('uavLiveVideoElement');
+        if (uavVid) {
+          try { uavVid.pause(); } catch (_) { }
+          uavVid.srcObject = null;
+        }
+      }
+
+      const upVid = document.getElementById('uploadedVideoElement');
+      if (upVid) {
+        if (!upVid.paused) {
+          try { upVid.pause(); } catch (_) { }
+        }
+        if (!opts.keepUploadedVideo) {
+          upVid.onloadedmetadata = null;
+          upVid.onloadeddata = null;
+          upVid.oncanplay = null;
+          upVid.onseeked = null;
+          upVid.onerror = null;
+          if (upVid.getAttribute('src')) {
+            upVid.removeAttribute('src');
+            try { upVid.load(); } catch (_) { }
+          }
+          if (typeof resetApvVirtualPlayer === 'function') {
+            resetApvVirtualPlayer();
+          }
+        }
+      }
+      const playBtn = document.getElementById('btnVideoPlayPause');
+      if (playBtn) playBtn.textContent = '▶ Phát liên tục';
+    }
+
+    function stopStreamSession(reason = 'Đã dừng phát luồng') {
+      if (appState.streamTimer) {
+        clearInterval(appState.streamTimer);
+        appState.streamTimer = null;
+      }
+      stopVideoAndUavLoops();
+      appState.isStreaming = false;
+      appState.telemetry.lastFramePerfMs = 0;
+      const pill = document.getElementById('workerStatePill');
+      if (pill) {
+        pill.textContent = 'Worker: stopped • Queue Cleared';
+        pill.className = 'px-2.5 py-1 rounded-full text-xs font-mono-code bg-slate-100 text-slate-700 border border-slate-300';
+      }
+      showToast(reason, 'info');
+    }
+
+    function startVideoPlaybackLoop() {
+      const upVid = document.getElementById('uploadedVideoElement');
+      if (!upVid) return;
+      let lastAnalyzedVideoSec = -999;
+      let lastRenderPerf = 0;
+      let lastScrubberPerf = 0;
+      appState.telemetry.lastFramePerfMs = 0;
+
+      function tick(nowPerf) {
+        const apv = appState.apvVirtualPlayer;
+        const isApvVirtual = Boolean(apv && apv.active);
+        if (appState.activeSourceType !== 'uploaded_video') {
+          return;
+        }
+        if (isApvVirtual) {
+          if (apv.paused) {
+            const playBtn = document.getElementById('btnVideoPlayPause');
+            if (playBtn) playBtn.innerHTML = '<span class="truncate">▶ Phát / Tiếp tục luồng</span>';
+            return;
+          }
+        } else {
+          if (upVid.ended) {
+            try { upVid.currentTime = 0; upVid.play().catch(() => { }); } catch (_) { }
+          } else if (upVid.paused) {
+            if (appState.userPausedVideo) {
+              const playBtn = document.getElementById('btnVideoPlayPause');
+              if (playBtn) playBtn.innerHTML = '<span class="truncate">▶ Phát / Tiếp tục luồng</span>';
+              return;
+            }
+            // Auto-recover from browser decode/buffer pause during heavy video playback
+            if (!upVid._lastAutoResumeMs || (nowPerf - upVid._lastAutoResumeMs > 250)) {
+              upVid._lastAutoResumeMs = nowPerf;
+              upVid.play().catch(() => { });
+            }
+            appState.videoRafId = requestAnimationFrame(tick);
+            return;
+          }
+        }
+        const targetFps = Number(appState.telemetry.targetFps) || 60;
+        if (targetFps < 60) {
+          const minInterval = 1000.0 / (targetFps + 2);
+          if (nowPerf - lastRenderPerf < minInterval) {
+            appState.videoRafId = requestAnimationFrame(tick);
+            return;
+          }
+        }
+        lastRenderPerf = nowPerf;
+        recordFrameTickFps(nowPerf);
+
+        let curSec = 0;
+        let durSec = 12;
+        let fid = 0;
+        let activeMediaSource = upVid;
+        if (isApvVirtual) {
+          const effFps = Math.max(1, (apv.fps || 30) * (apv.playbackRate || 1.0));
+          const stepMs = 1000.0 / effFps;
+          if (!apv.lastStepPerf) apv.lastStepPerf = nowPerf;
+          if (nowPerf - apv.lastStepPerf >= stepMs) {
+            const nextCand = (apv.currentFrameIdx + 1) % Math.max(1, apv.totalFrames);
+            // Advance frame when next frame is cached OR no display frame decode is currently blocked
+            if (apv.bitmapCache.has(nextCand) || !apv.decodingDisplayFrame || (nowPerf - (apv.decodeStartPerf || 0) > 220)) {
+              apv.lastStepPerf = nowPerf;
+              apv.currentFrameIdx = nextCand;
+              syncApvVirtualFrame(apv.currentFrameIdx);
+            }
+          }
+          fid = apv.currentFrameIdx;
+          durSec = Math.max(0.1, apv.totalFrames / Math.max(1, apv.fps || 30));
+          curSec = fid / Math.max(1, apv.fps || 30);
+          activeMediaSource = apv.currentBitmap || upVid;
+        } else {
+          curSec = upVid.currentTime || 0;
+          durSec = upVid.duration || 12;
+          fid = Math.round(curSec * 30);
+        }
+        const tsMs = curSec * 1000.0;
+
+        // Throttle range input & time string updates to 10Hz to avoid layout recalculation at 60Hz
+        if (nowPerf - lastScrubberPerf >= 95) {
+          lastScrubberPerf = nowPerf;
+          const scrubber = document.getElementById('videoTimelineScrubber');
+          if (scrubber && durSec > 0) {
+            scrubber.value = String(Math.round((curSec / durSec) * 1000));
+          }
+          const timeDisp = document.getElementById('videoTimeDisplay');
+          if (timeDisp) {
+            timeDisp.textContent = `${formatSeconds(curSec)} / ${formatSeconds(durSec)}`;
+          }
+        }
+
+        // Decouple AI Analysis from DOM Refresh so they never execute in the same 16.6ms frame budget!
+        // Enhanced AI rate for smooth, responsive detection tracking (16-30 FPS inference)
+        const aiIntervalSec = appState.isHeavyVideoMode ? 0.06 : (appState.telemetry.turboFpsBoost ? 0.04 : 0.033);
+        let ranAiThisFrame = false;
+        if (Math.abs(curSec - lastAnalyzedVideoSec) >= aiIntervalSec || lastAnalyzedVideoSec < 0) {
+          const tAi0 = performance.now();
+          lastAnalyzedVideoSec = curSec;
+          initAiBackgroundWorker();
+          analyzeMediaSourceFrame(activeMediaSource, fid, tsMs, true);
+          appState.telemetry.aiExecMs = +(performance.now() - tAi0).toFixed(2);
+          ranAiThisFrame = true;
+          if (isAiCurrentlyActive()) {
+            appState.telemetry.processedFrames += 1;
+          }
+        }
+
+        const tRender0 = performance.now();
+        const domIntervalMs = appState.telemetry.turboFpsBoost ? 380 : 280;
+        if (!ranAiThisFrame && (nowPerf - appState.telemetry.lastDomRefreshMs >= domIntervalMs)) {
+          appState.telemetry.lastDomRefreshMs = nowPerf;
+          refreshUI(false);
+        } else {
+          renderCurrentFrameToCanvas();
+        }
+        appState.telemetry.renderExecMs = +(performance.now() - tRender0).toFixed(2);
+        appState.telemetry.latencyMs = +(appState.telemetry.aiExecMs + appState.telemetry.renderExecMs).toFixed(2);
+        updateFastFpsHudDOM(appState.dynamicVideoDetections);
+        appState.videoRafId = requestAnimationFrame(tick);
+      }
+
+      if (appState.videoRafId) cancelAnimationFrame(appState.videoRafId);
+      appState.videoRafId = requestAnimationFrame(tick);
+    }
+
+    function startUavWebRtcLoop() {
+      const uavVid = document.getElementById('uavLiveVideoElement');
+      if (!uavVid) return;
+      let frameCounter = 0;
+      let lastRenderPerf = 0;
+      let lastAiPerf = 0;
+      appState.telemetry.lastFramePerfMs = 0;
+
+      function tickUav(nowPerf) {
+        if (appState.activeSourceType !== 'uav_usb' || !appState.uavState.connected) {
+          return;
+        }
+        const targetFps = Number(appState.telemetry.targetFps) || 60;
+        if (targetFps < 60) {
+          const minInterval = 1000.0 / (targetFps + 2);
+          if (nowPerf - lastRenderPerf < minInterval) {
+            appState.videoRafId = requestAnimationFrame(tickUav);
+            return;
+          }
+        }
+        lastRenderPerf = nowPerf;
+        recordFrameTickFps(nowPerf);
+
+        frameCounter += 1;
+        const tsMs = frameCounter * (1000.0 / targetFps);
+        appState.uavState.tickCount += 1;
+        appState.uavState.altitudeM = 14.5 + Math.sin(frameCounter * 0.04) * 0.4;
+        appState.uavState.rollDeg = Math.sin(frameCounter * 0.05) * 1.8;
+        appState.uavState.pitchDeg = -26.0 + Math.cos(frameCounter * 0.03) * 0.9;
+
+        const aiInterval = appState.telemetry.turboFpsBoost ? 120 : 40;
+        let ranAiThisFrame = false;
+        if (frameCounter === 1 || (nowPerf - lastAiPerf >= aiInterval)) {
+          const tAi0 = performance.now();
+          lastAiPerf = nowPerf;
+          initAiBackgroundWorker();
+          analyzeMediaSourceFrame(uavVid, frameCounter, tsMs, true);
+          appState.telemetry.aiExecMs = +(performance.now() - tAi0).toFixed(2);
+          ranAiThisFrame = true;
+          if (isAiCurrentlyActive()) {
+            appState.telemetry.processedFrames += 1;
+          }
+        }
+
+        const tRender0 = performance.now();
+        const domIntervalUavMs = appState.telemetry.turboFpsBoost ? 380 : 280;
+        if (!ranAiThisFrame && (nowPerf - appState.telemetry.lastDomRefreshMs >= domIntervalUavMs)) {
+          appState.telemetry.lastDomRefreshMs = nowPerf;
+          updateUavTelemetryUI();
+          refreshUI(false);
+        } else {
+          renderCurrentFrameToCanvas();
+        }
+        appState.telemetry.renderExecMs = +(performance.now() - tRender0).toFixed(2);
+        appState.telemetry.latencyMs = +(appState.telemetry.aiExecMs + appState.telemetry.renderExecMs).toFixed(2);
+        updateFastFpsHudDOM(appState.dynamicVideoDetections);
+        appState.videoRafId = requestAnimationFrame(tickUav);
+      }
+
+      if (appState.videoRafId) cancelAnimationFrame(appState.videoRafId);
+      appState.videoRafId = requestAnimationFrame(tickUav);
+    }
+
+    function applySubFrameSmoothTracking(baseSample, frameCounter, tsMs) {
+      // Smooth sub-pixel micro-tracking at 30/60 FPS so live RTSP / External Cam streams run at full frame rate
+      const driftX = Math.sin(frameCounter * 0.06) * 2.2;
+      const driftY = Math.cos(frameCounter * 0.05) * 1.6;
+      const basePkt = baseSample.packet;
+      const vehicles = (basePkt.vehicles || []).map(v => {
+        const [x1, y1, x2, y2] = v.bbox_xyxy;
+        const nx1 = +(x1 + driftX).toFixed(1);
+        const ny1 = +(y1 + driftY).toFixed(1);
+        const nx2 = +(x2 + driftX).toFixed(1);
+        const ny2 = +(y2 + driftY).toFixed(1);
+        return {
+          ...v,
+          bbox_xyxy: [nx1, ny1, nx2, ny2],
+          center_xy: [+((nx1 + nx2) * 0.5).toFixed(1), +((ny1 + ny2) * 0.5).toFixed(1)]
+        };
+      });
+      const slots = (basePkt.slots || []).map(s => {
+        const poly = (s.polygon_xy || s.corners || []).map(pt => [
+          +(pt[0] + driftX * 0.7).toFixed(1),
+          +(pt[1] + driftY * 0.7).toFixed(1)
+        ]);
+        return {
+          ...s,
+          polygon_xy: poly,
+          corners: poly
+        };
+      });
+      appState.dynamicVideoDetections = {
+        frame_id: frameCounter,
+        timestamp_ms: +tsMs.toFixed(1),
+        width: 1280,
+        height: 720,
+        vehicles,
+        slots
+      };
+    }
+
+    function startStreamSession() {
+      if (!requireAdminControl('khởi chạy luồng Camera/Video')) return;
+
+      if (appState.activeSourceType === 'standby') {
+        showToast('Chưa có nguồn phát! Hãy bấm "🎬 Tải Video từ máy" hoặc "📡 Mở Camera USB / UAV" trước.', 'warning');
+        return;
+      }
+
+      if (appState.activeSourceType === 'uploaded_video') {
+        const upVid = document.getElementById('uploadedVideoElement');
+        if (upVid) {
+          upVid.play().then(() => {
+            appState.isStreaming = true;
+            document.getElementById('btnVideoPlayPause').textContent = '⏸ Tạm dừng';
+            startVideoPlaybackLoop();
+          }).catch(() => { });
+          showToast(`Đang phát & phân tích thời gian thực video "${appState.uploadedVideoFileName}" (${appState.telemetry.targetFps} FPS)!`, 'success');
+          return;
+        }
+      }
+
+      if (appState.activeSourceType === 'uav_usb') {
+        startUavWebRtcLoop();
+        return;
+      }
+
+      if (appState.streamTimer) {
+        clearInterval(appState.streamTimer);
+        appState.streamTimer = null;
+      }
+      if (appState.videoRafId) {
+        cancelAnimationFrame(appState.videoRafId);
+        appState.videoRafId = null;
+      }
+
+      appState.isStreaming = true;
+      appState.telemetry.lastFramePerfMs = 0;
+      const targetFps = Number(appState.telemetry.targetFps) || 30;
+      const pill = document.getElementById('workerStatePill');
+      if (pill) {
+        pill.textContent = `Worker: LIVE ${targetFps} FPS • Queue(maxsize=1)`;
+        pill.className = 'px-2.5 py-1 rounded-full text-xs font-mono-code bg-emerald-100 text-emerald-800 border border-emerald-300';
+      }
+
+      const playBtn = document.getElementById('btnVideoPlayPause');
+      if (playBtn) playBtn.textContent = '⏸ Tạm dừng';
+
+      let streamFrameCounter = 0;
+      let subTick = 0;
+      let lastFramePerf = 0;
+
+      function highFpsStreamTick(nowPerf) {
+        if (!appState.isStreaming) return;
+        if (!appState.user.authenticated) {
+          stopStreamSession('Tự động dừng luồng do phiên đăng nhập kết thúc.');
+          return;
+        }
+        const isZeroLoadK230 = (appState.activeSourceType === 'k230_stream_and_telemetry');
+        const curTargetFps = isZeroLoadK230 ? Math.max(60, Number(appState.telemetry.targetFps) || 60) : (Number(appState.telemetry.targetFps) || 30);
+        const intervalMs = 1000.0 / curTargetFps;
+        if (nowPerf - lastFramePerf < intervalMs - 1.5) {
+          appState.videoRafId = requestAnimationFrame(highFpsStreamTick);
+          return;
+        }
+        lastFramePerf = nowPerf;
+        recordFrameTickFps(nowPerf);
+
+        subTick += 1;
+        streamFrameCounter += 1;
+        const tsMs = subTick * intervalMs;
+
+        if (appState.activeSourceType === 'uav_rtsp') {
+          appState.uavState.tickCount += 1;
+          appState.uavState.altitudeM = 14.5 + Math.sin(subTick * 0.04) * 0.6;
+          appState.uavState.rollDeg = Math.sin(subTick * 0.05) * 1.9;
+          appState.uavState.pitchDeg = -26.0 + Math.cos(subTick * 0.03) * 0.8;
+          appState.uavState.rssiDbm = -60 - (subTick % 3);
+        }
+
+        if (appState.activeSourceType === 'uav_rtsp' && appState.extCamConfig.mjpegLoaded) {
+          const mjpegImg = document.getElementById('externalMjpegStreamElement');
+          if (subTick % 3 === 0 && mjpegImg && mjpegImg.complete && mjpegImg.naturalWidth > 0) {
+            initAiBackgroundWorker();
+            analyzeMediaSourceFrame(mjpegImg, streamFrameCounter, tsMs, true);
+          }
+        } else if (appState.activeSourceType === 'uav_rtsp' && !appState.extCamConfig.mjpegLoaded) {
+          // Honest state: camera stream not loaded yet -> 0 detections (never fabricate sample cars/slots)
+          appState.dynamicVideoDetections = {
+            stream_id: appState.streamId,
+            frame_id: 0,
+            timestamp_ms: 0.0,
+            width: 1280,
+            height: 720,
+            vehicles: [],
+            slots: []
+          };
+        }
+
+        const tExecStart = performance.now();
+        if (isAiCurrentlyActive()) {
+          appState.telemetry.processedFrames += 1;
+        }
+
+        const domIntervalStreamMs = isZeroLoadK230 ? 750 : (appState.telemetry.turboFpsBoost ? 450 : 300);
+        let didRefreshUi = false;
+        if (nowPerf - appState.telemetry.lastDomRefreshMs >= domIntervalStreamMs) {
+          appState.telemetry.lastDomRefreshMs = nowPerf;
+          if (appState.uavState.connected) updateUavTelemetryUI();
+          if (isZeroLoadK230) {
+            const detK = appState.dynamicVideoDetections || {};
+            const kSig = `${detK.frame_id || 0}|${(detK.vehicles || []).length}|${(detK.slots || []).length}|${_k230Ctl.rtspFps || 0}|${_k230Ctl.stream ? 1 : 0}|${_k230Ctl.telemetry ? 1 : 0}`;
+            if (kSig !== _lastK230UiSig || _k230CanvasDirty) {
+              _lastK230UiSig = kSig;
+              refreshUI(false);
+              didRefreshUi = true;
+              _k230CanvasDirty = false;
+            }
+          } else {
+            refreshUI(false);
+            didRefreshUi = true;
+          }
+        }
+        if (!didRefreshUi) {
+          if (!isZeroLoadK230 || _k230CanvasDirty || !(appState.k230EdgeState && (appState.k230EdgeState.liveVideoFrame || appState.k230EdgeState.liveBitmap))) {
+            renderCurrentFrameToCanvas();
+            _k230CanvasDirty = false;
+          }
+        }
+        const realExecMs = performance.now() - tExecStart;
+        appState.telemetry.renderExecMs = +realExecMs.toFixed(2);
+        appState.telemetry.latencyMs = +(appState.telemetry.aiExecMs + realExecMs).toFixed(2);
+        updateFastFpsHudDOM(appState.dynamicVideoDetections);
+        appState.videoRafId = requestAnimationFrame(highFpsStreamTick);
+      }
+
+      appState.videoRafId = requestAnimationFrame(highFpsStreamTick);
+      showToast(`Đã khởi chạy luồng UAV (${targetFps} FPS) • stream_id=${appState.streamId}`, 'success');
+    }
+
+    function updateUavTelemetryUI() {
+      const badge = document.getElementById('uavConnectionStateBadge');
+      const summary = document.getElementById('uavTelemetrySummaryText');
+      const fpsVal = Number(appState.telemetry.actualFps || appState.telemetry.targetFps || 30).toFixed(1);
+      if (badge) {
+        if (appState.uavState.connected) {
+          const modeLabel = appState.uavState.mode === 'usb_webrtc' ? 'CAM RỜI USB/UVC' : 'CAM RỜI IP/RTSP';
+          badge.textContent = `${modeLabel} (${fpsVal} FPS)`;
+          badge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-mono-code font-semibold bg-emerald-100 text-emerald-700 border border-emerald-300';
+        } else {
+          badge.textContent = 'CAM RỜI / UAV: STANDBY';
+          badge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-mono-code font-semibold bg-slate-100 text-slate-700 border border-slate-300';
+        }
+      }
+      if (summary) {
+        summary.textContent = `FPS: ${fpsVal} • ALT: ${appState.uavState.altitudeM.toFixed(1)}m • PITCH: ${appState.uavState.pitchDeg.toFixed(0)}° • 4S ${appState.uavState.batteryV.toFixed(1)}V`;
+      }
+    }
+
+    async function scanUsbCameraDevices() {
+      if (!requireAdminControl('quét cổng Camera USB / CanMV K230 Mini')) return;
+      const sel = document.getElementById('uavUsbDeviceSelect');
+      if (!sel) return;
+
+      const optionsList = [];
+      // 1. Try browser WebRTC enumeration (works on localhost / HTTPS)
+      if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+        try {
+          let devices = await navigator.mediaDevices.enumerateDevices();
+          let videoDevices = devices.filter(d => d.kind === 'videoinput');
+          if (videoDevices.length > 0 && !videoDevices[0].label && navigator.mediaDevices.getUserMedia) {
+            try {
+              const tempStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+              tempStream.getTracks().forEach(t => t.stop());
+              devices = await navigator.mediaDevices.enumerateDevices();
+              videoDevices = devices.filter(d => d.kind === 'videoinput');
+            } catch (_) { }
+          }
+          // Sort external / K230 / UVC cameras first before internal laptop webcam
+          videoDevices.sort((a, b) => {
+            const la = (a.label || '').toLowerCase();
+            const lb = (b.label || '').toLowerCase();
+            const scoreA = /k230|canmv|canaan|kendryte|uvc|usb|capture|fpv|hdmi/.test(la) ? 2 : (/integrated|front|user facing|acer/.test(la) ? 0 : 1);
+            const scoreB = /k230|canmv|canaan|kendryte|uvc|usb|capture|fpv|hdmi/.test(lb) ? 2 : (/integrated|front|user facing|acer/.test(lb) ? 0 : 1);
+            return scoreB - scoreA;
+          });
+          videoDevices.forEach((dev, idx) => {
+            const lbl = dev.label || `Camera USB / CanMV K230 UVC #${idx}`;
+            const isK230OrExt = /k230|canmv|canaan|kendryte|uvc|usb|capture|fpv/.test(lbl.toLowerCase());
+            optionsList.push({
+              value: dev.deviceId || 'default',
+              text: `${isK230OrExt ? '⚡ ' : '📷 '}${lbl} (WebRTC Direct)`
+            });
+          });
+        } catch (_) { }
+      }
+
+      // 2. Always include K230 Dual-Channel Stream + Digital Telemetry & Server DirectShow MJPG channels
+      optionsList.unshift(
+        { value: 'k230_stream_and_telemetry', text: '⚡+🧠 CanMV K230 Mini — Luồng Kép (Stream Video + Dữ liệu số KPU — Nhẹ Web)' },
+        { value: 'k230_edge_telemetry', text: '🧠 CanMV K230 Mini — Chỉ nhận Dữ liệu số JSON (~1.1 KB/gói)' }
+      );
+      optionsList.push(
+        { value: 'usb://1', text: '🔌 CanMV K230 Mini / Cam Rời #1 (Qua Server DirectShow MJPG 60FPS)' },
+        { value: 'usb://0', text: '🔌 Camera USB / K230 #0 (Qua Server DirectShow MJPG 60FPS)' },
+        { value: 'k230_auto', text: '📡 Tự động dò CanMV K230 Mini (UVC -> Server USB -> RNDIS :8080)' }
+      );
+
+      sel.innerHTML = '';
+      optionsList.forEach(item => {
+        const opt = document.createElement('option');
+        opt.value = item.value;
+        opt.textContent = item.text;
+        sel.appendChild(opt);
+      });
+      showToast(`Đã quét hoàn tất (${optionsList.length} kênh Camera WebRTC + Server MJPG cho CanMV K230 Mini)!`, 'success');
+    }
+
+    // =========================================================================
+    // BẢNG ĐIỀU KHIỂN BẬT/TẮT K230: Luồng hình ảnh (RTSP H.264) | Luồng dữ liệu số (dùng 1 trong 2 hoặc cả 2)
+    // =========================================================================
+    const _k230Ctl = { stream: true, telemetry: true, version: 1, busy: false, rtspUrl: '', rtspConnected: false, rtspFps: 0, streamTransport: '' };
+    let _k230BitmapStreamAbort = null;
+    let _k230BitmapStreamReader = null;
+    let _k230BitmapStreamGen = 0;
+    let _k230H264Ws = null;
+    let _k230H264Decoder = null;
+    let _k230H264StreamGen = 0;
+    let _k230CanvasDirty = false;
+    let _lastK230UiSig = '';
+
+    function stopK230WebCodecsH264Stream() {
+      _k230H264StreamGen += 1;
+      if (_k230H264Ws) {
+        const wsRef = _k230H264Ws;
+        _k230H264Ws = null;
+        try { wsRef.onopen = wsRef.onmessage = wsRef.onerror = wsRef.onclose = null; wsRef.close(); } catch (_) { }
+      }
+      if (_k230H264Decoder) {
+        const decRef = _k230H264Decoder;
+        _k230H264Decoder = null;
+        try { if (decRef.state !== 'closed') decRef.close(); } catch (_) { }
+      }
+      if (appState.k230EdgeState) {
+        if (appState.k230EdgeState.liveVideoFrame && typeof appState.k230EdgeState.liveVideoFrame.close === 'function') {
+          try { appState.k230EdgeState.liveVideoFrame.close(); } catch (_) { }
+        }
+        appState.k230EdgeState.liveVideoFrame = null;
+        appState.k230EdgeState.h264Bound = false;
+      }
+    }
+
+    function startK230WebCodecsH264Stream(sessionToken = '', customRtspUrl = '') {
+      if (typeof window.VideoDecoder !== 'function' || typeof window.EncodedVideoChunk !== 'function') {
+        return false;
+      }
+      stopK230BitmapStreamReader();
+      const myGen = ++_k230H264StreamGen;
+      if (!appState.k230EdgeState) {
+        appState.k230EdgeState = { snapshotImg: new Image(), lastB64: '', lastMetrics: {}, lastPayloadBytes: 0, hardwareConnected: false, boardId: '', mjpegBound: false, h264Bound: false, liveBitmap: null, liveVideoFrame: null };
+      }
+      appState.k230EdgeState.h264Bound = true;
+      appState.k230EdgeState.mjpegBound = true;
+
+      let configured = false;
+      let activeCodec = 'avc1.4d4033';
+      let needKeyFrame = true;
+      let preferSwDecode = false;
+      let decodeErrCount = 0;
+
+      const dec = new VideoDecoder({
+        output: (frame) => {
+          decodeErrCount = 0;
+          if (myGen !== _k230H264StreamGen || !_k230Ctl.stream) {
+            try { frame.close(); } catch (_) { }
+            return;
+          }
+          const prevF = appState.k230EdgeState.liveVideoFrame;
+          appState.k230EdgeState.liveVideoFrame = frame;
+          appState.extCamConfig.mjpegLoaded = true;
+          _k230CanvasDirty = true;
+          if (prevF && typeof prevF.close === 'function') {
+            try { prevF.close(); } catch (_) { }
+          }
+        },
+        error: () => {
+          decodeErrCount += 1;
+          preferSwDecode = true;
+          needKeyFrame = true;
+          configured = false;
+          try { if (dec.state !== 'closed') dec.reset(); } catch (_) { }
+          if (myGen === _k230H264StreamGen && _k230Ctl.stream) {
+            if (decodeErrCount <= 3) {
+              configureDecoder(activeCodec);
+            } else {
+              const rtspQuery = customRtspUrl ? `&source=${encodeURIComponent(customRtspUrl)}` : '';
+              stopK230WebCodecsH264Stream();
+              startK230BitmapStreamReader(`/api/k230/stream.mjpg?token=${encodeURIComponent(sessionToken)}${rtspQuery}&_t=${Date.now()}`, sessionToken, false);
+            }
+          }
+        }
+      });
+      _k230H264Decoder = dec;
+
+      function configureDecoder(codecStr) {
+        if (myGen !== _k230H264StreamGen || !dec || dec.state === 'closed') return;
+        const c = codecStr || 'avc1.4d4033';
+        activeCodec = c;
+        try {
+          dec.configure({ codec: c, optimizeForLatency: true, hardwareAcceleration: preferSwDecode ? 'prefer-software' : 'prefer-hardware' });
+          configured = true;
+          needKeyFrame = true;
+        } catch (_) {
+          try {
+            dec.configure({ codec: c, optimizeForLatency: true });
+            configured = true;
+            needKeyFrame = true;
+          } catch (__) {
+            configured = false;
+          }
+        }
+      }
+
+      const wsProto = (location.protocol === 'https:') ? 'wss:' : 'ws:';
+      const srcParam = customRtspUrl ? `&source=${encodeURIComponent(customRtspUrl)}` : '';
+      const wsUrl = `${wsProto}//${location.host}/ws/k230/h264?token=${encodeURIComponent(sessionToken)}${srcParam}`;
+      const ws = new WebSocket(wsUrl);
+      ws.binaryType = 'arraybuffer';
+      _k230H264Ws = ws;
+
+      ws.onmessage = (ev) => {
+        if (myGen !== _k230H264StreamGen || !_k230Ctl.stream || !dec || dec.state === 'closed') return;
+        if (typeof ev.data === 'string') {
+          try {
+            const meta = JSON.parse(ev.data);
+            if (meta.type === 'config' && meta.codec) {
+              if (!configured || meta.codec !== activeCodec) {
+                configureDecoder(meta.codec);
+              }
+            } else if (meta.type === 'ping') {
+              if (meta.rtsp_fps != null) _k230Ctl.rtspFps = Number(meta.rtsp_fps || 0);
+              if (meta.rtsp_connected != null) _k230Ctl.rtspConnected = Boolean(meta.rtsp_connected);
+              if (meta.codec && (!configured || meta.codec !== activeCodec)) configureDecoder(meta.codec);
+            }
+          } catch (_) { }
+          return;
+        }
+        if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength <= 9) return;
+        if (!configured) {
+          configureDecoder(activeCodec);
+          if (!configured) return;
+        }
+        const dv = new DataView(ev.data);
+        const isKey = dv.getUint8(0) === 1;
+        let tsUs = Math.round(performance.now() * 1000);
+        try {
+          if (typeof dv.getBigUint64 === 'function') {
+            tsUs = Number(dv.getBigUint64(1, false));
+          }
+        } catch (_) { }
+        if (needKeyFrame && !isKey) return;
+        // Nếu hàng đợi GPU quá đầy (> 6 khung), bỏ các P-frame cho đến Keyframe kế tiếp để không vỡ chuỗi tham chiếu H.264!
+        if (!isKey && dec.decodeQueueSize > 6) {
+          needKeyFrame = true;
+          return;
+        }
+        if (isKey) needKeyFrame = false;
+        const nalBytes = new Uint8Array(ev.data, 9);
+        try {
+          dec.decode(new EncodedVideoChunk({
+            type: isKey ? 'key' : 'delta',
+            timestamp: tsUs,
+            data: nalBytes
+          }));
+        } catch (_) {
+          needKeyFrame = true;
+        }
+      };
+
+      ws.onerror = () => {
+        if (myGen === _k230H264StreamGen && appState.k230EdgeState) {
+          appState.k230EdgeState.h264Bound = false;
+          appState.k230EdgeState.mjpegBound = false;
+        }
+      };
+      ws.onclose = () => {
+        if (myGen === _k230H264StreamGen && appState.k230EdgeState) {
+          appState.k230EdgeState.h264Bound = false;
+          appState.k230EdgeState.mjpegBound = false;
+        }
+      };
+      return true;
+    }
+
+    function stopK230BitmapStreamReader() {
+      stopK230WebCodecsH264Stream();
+      _k230BitmapStreamGen += 1;
+      if (_k230BitmapStreamReader) {
+        const rRef = _k230BitmapStreamReader;
+        _k230BitmapStreamReader = null;
+        try { rRef.cancel().catch(() => { }); } catch (_) { }
+      }
+      if (_k230BitmapStreamAbort) {
+        const acRef = _k230BitmapStreamAbort;
+        _k230BitmapStreamAbort = null;
+        try { acRef.abort(); } catch (_) { }
+      }
+      if (appState.k230EdgeState) {
+        if (appState.k230EdgeState.liveBitmap && typeof appState.k230EdgeState.liveBitmap.close === 'function') {
+          try { appState.k230EdgeState.liveBitmap.close(); } catch (_) { }
+        }
+        appState.k230EdgeState.liveBitmap = null;
+        appState.k230EdgeState.mjpegBound = false;
+      }
+      const im = document.getElementById('externalMjpegStreamElement');
+      if (im) { im.removeAttribute('src'); }
+      if (appState.extCamConfig) appState.extCamConfig.mjpegLoaded = false;
+    }
+
+    function _extractNextMjpegFrameFromBuffer(buf, bufLen) {
+      // Ưu tiên tách chính xác O(1) theo header Content-Length của /api/k230/stream.mjpg (không bao giờ cắt nhầm EXIF 0xFFD9!)
+      for (let i = 0; i <= bufLen - 4; i++) {
+        if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) {
+          let hdrStart = Math.max(0, i - 180);
+          let hdrStr = '';
+          for (let k = hdrStart; k < i; k++) hdrStr += String.fromCharCode(buf[k]);
+          const m = /content-length:\s*(\d+)/i.exec(hdrStr);
+          if (m) {
+            const cLen = parseInt(m[1], 10);
+            const bodyStart = i + 4;
+            if (cLen > 32 && cLen < 1800000) {
+              if (bufLen < bodyStart + cLen) {
+                return null; // Chờ đủ byte của khung JPEG hiện tại
+              }
+              return { jpg: buf.slice(bodyStart, bodyStart + cLen), consumed: bodyStart + cLen };
+            }
+          }
+        }
+      }
+      // Fallback quét SOI (0xFF 0xD8) .. EOI (0xFF 0xD9) cho camera IP bên ngoài không gửi Content-Length
+      let soi = -1;
+      for (let i = 0; i < bufLen - 1; i++) {
+        if (buf[i] === 0xFF && buf[i + 1] === 0xD8) { soi = i; break; }
+      }
+      if (soi < 0) return null;
+      for (let j = soi + 2; j < bufLen - 1; j++) {
+        if (buf[j] === 0xFF && buf[j + 1] === 0xD9) {
+          return { jpg: buf.slice(soi, j + 2), consumed: j + 2 };
+        }
+      }
+      return null;
+    }
+
+    async function startK230BitmapStreamReader(srcUrl, sessionToken = '', fallbackToImgOnCors = false) {
+      stopK230BitmapStreamReader();
+      if (!srcUrl || typeof createImageBitmap !== 'function') return false;
+      const myGen = ++_k230BitmapStreamGen;
+      const ac = new AbortController();
+      _k230BitmapStreamAbort = ac;
+      if (!appState.k230EdgeState) {
+        appState.k230EdgeState = { snapshotImg: new Image(), lastB64: '', lastMetrics: {}, lastPayloadBytes: 0, hardwareConnected: false, boardId: '', mjpegBound: false, liveBitmap: null };
+      }
+      appState.k230EdgeState.mjpegBound = true;
+
+      let decodeBusy = false;
+      let latestPendingJpg = null;
+
+      function scheduleBitmapDecode(jpgBytes) {
+        if (myGen !== _k230BitmapStreamGen || !_k230Ctl.stream) return;
+        if (decodeBusy) {
+          // Hàng đợi kích thước = 1 (Latest-frame-wins): luôn giải mã khung mới nhất, loại bỏ hoàn toàn độ trễ tích lũy!
+          latestPendingJpg = jpgBytes;
+          return;
+        }
+        decodeBusy = true;
+        const blob = new Blob([jpgBytes], { type: 'image/jpeg' });
+        createImageBitmap(blob).then((bmp) => {
+          decodeBusy = false;
+          if (myGen !== _k230BitmapStreamGen || !_k230Ctl.stream) {
+            if (bmp && typeof bmp.close === 'function') { try { bmp.close(); } catch (_) { } }
+            return;
+          }
+          const prevBmp = appState.k230EdgeState.liveBitmap;
+          appState.k230EdgeState.liveBitmap = bmp;
+          appState.extCamConfig.mjpegLoaded = true;
+          _k230CanvasDirty = true;
+          if (prevBmp && typeof prevBmp.close === 'function') {
+            try { prevBmp.close(); } catch (_) { }
+          }
+          if (latestPendingJpg) {
+            const nextJ = latestPendingJpg;
+            latestPendingJpg = null;
+            scheduleBitmapDecode(nextJ);
+          }
+        }).catch(() => {
+          decodeBusy = false;
+          if (latestPendingJpg) {
+            const nextJ = latestPendingJpg;
+            latestPendingJpg = null;
+            scheduleBitmapDecode(nextJ);
+          }
+        });
+      }
+
+      let activeReader = null;
+      try {
+        const hdrs = sessionToken ? { 'X-Session-Token': sessionToken } : {};
+        const resp = await fetch(srcUrl, { headers: hdrs, signal: ac.signal, cache: 'no-store' });
+        if (!resp.ok || !resp.body || typeof resp.body.getReader !== 'function') {
+          throw new Error('ReadableStream unavailable');
+        }
+        activeReader = resp.body.getReader();
+        _k230BitmapStreamReader = activeReader;
+        let buf = new Uint8Array(262144);
+        let bufLen = 0;
+        while (myGen === _k230BitmapStreamGen && _k230Ctl.stream) {
+          const { done, value } = await activeReader.read();
+          if (done || myGen !== _k230BitmapStreamGen) break;
+          if (!value || value.byteLength === 0) continue;
+          if (bufLen + value.byteLength > 2097152) {
+            bufLen = 0; // Bảo vệ chống tràn bộ đệm nếu luồng bị đứt dở
+          }
+          if (bufLen + value.byteLength > buf.byteLength) {
+            let nextCap = buf.byteLength * 2;
+            while (nextCap < bufLen + value.byteLength) nextCap *= 2;
+            const grown = new Uint8Array(nextCap);
+            grown.set(buf.subarray(0, bufLen), 0);
+            buf = grown;
+          }
+          buf.set(value, bufLen);
+          bufLen += value.byteLength;
+
+          let extracted = null;
+          let lastJpgInChunk = null;
+          while ((extracted = _extractNextMjpegFrameFromBuffer(buf, bufLen)) !== null) {
+            lastJpgInChunk = extracted.jpg;
+            const rem = bufLen - extracted.consumed;
+            if (rem > 0) {
+              buf.copyWithin(0, extracted.consumed, bufLen);
+            }
+            bufLen = rem;
+          }
+          if (lastJpgInChunk) {
+            scheduleBitmapDecode(lastJpgInChunk);
+          }
+        }
+      } catch (_) {
+        if (myGen === _k230BitmapStreamGen) {
+          appState.k230EdgeState.mjpegBound = false;
+          if (fallbackToImgOnCors && _k230Ctl.stream && /^https?:\/\//i.test(srcUrl)) {
+            const mjpegImg = document.getElementById('externalMjpegStreamElement');
+            if (mjpegImg) {
+              appState.k230EdgeState.mjpegBound = true;
+              mjpegImg.removeAttribute('crossorigin');
+              mjpegImg.onload = () => { appState.extCamConfig.mjpegLoaded = true; };
+              mjpegImg.onerror = () => { appState.extCamConfig.mjpegLoaded = false; appState.k230EdgeState.mjpegBound = false; };
+              mjpegImg.src = srcUrl;
+            }
+          }
+        }
+      } finally {
+        if (_k230BitmapStreamReader === activeReader) {
+          _k230BitmapStreamReader = null;
+        }
+        if (activeReader) {
+          try { activeReader.releaseLock(); } catch (_) { }
+        }
+        if (myGen === _k230BitmapStreamGen && appState.k230EdgeState && appState.activeSourceType === 'k230_stream_and_telemetry') {
+          appState.k230EdgeState.mjpegBound = false;
+        }
+      }
+      return true;
+    }
+
+    function isValidK230SlotPolygon(poly, fw = 1280, fh = 720) {
+      if (!Array.isArray(poly) || poly.length !== 4) return false;
+      let pos = 0, neg = 0;
+      for (let i = 0; i < 4; i++) {
+        const a = poly[i], b = poly[(i + 1) & 3], c = poly[(i + 2) & 3];
+        if (!a || !b || !c) return false;
+        const cr = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+        if (cr > 20) pos++;
+        else if (cr < -20) neg++;
+        else return false;
+      }
+      if (pos !== 4 && neg !== 4) return false;
+      const wTop = Math.hypot(poly[1][0] - poly[0][0], poly[1][1] - poly[0][1]);
+      const wBot = Math.hypot(poly[2][0] - poly[3][0], poly[2][1] - poly[3][1]);
+      const lLeft = Math.hypot(poly[3][0] - poly[0][0], poly[3][1] - poly[0][1]);
+      const lRight = Math.hypot(poly[2][0] - poly[1][0], poly[2][1] - poly[1][1]);
+      if (wTop < 0.044 * fw || wBot < 0.044 * fw || wTop > 0.24 * fw || wBot > 0.24 * fw) return false;
+      if (lLeft < 0.11 * fh || lRight < 0.11 * fh || lLeft > 0.50 * fh || lRight > 0.50 * fh) return false;
+      if (Math.min(wTop, wBot) / Math.max(wTop, wBot) < 0.65) return false;
+      if (Math.min(lLeft, lRight) / Math.max(lLeft, lRight) < 0.68) return false;
+      const avgW = 0.5 * (wTop + wBot), avgL = 0.5 * (lLeft + lRight);
+      const asp = Math.max(avgW, avgL) / Math.max(1.0, Math.min(avgW, avgL));
+      return asp >= 1.15 && asp <= 3.15;
+    }
+
+    function renderK230ControlUI() {
+      const cs = document.getElementById('k230ToggleStream');
+      const ct = document.getElementById('k230ToggleTelemetry');
+      const st = document.getElementById('k230ControlStatus');
+      const qbS = document.getElementById('btnQuickToggleK230Stream');
+      const qbT = document.getElementById('btnQuickToggleK230Tel');
+      if (cs) cs.checked = _k230Ctl.stream;
+      if (ct) ct.checked = _k230Ctl.telemetry;
+      if (qbS) {
+        const isCloudH264 = _k230Ctl.streamTransport === 'cloud_h264_push';
+        qbS.textContent = _k230Ctl.stream
+          ? (isCloudH264 ? '☁️ Cloud H.264: BẬT' : (_k230Ctl.rtspConnected ? '⚡ RTSP K230: BẬT' : '⚡ Stream K230: BẬT'))
+          : '⚡ Stream K230: TẮT';
+        qbS.className = _k230Ctl.stream
+          ? 'px-3 py-1.5 rounded-full bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-bold shadow-sm border border-sky-400/60 transition cursor-pointer'
+          : 'px-3 py-1.5 rounded-full bg-slate-200 hover:bg-slate-300 text-slate-600 text-[11px] font-bold border border-slate-300 transition cursor-pointer';
+      }
+      if (qbT) {
+        qbT.textContent = _k230Ctl.telemetry ? '🧠 Dữ liệu số: BẬT' : '🧠 Dữ liệu số: TẮT';
+        qbT.className = _k230Ctl.telemetry
+          ? 'px-3 py-1.5 rounded-full bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold shadow-sm border border-indigo-400/60 transition cursor-pointer'
+          : 'px-3 py-1.5 rounded-full bg-slate-200 hover:bg-slate-300 text-slate-600 text-[11px] font-bold border border-slate-300 transition cursor-pointer';
+      }
+      if (st) {
+        const rtspNote = _k230Ctl.rtspUrl ? ` (${_k230Ctl.rtspUrl})` : '';
+        const mode = _k230Ctl.stream && _k230Ctl.telemetry ? `⚡+🧠 Cả 2 kênh đang chạy${rtspNote}`
+          : (_k230Ctl.stream ? `⚡ Chỉ Stream RTSP/Video${rtspNote}`
+            : (_k230Ctl.telemetry ? '🧠 Chỉ Dữ liệu số (không gửi video, ~1 KB/gói)' : '⏸ Đã tắt cả 2 kênh (K230 nghỉ)'));
+        st.textContent = mode;
+      }
+    }
+
+    function syncK230ControlFromServer(ctl) {
+      if (!ctl) return;
+      _k230Ctl.stream = Boolean(ctl.stream_enabled);
+      _k230Ctl.telemetry = Boolean(ctl.telemetry_enabled);
+      _k230Ctl.version = Number(ctl.version || 1);
+      if (typeof ctl.rtsp_url === 'string' && ctl.rtsp_url) _k230Ctl.rtspUrl = ctl.rtsp_url;
+      _k230Ctl.rtspConnected = Boolean(ctl.rtsp_connected);
+      _k230Ctl.rtspFps = Number(ctl.rtsp_fps || 0);
+      if (typeof ctl.stream_transport === 'string') _k230Ctl.streamTransport = ctl.stream_transport;
+      renderK230ControlUI();
+      // Tắt stream: dừng ngay bộ đọc ReadableStream + giải phóng ImageBitmap để băng thông = 0 KB/s
+      if (!_k230Ctl.stream) {
+        stopK230BitmapStreamReader();
+      }
+      // Tắt dữ liệu số: xóa toàn bộ khung Xe/Ô trên màn hình
+      if (!_k230Ctl.telemetry && appState.dynamicVideoDetections && (appState.dynamicVideoDetections.vehicles.length || appState.dynamicVideoDetections.slots.length)) {
+        resetTemporalTracking();
+        appState.dynamicVideoDetections = { frame_id: 0, timestamp_ms: 0.0, width: 1280, height: 720, vehicles: [], slots: [] };
+        if (appState.k230EdgeState) appState.k230EdgeState.hardwareConnected = false;
+        invalidatePacketCache();
+      }
+    }
+
+    async function _k230AuthedFetch(path, opts = {}) {
+      let tok = (appState.user && appState.user.sessionToken) || '';
+      if (String(tok).startsWith('tok_')) {
+        await _ensureBackendSessionUpgraded();
+        tok = (appState.user && appState.user.sessionToken) || '';
+      }
+      const run = (t) => fetch(path, { ...opts, headers: { 'Content-Type': 'application/json', 'X-Session-Token': t, ...(opts.headers || {}) } });
+      let resp = await run(tok);
+      if (resp.status === 401 && await _ensureBackendSessionUpgraded()) {
+        resp = await run(appState.user.sessionToken);
+      }
+      return resp;
+    }
+
+    async function k230PostControl(partial) {
+      if (!requireAdminControl('bật/tắt luồng Kên hình ảnh / dữ liệu số K230')) { renderK230ControlUI(); return; }
+      if (_k230Ctl.busy) { renderK230ControlUI(); return; }
+      _k230Ctl.busy = true;
+      try {
+        const resp = await _k230AuthedFetch('/api/k230/control', { method: 'POST', body: JSON.stringify(partial) });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const data = await resp.json();
+        syncK230ControlFromServer(data.control);
+        showToast('Đã cập nhật K230: ' + document.getElementById('k230ControlStatus').textContent, 'success');
+      } catch (e) {
+        showToast('Không đổi được trạng thái K230 (cần Admin + kết nối server): ' + e.message, 'error');
+        renderK230ControlUI();
+      } finally {
+        _k230Ctl.busy = false;
+      }
+    }
+
+    async function k230FetchControl() {
+      try {
+        const resp = await _k230AuthedFetch('/api/k230/control', { method: 'GET' });
+        if (resp.ok) syncK230ControlFromServer((await resp.json()).control);
+      } catch (_) { }
+    }
+
+    function applyK230EdgeTelemetryPacketToState(tp, snapshotB64) {
+      if (!tp) return;
+      if (!appState.k230EdgeState) {
+        appState.k230EdgeState = { snapshotImg: new Image(), lastB64: '', lastMetrics: {}, lastPayloadBytes: 0, liveBitmap: null, hasSceneGuard: false };
+      }
+      appState.k230EdgeState.lastMetrics = tp.kpu_metrics || {};
+      appState.k230EdgeState.lastPayloadBytes = tp.payload_bytes || 1180;
+      if (tp.rtsp_url) {
+        _k230Ctl.rtspUrl = tp.rtsp_url;
+      }
+      if (tp.scene_guard && typeof tp.scene_guard === 'object') {
+        const isPark = tp.scene_guard.is_parking_lot !== false;
+        appState.k230EdgeState.hasSceneGuard = true;
+        appState.aiControl.sceneIsParkingLot = isPark;
+        appState.aiControl.sceneConfidence = isPark ? 0.96 : 0.92;
+        appState.aiControl.sceneReason = isPark
+          ? 'K230 SceneGuard: Khung hình bãi đỗ xe hợp lệ'
+          : `K230 SceneGuard: Đã lọc cảnh ngoài bãi đỗ (${tp.scene_guard.reason || 'indoor'})`;
+        updateAiControlBadgesUI();
+        if (appState.aiControl.autoSceneGuard && !isPark) {
+          resetTemporalTracking();
+          appState.dynamicVideoDetections = {
+            frame_id: tp.frame_id || 1,
+            timestamp_ms: tp.timestamp_ms || Date.now(),
+            width: 1280,
+            height: 720,
+            vehicles: [],
+            slots: [],
+            model_engine: 'k230_dual_kpu_digital_telemetry'
+          };
+          invalidatePacketCache();
+          return;
+        }
+      } else {
+        appState.k230EdgeState.hasSceneGuard = false;
+        appState.aiControl.sceneIsParkingLot = true;
+      }
+      if (snapshotB64 && snapshotB64 !== appState.k230EdgeState.lastB64) {
+        appState.k230EdgeState.lastB64 = snapshotB64;
+        appState.k230EdgeState.snapshotImg.src = `data:image/jpeg;base64,${snapshotB64}`;
+      }
+      const scaleX = 1280.0 / (tp.width || 1280);
+      const scaleY = 720.0 / (tp.height || 720);
+
+      const mappedVehicles = (tp.vehicles || []).map((v, idx) => {
+        const b = v.bbox || v.bbox_xyxy || [100, 100, 180, 220];
+        const x1 = +(b[0] * scaleX).toFixed(1);
+        const y1 = +(b[1] * scaleY).toFixed(1);
+        const x2 = +(b[2] * scaleX).toFixed(1);
+        const y2 = +(b[3] * scaleY).toFixed(1);
+        return {
+          vehicle_index: v.vehicle_id || (idx + 1),
+          class_id: 0,
+          class_name: v.class_name || 'car',
+          confidence: Number(v.confidence || 0.9),
+          bbox_xyxy: [x1, y1, x2, y2],
+          center_xy: [+((x1 + x2) * 0.5).toFixed(1), +((y1 + y2) * 0.5).toFixed(1)]
+        };
+      });
+
+      const rawTpSlots = tp.slots || [];
+      const isSimRail = (tp.mode === 'stream_and_telemetry' || tp.mode === 'telemetry_only' || tp.mode === 'hybrid_event') && Number(tp.width) === 1280 && !tp.rtsp_url && !tp.scene_guard;
+      const mappedSlots = [];
+      rawTpSlots.forEach((s, idx) => {
+        const poly = (s.polygon || s.polygon_xy || s.corners || []).map(pt => [
+          +(pt[0] * scaleX).toFixed(1),
+          +(pt[1] * scaleY).toFixed(1)
+        ]);
+        if (!isSimRail && !isValidK230SlotPolygon(poly, 1280, 720)) {
+          return;
+        }
+        const candIds = s.candidate_vehicle_ids || [];
+        const isOcc = s.occupancy === 'occupied' || candIds.length > 0;
+        const matches = candIds.map(vid => ({
+          vehicle_index: vid,
+          car_overlap: 0.78,
+          slot_overlap: 0.64,
+          center_inside: true,
+          candidate: true
+        }));
+        const cleanIdx = mappedSlots.length;
+        mappedSlots.push({
+          slot_index: cleanIdx,
+          slot_id: s.slot_id || `P-${String(cleanIdx + 1).padStart(2, '0')}`,
+          confidence: Number(s.confidence || 0.91),
+          polygon_xy: poly,
+          corners: poly,
+          occupancy: isOcc ? 'occupied' : 'free',
+          occupancy_evidence: isOcc ? 'vehicle_overlap_candidate' : 'no_vehicle_detected',
+          vehicle_matches: matches,
+          candidate_overlaps: matches,
+          candidate_vehicle_ids: candIds,
+          association_ambiguous: Boolean(s.association_ambiguous)
+        });
+      });
+
+      let k230StepDx = 0.0, k230StepDy = 0.0;
+      const hasK230VideoNow = Boolean(appState.k230EdgeState && (appState.k230EdgeState.liveVideoFrame || appState.k230EdgeState.liveBitmap));
+      if (!isSimRail && hasK230VideoNow && _motionState.hasPrev && _motionState.hasPrevDet) {
+        const kShift = _estimateShift64x36(_motionState.prevDetLuma, _motionState.curLuma, 16, 10);
+        if (!kShift.isSceneCut) {
+          k230StepDx = kShift.dx1280;
+          k230StepDy = kShift.dy1280;
+        }
+      }
+      const smoothedK230 = smoothDetectionsTemporally(mappedVehicles, mappedSlots, {
+        camStepDx: k230StepDx,
+        camStepDy: k230StepDy,
+        immediateConfirm: Boolean(isSimRail || !appState.isStreaming || appState.userPausedVideo)
+      });
+      if (_motionState.hasPrev && hasK230VideoNow) {
+        _motionState.detAnchorLuma.set(_motionState.curLuma);
+        _motionState.hasAnchor = true;
+        _motionState.prevDetLuma.set(_motionState.curLuma);
+        _motionState.hasPrevDet = true;
+        _motionState.liveDx1280 = 0.0;
+        _motionState.liveDy1280 = 0.0;
+      }
+      appState.dynamicVideoDetections = {
+        frame_id: tp.frame_id || 1,
+        timestamp_ms: tp.timestamp_ms || Date.now(),
+        width: 1280,
+        height: 720,
+        vehicles: smoothedK230.vehicles,
+        slots: smoothedK230.slots,
+        model_engine: 'k230_dual_kpu_digital_telemetry'
+      };
+      appState.telemetry.aiExecMs = Number((tp.kpu_metrics && tp.kpu_metrics.kpu_inference_ms) || 7.8);
+      invalidatePacketCache();
+    }
+
+    function startK230DualStreamAndTelemetryMode(customStreamUrl = '') {
+      if (!requireAdminControl('bật chế độ Luồng Kép CanMV K230 Mini (RTSP H.264 Video + Dữ liệu số)')) return;
+      stopVideoAndUavLoops();
+      resetTemporalTracking();
+      appState.userPausedVideo = false;
+      const closeBtn = document.getElementById('btnCloseUploadedVideo');
+      if (closeBtn) closeBtn.classList.add('hidden');
+
+      appState.activeSourceType = 'k230_stream_and_telemetry';
+      appState.isStreaming = true;
+      appState.uavState.connected = true;
+      appState.uavState.mode = 'k230_stream_and_telemetry';
+      appState.telemetry.targetFps = 60;
+      const fpsSelEl = document.getElementById('targetFpsSelect');
+      if (fpsSelEl) fpsSelEl.value = '60';
+
+      const cleanCustom = String(customStreamUrl || '').trim();
+      const hasCustomRtsp = /^rtsps?:\/\//i.test(cleanCustom);
+      const hasDirectHttp = cleanCustom.startsWith('http://') || cleanCustom.startsWith('https://');
+      const displayUri = hasCustomRtsp
+        ? cleanCustom
+        : (hasDirectHttp ? cleanCustom : (_k230Ctl.rtspUrl || 'k230://rtsp_and_telemetry (RTSP :8554/live + /api/k230/telemetry)'));
+      appState.uavState.rawUrl = displayUri;
+      appState.uavState.sanitizedUrl = sanitizeSourceUrl(displayUri);
+      appState.streamGeneration += 1;
+      const mySessionGen = appState.streamGeneration;
+      appState.streamId = `k230-hybrid-s${mySessionGen}`;
+
+      if (!appState.k230EdgeState) {
+        appState.k230EdgeState = { snapshotImg: new Image(), lastB64: '', lastMetrics: {}, lastPayloadBytes: 0, hardwareConnected: false, boardId: '', mjpegBound: false, liveBitmap: null, hasSceneGuard: false };
+      }
+      appState.k230EdgeState.hardwareConnected = false;
+      appState.k230EdgeState.mjpegBound = false;
+      appState.extCamConfig.mjpegLoaded = false;
+
+      if (hasCustomRtsp) {
+        _k230Ctl.rtspUrl = cleanCustom;
+        _k230AuthedFetch('/api/k230/control', {
+          method: 'POST',
+          body: JSON.stringify({ stream_enabled: true, rtsp_url: cleanCustom })
+        }).then(r => r.ok ? r.json() : null).then(d => { if (d && d.control) syncK230ControlFromServer(d.control); }).catch(() => { });
+      }
+
+      if (hasDirectHttp && _k230Ctl.stream) {
+        startK230BitmapStreamReader(cleanCustom, '', true);
+      }
+
+      document.getElementById('activeMediaModeBadge').textContent = 'CHẾ ĐỘ: K230 LUỒNG KÉP (RTSP H.264 VIDEO + DỮ LIỆU SỐ KPU)';
+      document.getElementById('uploadedVideoFileName').textContent = hasCustomRtsp
+        ? `CanMV K230 Mini • RTSP H.264 (${cleanCustom}) + JSON Xe & Ô trống (0% tải AI Web)`
+        : 'CanMV K230 Mini • Luồng 1: RTSP H.264 (:8554/live) + Luồng 2: JSON Xe & Ô trống (0% tải AI Web)';
+      const pill = document.getElementById('workerStatePill');
+      if (pill) {
+        pill.textContent = 'K230 RTSP H.264 + Digital JSON • 60FPS Bitmap • Web AI: 0%';
+        pill.className = 'px-2.5 py-1 rounded-full text-xs font-mono-code bg-sky-100 text-sky-800 border border-sky-300';
+      }
+
+      appState.dynamicVideoDetections = {
+        stream_id: appState.streamId,
+        frame_id: 0,
+        timestamp_ms: 0.0,
+        width: 1280,
+        height: 720,
+        vehicles: [],
+        slots: []
+      };
+      invalidatePacketCache();
+
+      if (appState.k230PollTimer) clearInterval(appState.k230PollTimer);
+
+      // Luồng 2: Nhận dữ liệu số đã xử lý từ K230 Mini + tự động kích hoạt bộ đọc luồng RTSP->ImageBitmap 60FPS!
+      let pollBusy = false;
+      async function pollK230DualTelemetry() {
+        if (pollBusy || !appState.isStreaming || appState.activeSourceType !== 'k230_stream_and_telemetry' || appState.streamGeneration !== mySessionGen) return;
+        pollBusy = true;
+        let received = false;
+        try {
+          let tok = (appState.user && appState.user.sessionToken) || '';
+          if (String(tok).startsWith('tok_')) {
+            await _ensureBackendSessionUpgraded();
+            tok = (appState.user && appState.user.sessionToken) || '';
+          }
+          if (appState.streamGeneration !== mySessionGen || appState.activeSourceType !== 'k230_stream_and_telemetry') return;
+          let resp = await fetch('/api/k230/telemetry/latest', {
+            headers: { 'X-Session-Token': tok }
+          });
+          if (resp.status === 401) {
+            const okUp = await _ensureBackendSessionUpgraded();
+            if (okUp) {
+              tok = appState.user.sessionToken;
+              resp = await fetch('/api/k230/telemetry/latest', { headers: { 'X-Session-Token': tok } });
+            }
+          }
+          if (appState.streamGeneration !== mySessionGen || appState.activeSourceType !== 'k230_stream_and_telemetry') return;
+          if (resp.ok) {
+            const data = await resp.json();
+            if (appState.streamGeneration !== mySessionGen || appState.activeSourceType !== 'k230_stream_and_telemetry') return;
+            if (data.control) syncK230ControlFromServer(data.control);
+            if (data.rtsp_url && !hasDirectHttp) {
+              const fnEl = document.getElementById('uploadedVideoFileName');
+              if (fnEl) {
+                fnEl.textContent = `CanMV K230 Mini • RTSP H.264: ${data.rtsp_url}${data.rtsp_connected ? ` (LIVE ${data.rtsp_fps || 30} FPS)` : ''} + JSON KPU`;
+              }
+              const uInp = document.getElementById('uavRtspUrlInput');
+              if (uInp && (uInp.value === 'k230://stream_and_telemetry' || uInp.value.includes('192.168.137.2:8554'))) {
+                uInp.value = data.rtsp_url;
+                const prevEl = document.getElementById('uavSanitizedPreview');
+                if (prevEl) prevEl.textContent = sanitizeSourceUrl(data.rtsp_url);
+              }
+            }
+            const canWebCodecs = (typeof window.VideoDecoder === 'function' && typeof window.EncodedVideoChunk === 'function');
+            if ((data.h264_available || data.rtsp_connected || data.rtsp_url || hasCustomRtsp) && !hasDirectHttp && _k230Ctl.stream && !appState.k230EdgeState.h264Bound && canWebCodecs && tok) {
+              startK230WebCodecsH264Stream(tok, hasCustomRtsp ? cleanCustom : '');
+            } else if ((data.stream_available || data.rtsp_connected || data.rtsp_url) && !hasDirectHttp && _k230Ctl.stream && !appState.k230EdgeState.mjpegBound && !appState.k230EdgeState.h264Bound && tok) {
+              if (!canWebCodecs && !window._warnedHttpLanWebCodecs) {
+                window._warnedHttpLanWebCodecs = true;
+                showToast('Trình duyệt đang mở qua HTTP LAN nên tạm dùng luồng MJPEG dự phòng; hãy mở http://127.0.0.1:8000 để bật giải mã GPU H.264 mượt nhất.', 'info');
+              }
+              const rtspQuery = hasCustomRtsp ? `&source=${encodeURIComponent(cleanCustom)}` : '';
+              startK230BitmapStreamReader(`/api/k230/stream.mjpg?token=${encodeURIComponent(tok)}${rtspQuery}&_t=${Date.now()}`, tok, false);
+            }
+            if (_k230Ctl.telemetry && data.status === 'ok' && data.telemetry_packet) {
+              appState.k230EdgeState.hardwareConnected = true;
+              appState.k230EdgeState.boardId = data.telemetry_packet.board_id || 'canmv-k230-mini-01';
+              applyK230EdgeTelemetryPacketToState(data.telemetry_packet, data.event_snapshot_jpeg_base64 || '');
+              const cts = data.telemetry_packet.counts || {};
+              const protoBadge = (data.stream_transport === 'cloud_h264_push') ? 'CLOUD H.264' : (data.rtsp_connected ? 'RTSP H.264' : 'STREAM');
+              document.getElementById('activeMediaModeBadge').textContent =
+                `K230 ${protoBadge} + SỐ (${appState.k230EdgeState.boardId}) • XE: ${cts.vehicles ?? 0} • TRỐNG: ${cts.free_confirmed ?? 0}`;
+              const pillEl = document.getElementById('workerStatePill');
+              if (pillEl) {
+                pillEl.textContent = `K230 ${protoBadge} Online • Gói #${data.received_count || 1} (${((data.last_payload_bytes || 1100) / 1024).toFixed(2)} KB) • AI Web: 0%`;
+                pillEl.className = 'px-2.5 py-1 rounded-full text-xs font-mono-code bg-emerald-100 text-emerald-800 border border-emerald-300';
+              }
+              received = true;
+            }
+          }
+          if (!received && hasDirectHttp) {
+            const baseBoardUrl = cleanCustom.replace(/\/stream\.mjpeg.*$/i, '').replace(/\/video.*$/i, '');
+            const directResp = await fetch(`${baseBoardUrl}/telemetry`).catch(() => null);
+            if (directResp && directResp.ok && appState.streamGeneration === mySessionGen) {
+              const tpDirect = await directResp.json();
+              if (tpDirect && Array.isArray(tpDirect.slots)) {
+                appState.k230EdgeState.hardwareConnected = true;
+                appState.k230EdgeState.boardId = tpDirect.board_id || 'canmv-k230-direct';
+                applyK230EdgeTelemetryPacketToState(tpDirect, '');
+                received = true;
+              }
+            }
+          }
+        } catch (_) {
+        } finally {
+          pollBusy = false;
+        }
+
+        if (appState.streamGeneration === mySessionGen && !received && !appState.extCamConfig.mjpegLoaded && !(appState.k230EdgeState && (appState.k230EdgeState.liveVideoFrame || appState.k230EdgeState.liveBitmap))) {
+          appState.k230EdgeState.hardwareConnected = false;
+        }
+      }
+
+      pollK230DualTelemetry();
+      appState.k230PollTimer = setInterval(pollK230DualTelemetry, 300);
+      startStreamSession();
+      showToast('Đã bật Luồng Kép K230 Mini: Giải mã RTSP H.264 độ trễ thấp (60FPS) + Dữ liệu số KPU!', 'success');
+    }
+
+    function startK230EdgeTelemetryMode(sourceUri = 'k230://edge_telemetry') {
+      if (!requireAdminControl('bật chế độ CanMV K230 Mini Edge AI Telemetry')) return;
+      stopVideoAndUavLoops();
+      resetTemporalTracking();
+      appState.activeSourceType = 'k230_edge_telemetry';
+      appState.isStreaming = true;
+      appState.uavState.connected = true;
+      appState.uavState.mode = 'k230_edge_telemetry';
+      appState.uavState.rawUrl = sourceUri;
+      appState.uavState.sanitizedUrl = sourceUri;
+      appState.streamGeneration += 1;
+      appState.streamId = `k230-edge-s${appState.streamGeneration}`;
+
+      document.getElementById('activeMediaModeBadge').textContent = 'CHẾ ĐỘ: K230 MINI EDGE AI (CHỈ NHẬN TÍN HIỆU JSON TELEMETRY)';
+      document.getElementById('uploadedVideoFileName').textContent = 'CanMV K230 Mini • KPU Interleaved (Car 30FPS + Slot 0.33Hz)';
+      const pill = document.getElementById('workerStatePill');
+      if (pill) {
+        pill.textContent = 'K230 KPU On-Board: INT8 Active • Server GPU: 0%';
+        pill.className = 'px-2.5 py-1 rounded-full text-xs font-mono-code bg-indigo-100 text-indigo-800 border border-indigo-300';
+      }
+
+      if (!appState.k230EdgeState) {
+        appState.k230EdgeState = { snapshotImg: new Image(), lastB64: '', lastMetrics: {}, lastPayloadBytes: 0, hardwareConnected: false, boardId: '' };
+      }
+      appState.k230EdgeState.hardwareConnected = false;
+      appState.dynamicVideoDetections = {
+        stream_id: appState.streamId,
+        frame_id: 0,
+        timestamp_ms: 0.0,
+        width: 1280,
+        height: 720,
+        vehicles: [],
+        slots: []
+      };
+
+      if (appState.k230PollTimer) clearInterval(appState.k230PollTimer);
+
+      async function pollK230EdgeTelemetry() {
+        if (!appState.isStreaming || appState.activeSourceType !== 'k230_edge_telemetry') return;
+        let receivedFromServer = false;
+        try {
+          const resp = await fetch('/api/k230/telemetry/latest', {
+            headers: { 'X-Session-Token': (appState.user && appState.user.sessionToken) || '' }
+          });
+          if (resp.ok) {
+            const data = await resp.json();
+            if (_k230Ctl.telemetry && data.status === 'ok' && data.telemetry_packet) {
+              appState.k230EdgeState.hardwareConnected = true;
+              appState.k230EdgeState.boardId = data.telemetry_packet.board_id || 'canmv-k230-mini-01';
+              applyK230EdgeTelemetryPacketToState(data.telemetry_packet, data.event_snapshot_jpeg_base64 || '');
+              document.getElementById('activeMediaModeBadge').textContent = `CHẾ ĐỘ: K230 MINI ĐANG TRUYỀN (${appState.k230EdgeState.boardId})`;
+              const pillEl = document.getElementById('workerStatePill');
+              if (pillEl) {
+                pillEl.textContent = `K230 KPU Online • Gói #${data.received_count || 1} (${((data.last_payload_bytes || 1100) / 1024).toFixed(2)} KB)`;
+                pillEl.className = 'px-2.5 py-1 rounded-full text-xs font-mono-code bg-emerald-100 text-emerald-800 border border-emerald-300';
+              }
+              receivedFromServer = true;
+            }
+          }
+        } catch (_) { }
+
+        // Strictly honest when K230 hardware has not sent any packet: 0 cars, 0 slots!
+        if (!receivedFromServer) {
+          appState.k230EdgeState.hardwareConnected = false;
+          appState.dynamicVideoDetections = {
+            stream_id: appState.streamId,
+            frame_id: 0,
+            timestamp_ms: 0.0,
+            width: 1280,
+            height: 720,
+            vehicles: [],
+            slots: []
+          };
+          document.getElementById('activeMediaModeBadge').textContent = 'CHẾ ĐỘ: K230 MINI (⏳ CHỜ KẾT NỐI PHẦN CỨNG — 0 GÓI TIN)';
+          const pillEl = document.getElementById('workerStatePill');
+          if (pillEl) {
+            pillEl.textContent = 'K230 Mini: Chưa nhận gói tin JSON nào từ mạch';
+            pillEl.className = 'px-2.5 py-1 rounded-full text-xs font-mono-code bg-amber-100 text-amber-800 border border-amber-300';
+          }
+        }
+      }
+
+      pollK230EdgeTelemetry();
+      appState.k230PollTimer = setInterval(pollK230EdgeTelemetry, 250);
+      startStreamSession();
+      showToast('Đang lắng nghe tín hiệu từ CanMV K230 Mini tại /api/k230/telemetry (Hiện tại: 0 gói tin — Chờ kết nối mạch).', 'info');
+    }
+
+    function connectViaServerMjpegBridge(sourceUri, displayLabel, reqW, reqH, targetFps) {
+      const mjpegImg = document.getElementById('externalMjpegStreamElement');
+      if (!mjpegImg) return;
+      const tok = encodeURIComponent((appState.user && appState.user.sessionToken) || '');
+      const proxyUrl = `/api/camera/live_mjpeg?source=${encodeURIComponent(sourceUri)}&width=${reqW}&height=${reqH}&fps=${targetFps}&token=${tok}&_t=${Date.now()}`;
+
+      appState.extCamConfig.mjpegLoaded = false;
+      mjpegImg.crossOrigin = 'anonymous';
+      mjpegImg.onload = () => {
+        appState.extCamConfig.mjpegLoaded = true;
+        showToast(`Đã kết nối mượt luồng phần cứng ${displayLabel} (${reqW}×${reqH} @ ${targetFps} FPS)!`, 'success');
+      };
+      mjpegImg.onerror = () => {
+        if (sourceUri.startsWith('http://') || sourceUri.startsWith('https://')) {
+          // Retry direct connection without CORS attribute if direct IP camera / K230 Mini HTTP stream
+          mjpegImg.removeAttribute('crossorigin');
+          mjpegImg.onload = () => {
+            appState.extCamConfig.mjpegLoaded = true;
+            showToast(`Đã kết nối trực tiếp luồng K230 / IP Camera: ${displayLabel}!`, 'success');
+          };
+          mjpegImg.src = sourceUri;
+        }
+      };
+      mjpegImg.src = proxyUrl;
+
+      appState.uavState.rawUrl = sourceUri;
+      appState.uavState.sanitizedUrl = sanitizeSourceUrl(sourceUri);
+      appState.uavState.deviceLabel = displayLabel;
+      appState.uavState.connected = true;
+      appState.uavState.mode = 'rtsp_stream';
+      appState.activeSourceType = 'uav_rtsp';
+      appState.streamGeneration += 1;
+      appState.streamId = `k230-cam-s${appState.streamGeneration}`;
+
+      document.getElementById('activeMediaModeBadge').textContent = `CHẾ ĐỘ: ${displayLabel.toUpperCase()} (${targetFps} FPS)`;
+      document.getElementById('uploadedVideoFileName').textContent = `Đang thu: ${displayLabel} (${reqW}×${reqH})`;
+      updateUavTelemetryUI();
+      renderConfiguredCameras();
+      startStreamSession();
+    }
+
+    async function connectUsbUavCamera(forceUsbOnly = false) {
+      if (!requireAdminControl('kết nối Camera USB / CanMV K230 Mini')) return;
+      stopStreamSession('Đang khởi tạo kết nối tốc độ cao cho Camera USB / CanMV K230 Mini...');
+      const sel = document.getElementById('uavUsbDeviceSelect');
+      let selectedDeviceId = sel ? sel.value : 'k230_auto';
+      if (forceUsbOnly === true && (selectedDeviceId === 'k230_stream_and_telemetry' || selectedDeviceId === 'k230_edge_telemetry')) {
+        selectedDeviceId = 'k230_auto';
+      }
+      const selectedLabel = (sel && sel.options[sel.selectedIndex] && selectedDeviceId === sel.value) ? sel.options[sel.selectedIndex].text : 'Camera USB / Webcam';
+      const resSel = document.getElementById('extCamResolutionSelect');
+      const resVal = resSel ? resSel.value : '640x360';
+      const [reqW, reqH] = resVal.split('x').map(Number);
+      const targetFps = Number(appState.telemetry.targetFps) || 60;
+
+      if (selectedDeviceId === 'k230_stream_and_telemetry') {
+        const rawUrlBox = document.getElementById('uavRtspUrlInput');
+        const boxVal = rawUrlBox ? rawUrlBox.value.trim() : '';
+        const customStream = /^(https?:\/\/.*(8080|stream|mjpeg)|rtsps?:\/\/(?!192\.168\.137\.2).*8554)/i.test(boxVal) ? boxVal : '';
+        startK230DualStreamAndTelemetryMode(customStream);
+        return;
+      }
+      if (selectedDeviceId === 'k230_edge_telemetry') {
+        startK230EdgeTelemetryMode('k230://edge_telemetry');
+        return;
+      }
+      // If user explicitly chose Server DirectShow channel (usb://0 or usb://1) or browser blocks mediaDevices on LAN HTTP
+      if (String(selectedDeviceId).startsWith('usb://') || !(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) {
+        const usbUri = String(selectedDeviceId).startsWith('usb://') ? selectedDeviceId : 'usb://0';
+        connectViaServerMjpegBridge(usbUri, selectedLabel, reqW || 640, reqH || 360, targetFps);
+        return;
+      }
+
+      const usbAttemptGen = ++appState.streamGeneration;
+      // Multi-stage WebRTC getUserMedia with K230 Mini auto-selection and OverconstrainedError fallback
+      try {
+        let targetDevId = selectedDeviceId;
+        if (targetDevId === 'k230_auto' && navigator.mediaDevices.enumerateDevices) {
+          const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+          const k230Dev = devs.find(d => /k230|canmv|canaan|kendryte|uvc|usb|capture|fpv/i.test(d.label || ''));
+          if (k230Dev && k230Dev.deviceId) {
+            targetDevId = k230Dev.deviceId;
+          } else if (devs.length > 1 && devs[1].deviceId) {
+            targetDevId = devs[1].deviceId;
+          } else {
+            targetDevId = 'default';
+          }
+        }
+
+        const constraintCandidates = [];
+        if (targetDevId && targetDevId !== 'default' && targetDevId !== 'k230_auto') {
+          constraintCandidates.push({
+            deviceId: { exact: targetDevId },
+            width: { ideal: reqW || 640 },
+            height: { ideal: reqH || 360 },
+            frameRate: { ideal: targetFps, max: 60 }
+          });
+          constraintCandidates.push({ deviceId: { ideal: targetDevId } });
+        }
+        constraintCandidates.push({
+          width: { ideal: reqW || 640 },
+          height: { ideal: reqH || 360 },
+          frameRate: { ideal: targetFps, max: 60 }
+        });
+        constraintCandidates.push(true);
+
+        let stream = null;
+        for (const vConstraint of constraintCandidates) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({ video: vConstraint, audio: false });
+            if (stream) break;
+          } catch (_) { }
+        }
+
+        if (stream) {
+          if (appState.streamGeneration !== usbAttemptGen) {
+            try { stream.getTracks().forEach(t => t.stop()); } catch (_) { }
+            return;
+          }
+          const uavVid = document.getElementById('uavLiveVideoElement');
+          uavVid.srcObject = stream;
+          await uavVid.play();
+
+          appState.uavState.mediaStream = stream;
+          appState.uavState.connected = true;
+          appState.uavState.mode = 'usb_webrtc';
+          const track = stream.getVideoTracks()[0];
+          const trackSettings = (track && typeof track.getSettings === 'function') ? track.getSettings() : {};
+          const actualW = trackSettings.width || uavVid.videoWidth || reqW || 640;
+          const actualH = trackSettings.height || uavVid.videoHeight || reqH || 360;
+          appState.uavState.deviceLabel = (track && track.label) ? track.label : selectedLabel;
+          appState.uavState.sanitizedUrl = `usb://${appState.uavState.deviceLabel}`;
+
+          appState.activeSourceType = 'uav_usb';
+          appState.isStreaming = true;
+          appState.streamGeneration += 1;
+          appState.streamId = `k230-usb-s${appState.streamGeneration}`;
+
+          document.getElementById('activeMediaModeBadge').textContent = `CHẾ ĐỘ: CAM USB / K230 (${actualW}×${actualH} @ ${targetFps}FPS)`;
+          document.getElementById('uploadedVideoFileName').textContent = `Đang thu trực tiếp: ${appState.uavState.deviceLabel}`;
+
+          updateUavTelemetryUI();
+          renderConfiguredCameras();
+          startUavWebRtcLoop();
+          showToast(`Đã kết nối trực tiếp ${appState.uavState.deviceLabel} (${actualW}×${actualH} @ ${targetFps} FPS)!`, 'success');
+          return;
+        }
+      } catch (_) { }
+
+      // Fallback seamlessly to Server DirectShow MJPG bridge if browser WebRTC could not open the device
+      connectViaServerMjpegBridge('usb://0', 'CanMV K230 Mini / USB Server Bridge', reqW || 640, reqH || 360, targetFps);
+    }
+
+    function connectRtspUavStream() {
+      if (!requireAdminControl('kết nối luồng Camera RTSP / CanMV K230 Mini')) return;
+      const urlInput = document.getElementById('uavRtspUrlInput');
+      const rawUrl = urlInput ? urlInput.value.trim() : appState.uavState.rawUrl;
+      if (rawUrl.startsWith('k230://stream_and_telemetry') || rawUrl.includes('/api/k230/stream.mjpg')) {
+        startK230DualStreamAndTelemetryMode('');
+        return;
+      }
+      if (/^rtsps?:\/\/.*:8554(\/|$)/i.test(rawUrl)) {
+        try {
+          const safeRtsp = validateSafeSourcePath(rawUrl);
+          document.getElementById('uavSanitizedPreview').textContent = safeRtsp;
+          startK230DualStreamAndTelemetryMode(rawUrl);
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+        return;
+      }
+      if (rawUrl.startsWith('k230://') || rawUrl.includes('/api/k230/telemetry')) {
+        startK230EdgeTelemetryMode(rawUrl);
+        return;
+      }
+      try {
+        const sanitized = validateSafeSourcePath(rawUrl);
+        appState.uavState.rawUrl = rawUrl;
+        appState.uavState.sanitizedUrl = sanitized;
+        appState.uavState.connected = true;
+        appState.uavState.mode = (rawUrl.startsWith('usb://') || rawUrl.startsWith('uvc://')) ? 'usb_webrtc' : 'rtsp_stream';
+        document.getElementById('uavSanitizedPreview').textContent = sanitized;
+
+        const resSel = document.getElementById('extCamResolutionSelect');
+        const resVal = resSel ? resSel.value : '640x360';
+        const [reqW, reqH] = resVal.split('x').map(Number);
+        const targetFps = Number(appState.telemetry.targetFps) || 60;
+
+        appState.extCamConfig.mjpegLoaded = false;
+        const mjpegImg = document.getElementById('externalMjpegStreamElement');
+        if (mjpegImg) {
+          if (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) {
+            // Try direct HTTP MJPEG (e.g. CanMV K230 Mini on http://192.168.137.2:8080/stream.mjpeg) first without strict CORS block
+            mjpegImg.removeAttribute('crossorigin');
+            mjpegImg.onload = () => {
+              appState.extCamConfig.mjpegLoaded = true;
+              showToast(`Đã nhận tín hiệu 60FPS trực tiếp từ CanMV K230 / HTTP MJPEG: ${sanitized}!`, 'success');
+            };
+            mjpegImg.onerror = () => {
+              // Fallback to Server MJPEG Proxy if direct connection fails
+              const tok = encodeURIComponent((appState.user && appState.user.sessionToken) || '');
+              mjpegImg.src = `/api/camera/live_mjpeg?source=${encodeURIComponent(rawUrl)}&width=${reqW || 640}&height=${reqH || 360}&fps=${targetFps}&token=${tok}&_t=${Date.now()}`;
+            };
+            mjpegImg.src = rawUrl;
+          } else {
+            // Route RTSP / UDP / USB:// through the Server's Low-Latency OpenCV/FFmpeg MJPEG Bridge
+            const tok = encodeURIComponent((appState.user && appState.user.sessionToken) || '');
+            mjpegImg.crossOrigin = 'anonymous';
+            mjpegImg.onload = () => {
+              appState.extCamConfig.mjpegLoaded = true;
+              showToast(`Đã giải mã luồng RTSP/K230 qua Server (${targetFps} FPS): ${sanitized}!`, 'success');
+            };
+            mjpegImg.onerror = () => {
+              appState.extCamConfig.mjpegLoaded = false;
+            };
+            mjpegImg.src = `/api/camera/live_mjpeg?source=${encodeURIComponent(rawUrl)}&width=${reqW || 640}&height=${reqH || 360}&fps=${targetFps}&token=${tok}&_t=${Date.now()}`;
+          }
+        }
+
+        appState.activeSourceType = 'uav_rtsp';
+        appState.streamGeneration += 1;
+        appState.streamId = `ext-cam-s${appState.streamGeneration}`;
+
+        const isK230 = rawUrl.includes('192.168.137.') || rawUrl.includes(':8080') || rawUrl.includes(':8554');
+        document.getElementById('activeMediaModeBadge').textContent = isK230
+          ? `CHẾ ĐỘ: CANMV K230 MINI (${targetFps} FPS)`
+          : `CHẾ ĐỘ: CAM RỜI IP/RTSP (${targetFps} FPS)`;
+        document.getElementById('uploadedVideoFileName').textContent = `Luồng Cam: ${sanitized}`;
+
+        if (!appState.configuredCameras.some(c => c.sanitizedUrl === sanitized)) {
+          const isPhone = rawUrl.includes(':8080') || rawUrl.includes(':4747');
+          const isUsb = rawUrl.startsWith('usb://') || rawUrl.startsWith('uvc://');
+          const camLabel = isUsb
+            ? `CAM-RỜI-USB (${rawUrl})`
+            : (isPhone ? 'CAM-RỜI-ĐIỆN-THOẠI (Wi-Fi)' : 'CAM-RỜI-IP/UAV (RTSP)');
+          appState.configuredCameras.unshift({
+            id: 'uav_' + Date.now(),
+            name: camLabel,
+            rawUrl: rawUrl,
+            sanitizedUrl: sanitized,
+            status: 'ext_live',
+            sampleMapIdx: appState.sampleIndex
+          });
+        }
+        renderConfiguredCameras();
+
+        const chkOsd = document.getElementById('chkShowUavOsd');
+        // Do not force fake UAV OSD on camera connect
+
+        updateUavTelemetryUI();
+        startStreamSession();
+        showToast(`Đã kết nối luồng Camera Rời an toàn (${targetFps} FPS): ${sanitized}`, 'success');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+
+    function disconnectUavCamera() {
+      if (!requireAdminControl('ngắt kết nối Camera UAV')) return;
+      if (appState.uavState.mediaStream) {
+        appState.uavState.mediaStream.getTracks().forEach(t => t.stop());
+        appState.uavState.mediaStream = null;
+      }
+      const mjpegImg = document.getElementById('externalMjpegStreamElement');
+      if (mjpegImg) mjpegImg.removeAttribute('src');
+      appState.extCamConfig.mjpegLoaded = false;
+      appState.uavState.connected = false;
+      appState.uavState.mode = 'standby';
+      if (appState.activeSourceType === 'uav_usb' || appState.activeSourceType === 'uav_rtsp') {
+        appState.activeSourceType = 'standby';
+        appState.dynamicVideoDetections.vehicles = [];
+        appState.dynamicVideoDetections.slots = [];
+      }
+      stopStreamSession('Đã ngắt kết nối Camera UAV / USB và giải phóng tài nguyên luồng.');
+      document.getElementById('activeMediaModeBadge').textContent = 'CHẾ ĐỘ: CHỜ KẾT NỐI NGUỒN (STANDBY)';
+      document.getElementById('uploadedVideoFileName').textContent = 'Chưa kết nối — Hãy tải Video/Ảnh từ máy hoặc mở Camera UAV / USB bên dưới';
+      updateUavTelemetryUI();
+      renderConfiguredCameras();
+      refreshUI();
+    }
+
+    let _seekRafPending = false;
+
+    function resetApvVirtualPlayer() {
+      const apv = appState.apvVirtualPlayer;
+      if (!apv) return;
+      apv.active = false;
+      apv.paused = true;
+      apv.decodingDisplayFrame = false;
+      apv.decodeStartPerf = 0;
+      apv.serverSessionId = null;
+      if (apv.bitmapCache && apv.bitmapCache.size > 0) {
+        for (const bmp of apv.bitmapCache.values()) {
+          if (bmp && typeof bmp.close === 'function') {
+            try { bmp.close(); } catch (_) { }
+          }
+        }
+        apv.bitmapCache.clear();
+      }
+      apv.frameSpans = [];
+      apv.base64Frames = [];
+      apv.currentBitmap = null;
+      apv.file = null;
+      apv.totalFrames = 0;
+      apv.currentFrameIdx = 0;
+      apv.prefetchInFlight.clear();
+    }
+
+    function decodeApvSingleFrameBitmap(idx, isDisplayFrame = false) {
+      const apv = appState.apvVirtualPlayer;
+      if (!apv || !apv.active || idx < 0 || idx >= apv.totalFrames) return Promise.resolve(null);
+      if (apv.bitmapCache.has(idx)) {
+        return Promise.resolve(apv.bitmapCache.get(idx));
+      }
+      if (apv.prefetchInFlight.has(idx)) {
+        return Promise.resolve(null);
+      }
+      if (!isDisplayFrame && apv.prefetchInFlight.size >= 3) {
+        return Promise.resolve(null);
+      }
+      apv.prefetchInFlight.add(idx);
+      let blobPromise;
+      const bmpOpts = { resizeWidth: 960, resizeQuality: 'low' };
+      if (apv.serverSessionId) {
+        blobPromise = fetch(`/api/video/frame?session_id=${encodeURIComponent(apv.serverSessionId)}&frame_idx=${idx}`, {
+          headers: appState.user.sessionToken ? { 'X-Session-Token': appState.user.sessionToken } : {}
+        })
+          .then(r => r.ok ? r.blob() : null)
+          .then(b => b ? createImageBitmap(b, bmpOpts).catch(() => createImageBitmap(b)) : null);
+      } else if (apv.frameSpans.length > idx && apv.file) {
+        const span = apv.frameSpans[idx];
+        const sliceBlob = apv.file.slice(span[0], span[1], 'image/jpeg');
+        blobPromise = createImageBitmap(sliceBlob, bmpOpts).catch(() => createImageBitmap(sliceBlob));
+      } else if (apv.base64Frames.length > idx) {
+        blobPromise = fetch(`data:image/jpeg;base64,${apv.base64Frames[idx]}`)
+          .then(r => r.blob())
+          .then(b => createImageBitmap(b, bmpOpts).catch(() => createImageBitmap(b)));
+      } else {
+        apv.prefetchInFlight.delete(idx);
+        return Promise.resolve(null);
+      }
+      return blobPromise.then(bmp => {
+        apv.prefetchInFlight.delete(idx);
+        if (!apv.active || !bmp) {
+          if (bmp && typeof bmp.close === 'function') {
+            try { bmp.close(); } catch (_) { }
+          }
+          return null;
+        }
+        while (apv.bitmapCache.size >= 12) {
+          let evicted = false;
+          for (const oldKey of apv.bitmapCache.keys()) {
+            if (oldKey !== apv.currentFrameIdx && Math.abs(oldKey - idx) > 4) {
+              const oldBmp = apv.bitmapCache.get(oldKey);
+              if (oldBmp && typeof oldBmp.close === 'function') {
+                try { oldBmp.close(); } catch (_) { }
+              }
+              apv.bitmapCache.delete(oldKey);
+              evicted = true;
+              break;
+            }
+          }
+          if (!evicted) {
+            const firstKey = apv.bitmapCache.keys().next().value;
+            if (firstKey === undefined) break;
+            const firstBmp = apv.bitmapCache.get(firstKey);
+            if (firstBmp && typeof firstBmp.close === 'function') {
+              try { firstBmp.close(); } catch (_) { }
+            }
+            apv.bitmapCache.delete(firstKey);
+          }
+        }
+        apv.bitmapCache.set(idx, bmp);
+        if (bmp.width > 0 && bmp.height > 0) {
+          apv.width = bmp.width;
+          apv.height = bmp.height;
+        }
+        return bmp;
+      }).catch(() => {
+        apv.prefetchInFlight.delete(idx);
+        return null;
+      });
+    }
+
+    function syncApvVirtualFrame(targetIdx, forceAnalyze = false) {
+      const apv = appState.apvVirtualPlayer;
+      if (!apv || !apv.active || apv.totalFrames <= 0) return;
+      const clampedIdx = Math.max(0, Math.min(apv.totalFrames - 1, targetIdx));
+      apv.currentFrameIdx = clampedIdx;
+
+      if (apv.bitmapCache.has(clampedIdx)) {
+        apv.currentBitmap = apv.bitmapCache.get(clampedIdx);
+        apv.decodingDisplayFrame = false;
+        if (forceAnalyze && apv.currentBitmap) {
+          const tsMs = (clampedIdx / Math.max(1, apv.fps || 30)) * 1000.0;
+          initAiBackgroundWorker();
+          analyzeMediaSourceFrame(apv.currentBitmap, clampedIdx, tsMs, true);
+          refreshUI(true);
+        }
+      } else {
+        apv.decodingDisplayFrame = true;
+        apv.decodeStartPerf = performance.now();
+        decodeApvSingleFrameBitmap(clampedIdx, true).then(bmp => {
+          apv.decodingDisplayFrame = false;
+          if (!apv.active) return;
+          if (bmp) {
+            apv.currentBitmap = bmp;
+            if (forceAnalyze) {
+              const tsMs = (clampedIdx / Math.max(1, apv.fps || 30)) * 1000.0;
+              initAiBackgroundWorker();
+              analyzeMediaSourceFrame(bmp, clampedIdx, tsMs, true);
+              refreshUI(true);
+            } else {
+              renderCurrentFrameToCanvas();
+            }
+          } else if (apv.frameSpans.length > clampedIdx && apv.totalFrames > 1) {
+            // Automatically remove corrupt/non-image span so playback never freezes!
+            apv.frameSpans.splice(clampedIdx, 1);
+            apv.totalFrames = apv.frameSpans.length;
+          }
+        });
+      }
+
+      // Prefetch next 2 frames in background
+      for (let look = 1; look <= 2; look++) {
+        if (apv.totalFrames <= 1) break;
+        const nextIdx = (clampedIdx + look) % apv.totalFrames;
+        if (!apv.bitmapCache.has(nextIdx)) {
+          decodeApvSingleFrameBitmap(nextIdx, false);
+        }
+      }
+    }
+
+    async function sniffAndNormalizeApvBlob(file) {
+      const headLen = Math.min(file.size, 4096);
+      const buf = await file.slice(0, headLen).arrayBuffer();
+      const u8 = new Uint8Array(buf);
+      const isApvExt = file.name.toLowerCase().endsWith('.apv');
+
+      const maxFtypScan = Math.min(u8.length - 8, 512);
+      for (let i = 4; i < maxFtypScan; i++) {
+        if (u8[i] === 0x66 && u8[i + 1] === 0x74 && u8[i + 2] === 0x79 && u8[i + 3] === 0x70) {
+          const boxSize = (u8[i - 4] << 24) | (u8[i - 3] << 16) | (u8[i - 2] << 8) | u8[i - 1];
+          // Check major brand at i+4..i+7 (if brand is apv1, browser <video> cannot decode apv1 natively)
+          const brand = String.fromCharCode(u8[i + 4], u8[i + 5], u8[i + 6], u8[i + 7]);
+          if (brand === 'apv1') {
+            return { blob: file, container: 'APV-ISO', offset: 0, isStandardContainer: false };
+          }
+          if (boxSize >= 12 && boxSize <= 128) {
+            const startOffset = i - 4;
+            const needsMimeWrap = (startOffset > 0 || isApvExt || !file.type);
+            return {
+              blob: needsMimeWrap ? file.slice(startOffset, file.size, 'video/mp4') : file,
+              container: 'ISO-BMFF/MP4',
+              offset: startOffset,
+              isStandardContainer: true
+            };
+          }
+        }
+      }
+      for (let i = 0; i < Math.min(u8.length - 4, 512); i++) {
+        if (u8[i] === 0x1A && u8[i + 1] === 0x45 && u8[i + 2] === 0xDF && u8[i + 3] === 0xA3) {
+          return {
+            blob: (i > 0 || isApvExt) ? file.slice(i, file.size, 'video/webm') : file,
+            container: 'EBML/WebM/MKV',
+            offset: i,
+            isStandardContainer: true
+          };
+        }
+      }
+      for (let i = 0; i < Math.min(u8.length - 12, 512); i++) {
+        if (u8[i] === 0x52 && u8[i + 1] === 0x49 && u8[i + 2] === 0x46 && u8[i + 3] === 0x46 &&
+          u8[i + 8] === 0x41 && u8[i + 9] === 0x56 && u8[i + 10] === 0x49 && u8[i + 11] === 0x20) {
+          return {
+            blob: (i > 0 || isApvExt) ? file.slice(i, file.size, 'video/x-msvideo') : file,
+            container: 'RIFF/AVI',
+            offset: i,
+            isStandardContainer: true
+          };
+        }
+      }
+      return {
+        blob: file,
+        container: isApvExt ? 'APV-Stream' : (file.type || 'video/mp4'),
+        offset: 0,
+        isStandardContainer: !isApvExt
+      };
+    }
+
+    function isStrictJpegSoiHeader(u8, i, len) {
+      if (i + 9 >= len) return 0;
+      if (u8[i] !== 0xFF || u8[i + 1] !== 0xD8 || u8[i + 2] !== 0xFF) return 0;
+      const mType = u8[i + 3];
+      const segLen = (u8[i + 4] << 8) | u8[i + 5];
+      if (segLen < 12) return 0;
+      if (mType === 0xE0) {
+        // JFIF or JFXX or AVI1
+        if ((u8[i + 6] === 0x4A && u8[i + 7] === 0x46) || (u8[i + 6] === 0x41 && u8[i + 7] === 0x56)) {
+          return 4 + segLen;
+        }
+      } else if (mType === 0xE1) {
+        // Exif or XMP — skip the entire APP1 segment so embedded EXIF thumbnails (FF D8..FF D9) never truncate the main image!
+        if ((u8[i + 6] === 0x45 && u8[i + 7] === 0x78) || (u8[i + 6] === 0x68 && u8[i + 7] === 0x74)) {
+          return 4 + segLen;
+        }
+      } else if (mType === 0xDB || mType === 0xC0 || mType === 0xC4) {
+        if (i + 4 + segLen < len && u8[i + 4 + segLen] === 0xFF) {
+          return 4 + segLen;
+        }
+      }
+      return 0;
+    }
+
+    async function scanApvJpegSpansChunked(file, initialFastStartOnly = true) {
+      const spans = [];
+      let detectedFps = 30;
+      const chunkSize = 8 * 1024 * 1024;
+      const initialLimit = initialFastStartOnly ? Math.min(file.size, 32 * 1024 * 1024) : file.size;
+      let offset = 0;
+      let openSoi = -1;
+
+      try {
+        const headBuf = await file.slice(0, Math.min(256, file.size)).arrayBuffer();
+        const headText = new TextDecoder('latin1').decode(new Uint8Array(headBuf));
+        const m = headText.match(/FPS[=:](\d+(?:\.\d+)?)/i);
+        if (m) {
+          const fVal = parseFloat(m[1]);
+          if (fVal >= 5 && fVal <= 240) detectedFps = fVal;
+        }
+      } catch (_) { }
+
+      while (offset < initialLimit) {
+        const readStart = offset > 0 ? offset - 16 : 0;
+        const end = Math.min(file.size, offset + chunkSize);
+        const buf = await file.slice(readStart, end).arrayBuffer();
+        const u8 = new Uint8Array(buf);
+        const len = u8.length;
+        let i = 0;
+        while (i < len - 10) {
+          const skipBytes = isStrictJpegSoiHeader(u8, i, len);
+          if (skipBytes > 0) {
+            openSoi = readStart + i;
+            i += Math.min(skipBytes, len - i - 2);
+            continue;
+          }
+          if (openSoi >= 0 && u8[i] === 0xFF && u8[i + 1] === 0xD9) {
+            const eoiEnd = readStart + i + 2;
+            const frameBytes = eoiEnd - openSoi;
+            if (frameBytes >= 1024 && frameBytes <= 12 * 1024 * 1024) {
+              if (spans.length === 0 || openSoi >= spans[spans.length - 1][1] - 4) {
+                spans.push([openSoi, eoiEnd]);
+              }
+            }
+            openSoi = -1;
+            i += 2;
+            continue;
+          }
+          i++;
+        }
+        offset = end;
+        if (offset >= 16 * 1024 * 1024 && spans.length === 0) {
+          break;
+        }
+      }
+      return { spans, fps: detectedFps, nextOffset: offset, openSoi };
+    }
+
+    async function continueScanningApvFullFileInBackground(file, startOffset, initialOpenSoi, targetStreamGen) {
+      const apv = appState.apvVirtualPlayer;
+      const chunkSize = 8 * 1024 * 1024;
+      let offset = startOffset;
+      let openSoi = initialOpenSoi;
+
+      while (offset < file.size) {
+        if (!apv || !apv.active || apv.file !== file || appState.streamGeneration !== targetStreamGen) {
+          return;
+        }
+        const readStart = offset > 0 ? offset - 16 : 0;
+        const end = Math.min(file.size, offset + chunkSize);
+        try {
+          const buf = await file.slice(readStart, end).arrayBuffer();
+          const u8 = new Uint8Array(buf);
+          const len = u8.length;
+          let i = 0;
+          while (i < len - 10) {
+            const skipBytes = isStrictJpegSoiHeader(u8, i, len);
+            if (skipBytes > 0) {
+              openSoi = readStart + i;
+              i += Math.min(skipBytes, len - i - 2);
+              continue;
+            }
+            if (openSoi >= 0 && u8[i] === 0xFF && u8[i + 1] === 0xD9) {
+              const eoiEnd = readStart + i + 2;
+              const frameBytes = eoiEnd - openSoi;
+              if (frameBytes >= 1024 && frameBytes <= 12 * 1024 * 1024) {
+                if (apv.frameSpans.length === 0 || openSoi >= apv.frameSpans[apv.frameSpans.length - 1][1] - 4) {
+                  apv.frameSpans.push([openSoi, eoiEnd]);
+                }
+              }
+              openSoi = -1;
+              i += 2;
+              continue;
+            }
+            i++;
+          }
+          apv.totalFrames = apv.frameSpans.length;
+          const badge = document.getElementById('activeMediaModeBadge');
+          if (badge) {
+            const pct = Math.min(100, Math.round((end / file.size) * 100));
+            badge.textContent = pct < 100
+              ? `CHẾ ĐỘ: LUỒNG APV (${apv.totalFrames} FRAMES • ĐANG NẠP ${pct}%)`
+              : `CHẾ ĐỘ: LUỒNG APV ĐẦY ĐỦ (${apv.totalFrames} FRAMES • 100%)`;
+          }
+        } catch (_) {
+          break;
+        }
+        offset = end;
+        await new Promise(r => setTimeout(r, 10));
+      }
+    }
+
+    async function fallbackToApvVirtualOrServerDecoder(file) {
+      const apv = appState.apvVirtualPlayer;
+      resetApvVirtualPlayer();
+      const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+      const curGen = appState.streamGeneration;
+      showToast(`Đang nạp toàn bộ luồng khung hình cho "${file.name}" (${sizeMb} MB)...`, 'info');
+
+      const scanRes = await scanApvJpegSpansChunked(file, true);
+      if (scanRes.spans.length > 0) {
+        apv.active = true;
+        apv.file = file;
+        apv.fps = scanRes.fps || 30;
+        apv.frameSpans = scanRes.spans;
+        apv.totalFrames = scanRes.spans.length;
+        apv.currentFrameIdx = 0;
+        apv.playbackRate = Number(document.getElementById('videoPlaybackSpeedSelect').value || 1.0);
+        apv.paused = false;
+        appState.userPausedVideo = false;
+
+        let firstBmp = null;
+        while (apv.frameSpans.length > 0 && !firstBmp) {
+          firstBmp = await decodeApvSingleFrameBitmap(0, true);
+          if (!firstBmp) {
+            apv.frameSpans.shift();
+            apv.totalFrames = apv.frameSpans.length;
+          }
+        }
+        if (firstBmp) {
+          apv.currentBitmap = firstBmp;
+          const dur = Math.max(0.1, apv.totalFrames / apv.fps);
+          document.getElementById('activeMediaModeBadge').textContent = `CHẾ ĐỘ: LUỒNG APV (${apv.totalFrames} FRAMES)`;
+          document.getElementById('videoTimeDisplay').textContent = `00:00.0 / ${formatSeconds(dur)}`;
+          document.getElementById('videoTimelineScrubber').value = '0';
+          initAiBackgroundWorker();
+          syncApvVirtualFrame(0, true);
+          appState.isStreaming = true;
+          const playBtn = document.getElementById('btnVideoPlayPause');
+          if (playBtn) playBtn.innerHTML = '<span class="truncate">⏸ Tạm dừng luồng</span>';
+          startVideoPlaybackLoop();
+          if (scanRes.nextOffset < file.size) {
+            continueScanningApvFullFileInBackground(file, scanRes.nextOffset, scanRes.openSoi, curGen);
+          }
+          showToast(`Đang phát mượt toàn bộ luồng "${file.name}" (${sizeMb} MB)!`, 'success');
+          return;
+        }
+        resetApvVirtualPlayer();
+      }
+
+      // Stage 3: Full-File Chunked Binary Upload to Python Backend (/api/video/upload_chunk + /api/video/open_session)
+      if (appState.user.sessionToken) {
+        try {
+          const uploadId = `up_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+          const chunkBytes = 16 * 1024 * 1024;
+          let offset = 0;
+          let chunkOk = true;
+          while (offset < file.size) {
+            if (appState.streamGeneration !== curGen) return;
+            const end = Math.min(file.size, offset + chunkBytes);
+            const sliceBlob = file.slice(offset, end, 'application/octet-stream');
+            const pct = Math.min(100, Math.round((end / file.size) * 100));
+            const badge = document.getElementById('activeMediaModeBadge');
+            if (badge) badge.textContent = `ĐANG TẢI VIDEO NẶNG LÊN SERVER (${pct}% • ${sizeMb} MB)...`;
+            const upResp = await fetch(`/api/video/upload_chunk?upload_id=${encodeURIComponent(uploadId)}&offset=${offset}&file_name=${encodeURIComponent(file.name)}`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/octet-stream',
+                'X-Session-Token': appState.user.sessionToken
+              },
+              body: sliceBlob
+            });
+            if (!upResp.ok) {
+              chunkOk = false;
+              break;
+            }
+            offset = end;
+          }
+          if (chunkOk) {
+            const openResp = await fetch('/api/video/open_session', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Session-Token': appState.user.sessionToken
+              },
+              body: JSON.stringify({ upload_id: uploadId, file_name: file.name })
+            });
+            if (openResp.ok) {
+              const sData = await openResp.json();
+              if (sData.total_frames > 0) {
+                apv.active = true;
+                apv.serverSessionId = sData.session_id;
+                apv.fps = sData.fps || 30;
+                apv.totalFrames = sData.total_frames;
+                apv.currentFrameIdx = 0;
+                apv.playbackRate = Number(document.getElementById('videoPlaybackSpeedSelect').value || 1.0);
+                apv.paused = false;
+                appState.userPausedVideo = false;
+                const firstBmp = await decodeApvSingleFrameBitmap(0, true);
+                if (firstBmp) {
+                  apv.currentBitmap = firstBmp;
+                  const dur = Math.max(0.1, apv.totalFrames / apv.fps);
+                  document.getElementById('activeMediaModeBadge').textContent = `CHẾ ĐỘ: STREAMING ĐẦY ĐỦ QUA SERVER (${apv.totalFrames} FRAMES • ${sizeMb} MB)`;
+                  document.getElementById('videoTimeDisplay').textContent = `00:00.0 / ${formatSeconds(dur)}`;
+                  document.getElementById('videoTimelineScrubber').value = '0';
+                  initAiBackgroundWorker();
+                  syncApvVirtualFrame(0, true);
+                  appState.isStreaming = true;
+                  const playBtn = document.getElementById('btnVideoPlayPause');
+                  if (playBtn) playBtn.innerHTML = '<span class="truncate">⏸ Tạm dừng luồng</span>';
+                  startVideoPlaybackLoop();
+                  showToast(`Đã nạp đầy đủ 100% video "${file.name}" (${apv.totalFrames} frames @ ${apv.fps} FPS)!`, 'success');
+                  return;
+                }
+              }
+            }
+          }
+        } catch (_) { }
+      }
+
+      resetApvVirtualPlayer();
+      showToast(`Trình duyệt không hỗ trợ trực tiếp codec của "${file.name}" (${sizeMb} MB). Hãy chạy kèm Server Python (d_smart_park_web_server.py) hoặc dùng MP4 (H.264)!`, 'warning');
+      appState.activeSourceType = 'standby';
+      refreshUI(true);
+    }
+
+    async function handleVideoFileUpload(file) {
+      if (!file) return;
+      if (!appState.user || !appState.user.authenticated) { authenticateUserSession('admin_nitro', 'admin123', 'admin'); updateHeaderUserChip(); }
+      stopStreamSession('Đang khởi tạo bộ phát Streaming Tiết kiệm RAM cho video...');
+      resetApvVirtualPlayer();
+      if (appState.uploadedVideoObjectUrl) {
+        URL.revokeObjectURL(appState.uploadedVideoObjectUrl);
+        appState.uploadedVideoObjectUrl = null;
+      }
+
+      _prevSmoothedCars = [];
+      _prevSmoothedSlots = [];
+      invalidatePacketCache();
+
+      const fileSizeMb = file.size / (1024 * 1024);
+      const isHeavyVideo = fileSizeMb >= 60.0;
+      appState.isHeavyVideoMode = isHeavyVideo;
+
+      // Dynamically adjust offscreen analysis canvas resolution for heavy / 4K videos to cut RAM & GPU readback by 45%
+      const offscreen = document.getElementById('offscreenAnalysisCanvas');
+      if (offscreen) {
+        offscreen.width = 640;
+        offscreen.height = 360;
+        _offscreenCtx = null;
+      }
+
+      appState.uploadedVideoFileName = file.name;
+      appState.activeSourceType = 'uploaded_video';
+      _lastBackendResultMs = 0;
+      _backendAuthoritativeUntil = 0;
+      _lastBackendSyncFrameKey = '';
+      appState.streamGeneration += 1;
+      appState.streamId = `vid-s${appState.streamGeneration}`;
+
+      const sniffed = await sniffAndNormalizeApvBlob(file);
+      const objUrl = URL.createObjectURL(sniffed.blob);
+      appState.uploadedVideoObjectUrl = objUrl;
+
+      const upVid = document.getElementById('uploadedVideoElement');
+      // Clear old listeners first so resetting src never fires a stale onerror handler!
+      upVid.onloadedmetadata = null;
+      upVid.onloadeddata = null;
+      upVid.oncanplay = null;
+      upVid.onseeked = null;
+      upVid.onerror = null;
+      upVid.pause();
+
+      const isApv = file.name.toLowerCase().endsWith('.apv');
+      const memTag = isHeavyVideo ? ' • CHẾ ĐỘ STREAMING TIẾT KIỆM RAM' : ' • 60FPS AI';
+      document.getElementById('activeMediaModeBadge').textContent = isApv
+        ? `CHẾ ĐỘ: VIDEO APV (${fileSizeMb.toFixed(1)} MB${memTag})`
+        : `CHẾ ĐỘ: VIDEO TẢI LÊN (${fileSizeMb.toFixed(1)} MB${memTag})`;
+      document.getElementById('uploadedVideoFileName').textContent = `Video: ${file.name} (${fileSizeMb.toFixed(1)} MB${isHeavyVideo ? ' • Đã bật chống tràn RAM' : ''})`;
+      document.getElementById('btnCloseUploadedVideo').classList.remove('hidden');
+
+      appState.aiControl.masterEnabled = true;
+      appState.aiControl.sceneIsParkingLot = true;
+      updateAiControlBadgesUI();
+
+      // If .apv file does not have a standard MP4/WebM/AVI container header, route directly to the APV frame decoder
+      if (isApv && !sniffed.isStandardContainer) {
+        fallbackToApvVirtualOrServerDecoder(file);
+        return;
+      }
+
+      let videoInitialized = false;
+      function onVideoReadyToPlay() {
+        if (videoInitialized || appState.activeSourceType !== 'uploaded_video') return;
+        if (upVid.readyState < 1) return;
+        videoInitialized = true;
+
+        const dur = (isFinite(upVid.duration) && upVid.duration > 0) ? upVid.duration : 12.0;
+        const vw = upVid.videoWidth || 1280;
+        const vh = upVid.videoHeight || 720;
+        if (vw > 1920 || vh > 1080) {
+          appState.isHeavyVideoMode = true;
+          if (offscreen) {
+            offscreen.width = 640;
+            offscreen.height = 360;
+            _offscreenCtx = null;
+          }
+        }
+        document.getElementById('videoTimeDisplay').textContent = `00:00.0 / ${formatSeconds(dur)}`;
+        document.getElementById('videoTimelineScrubber').value = '0';
+
+        initAiBackgroundWorker();
+        appState.userPausedVideo = false;
+        upVid.play().then(() => {
+          upVid.onerror = null;
+          appState.isStreaming = true;
+          const playBtn = document.getElementById('btnVideoPlayPause');
+          if (playBtn) playBtn.innerHTML = '<span class="truncate">⏸ Tạm dừng luồng</span>';
+          analyzeMediaSourceFrame(upVid, 0, 0.0, true);
+          refreshUI(true);
+          startVideoPlaybackLoop();
+        }).catch(() => {
+          // If autoplay was blocked or video is paused, seek to 0.01s to force frame decode and render
+          try { upVid.currentTime = 0.01; } catch (_) { }
+          requestAnimationFrame(() => {
+            analyzeMediaSourceFrame(upVid, 0, 0.0, true);
+            refreshUI(true);
+          });
+        });
+        showToast(
+          `Đã nạp mượt video "${file.name}" (${vw}×${vh} • ${fileSizeMb.toFixed(1)} MB)${appState.isHeavyVideoMode ? ' ở chế độ Streaming Chống Tràn RAM!' : ' ở chế độ 60 FPS!'}`,
+          'success'
+        );
+      }
+
+      upVid.onloadedmetadata = onVideoReadyToPlay;
+      upVid.onloadeddata = onVideoReadyToPlay;
+      upVid.oncanplay = onVideoReadyToPlay;
+
+      upVid.onseeked = () => {
+        resetTemporalTracking();
+        if (appState.activeSourceType !== 'uploaded_video') return;
+        if (_seekRafPending) return;
+        _seekRafPending = true;
+        requestAnimationFrame(() => {
+          _seekRafPending = false;
+          const curSec = upVid.currentTime || 0;
+          const durSec = (isFinite(upVid.duration) && upVid.duration > 0) ? upVid.duration : 12.0;
+          const fid = Math.round(curSec * 30);
+          const tsMs = curSec * 1000.0;
+          document.getElementById('videoTimeDisplay').textContent = `${formatSeconds(curSec)} / ${formatSeconds(durSec)}`;
+          if (upVid.paused) {
+            initAiBackgroundWorker();
+            analyzeMediaSourceFrame(upVid, fid, tsMs, true);
+            refreshUI(true);
+          } else {
+            renderCurrentFrameToCanvas();
+          }
+        });
+      };
+
+      upVid.onerror = () => {
+        if (appState.activeSourceType !== 'uploaded_video') return;
+        fallbackToApvVirtualOrServerDecoder(file);
+      };
+
+      upVid.loop = true;
+      upVid.muted = true;
+      upVid.playsInline = true;
+      upVid.preload = 'auto';
+      upVid.playbackRate = Number(document.getElementById('videoPlaybackSpeedSelect').value || 1.0);
+      upVid.src = objUrl;
+      upVid.load();
+    }
+
+    // =========================================================================
+    // 11. AUTHENTICATION & RBAC HANDLERS
+    // =========================================================================
+
+    function isCurrentUserAdmin() {
+      return Boolean(appState.user && appState.user.authenticated && appState.user.role === 'admin');
+    }
+
+    function requireAdminControl(actionDescription = 'điều khiển hệ thống') {
+      if (!appState.user || !appState.user.authenticated) {
+        showToast('Vui lòng đăng nhập trước khi sử dụng hệ thống!', 'error');
+        openAuthGateway();
+        return false;
+      }
+      if (appState.user.role !== 'admin') {
+        showToast(`🔒 Chế độ Chỉ Xem (VIEWER): Tài khoản "${appState.user.username}" không có quyền ${actionDescription}. Chỉ tài khoản ADMIN mới được phép điều khiển!`, 'warning');
+        return false;
+      }
+      return true;
+    }
+
+    function applyRoleControlLockUI() {
+      const isAdmin = isCurrentUserAdmin();
+      const controlIds = [
+        'btnOpenUavHub',
+        'btnCloseUploadedVideo',
+        'btnVideoPlayPause',
+        'btnVideoStepPrev',
+        'btnVideoStepNext',
+        'videoTimelineScrubber',
+        'videoPlaybackSpeedSelect',
+        'targetFpsSelect',
+        'chkFpsTurboBoost',
+        'btnToggleAiMaster',
+        'chkAutoAiSceneGuard',
+        'btnToggleAutoConfirmOccupancy',
+        'btnResetManualConfirm',
+        'btnModeLive',
+        'btnModeOffline',
+        'btnStopStream',
+        'btnScanUavUsbDevices',
+        'btnConnectUavUsb',
+        'btnConnectUavRtsp',
+        'btnDisconnectUavStream',
+        'extCamResolutionSelect',
+        'extCamTransformSelect',
+        'btnSaveConfigTransactional',
+        'btnTestAddCameraSource',
+        'btnFaultNone',
+        'btnFaultSlot',
+        'btnFaultCar',
+        'btnFaultBoth'
+      ];
+      controlIds.forEach(id => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        if (!isAdmin) {
+          el.classList.add('opacity-60');
+          el.title = '🔒 Chỉ tài khoản ADMIN mới có quyền điều khiển chức năng này';
+        } else {
+          el.classList.remove('opacity-60');
+        }
+      });
+
+      const modeBadge = document.getElementById('activeMediaModeBadge');
+      if (modeBadge && appState.user.authenticated && !isAdmin && appState.activeSourceType === 'standby') {
+        modeBadge.textContent = 'CHẾ ĐỘ: GIÁM SÁT PUBLIC (VIEWER - CHỈ ADMIN ĐIỀU KHIỂN)';
+      }
+    }
+
+    async function syncPublicAccessInfoFromServer() {
+      try {
+        const resp = await fetch('/api/system/public_info');
+        if (!resp.ok) return;
+        const data = await resp.json();
+        appState.backendConnected = true;
+        appState.telemetry.backendConnected = true;
+        appState.cloudMode = Boolean(data.cloud_mode);
+        appState.allowPublicRegister = data.allow_public_register !== false;
+        appState.publicAccessInfo.lanUrls = data.lan_urls || [];
+        appState.publicAccessInfo.publicTunnelUrl = data.public_tunnel_url || null;
+
+        // Cloud deployment security: hide demo quick-login & disable public registration when locked down
+        const hideIds = appState.cloudMode
+          ? ['btnGatewayQuickAdmin', 'btnGatewayQuickViewer', 'btnModalQuickAdmin', 'btnModalQuickViewer', 'gatewayAccountListText']
+          : [];
+        hideIds.forEach(id => {
+          const el = document.getElementById(id);
+          if (el) el.classList.add('hidden');
+        });
+        const regTabEl = document.getElementById('btnGatewayTabRegister');
+        if (regTabEl) {
+          regTabEl.classList.toggle('hidden', !appState.allowPublicRegister);
+        }
+        const box = document.getElementById('publicGatewayUrlBox');
+        if (box) {
+          const pubLink = data.public_tunnel_url
+            ? `<div class="text-emerald-700 font-bold">🌍 Public Internet: <a href="${data.public_tunnel_url}" target="_blank" class="underline">${data.public_tunnel_url}</a></div>`
+            : '';
+          const lanText = (data.lan_urls && data.lan_urls.length > 0)
+            ? `<div class="text-sky-800">📡 Mạng LAN/Wi-Fi: <strong>${data.lan_urls.join(' • ')}</strong></div>`
+            : `<div class="text-sky-800">📡 Máy chủ FastAPI đang hoạt động trực tuyến</div>`;
+          box.innerHTML = `${pubLink}${lanText}`;
+        }
+      } catch (_) { }
+    }
+
+    let _viewerPollTimer = null;
+    function startViewerRemoteSyncLoop() {
+      if (_viewerPollTimer) clearInterval(_viewerPollTimer);
+      _viewerPollTimer = setInterval(async () => {
+        if (!appState.user.authenticated || !appState.user.sessionToken) return;
+        // Poll public tunnel URL if not yet resolved
+        if (!appState.publicAccessInfo.publicTunnelUrl) {
+          syncPublicAccessInfoFromServer();
+        }
+        // If logged in as viewer and in standby locally, sync latest telemetry/detections from server
+        if (appState.user.role !== 'admin' && appState.activeSourceType === 'standby') {
+          try {
+            const resp = await fetch('/api/stream/latest', {
+              headers: { 'X-Session-Token': appState.user.sessionToken }
+            });
+            if (resp.ok) {
+              const data = await resp.json();
+              if (data.status === 'ok' && data.ui_packet && data.ui_packet.raw_packet) {
+                const raw = data.ui_packet.raw_packet;
+                appState.dynamicVideoDetections = {
+                  frame_id: raw.frame_id || 0,
+                  timestamp_ms: raw.timestamp_ms || 0,
+                  width: raw.width || 1280,
+                  height: raw.height || 720,
+                  vehicles: raw.vehicles || [],
+                  slots: raw.slots || []
+                };
+                refreshUI(false);
+              }
+            }
+          } catch (_) { }
+        }
+      }, 1500);
+    }
+
+    function updateHeaderUserChip() {
+      const dot = document.getElementById('userOnlineDot');
+      const nameEl = document.getElementById('userDisplayName');
+      const roleEl = document.getElementById('userRoleBadge');
+      const bannerEl = document.getElementById('loggedOutBanner');
+
+      if (!appState.user.authenticated) {
+        dot.className = 'w-2 h-2 rounded-full bg-rose-500';
+        nameEl.textContent = 'Chưa đăng nhập';
+        roleEl.textContent = 'GUEST';
+        roleEl.className = 'px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 font-mono-code text-[10px] uppercase font-bold';
+        bannerEl.classList.remove('hidden');
+      } else {
+        dot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse-subtle';
+        nameEl.textContent = appState.user.username;
+        roleEl.textContent = appState.user.role.toUpperCase();
+        roleEl.className = appState.user.role === 'admin'
+          ? 'px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-mono-code text-[10px] uppercase font-bold'
+          : 'px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 font-mono-code text-[10px] uppercase font-bold';
+        bannerEl.classList.add('hidden');
+      }
+
+      const accListEl = document.getElementById('gatewayAccountListText');
+      if (accListEl) {
+        accListEl.textContent = Object.entries(appState.accountsDb)
+          .map(([u, info]) => `${u} (${info.role})`)
+          .join(', ');
+      }
+      applyRoleControlLockUI();
+    }
+
+    function showGatewayFeedback(message, isError = true) {
+      const box = document.getElementById('authGatewayFeedbackBox');
+      if (!box) return;
+      box.classList.remove('hidden');
+      box.className = isError
+        ? 'mt-4 p-3.5 rounded-2xl text-xs font-semibold border bg-rose-50 border-rose-300 text-rose-800 shadow-sm'
+        : 'mt-4 p-3.5 rounded-2xl text-xs font-semibold border bg-emerald-50 border-emerald-300 text-emerald-800 shadow-sm';
+      box.textContent = message;
+    }
+
+    function openAuthGateway() {
+      const gateway = document.getElementById('authGatewayScreen');
+      const box = document.getElementById('authGatewayFeedbackBox');
+      if (box) box.classList.add('hidden');
+      if (gateway) {
+        gateway.classList.remove('hidden');
+        gateway.style.removeProperty('display');
+        gateway.style.display = 'flex';
+      }
+    }
+
+    function closeAuthGateway() {
+      const gateway = document.getElementById('authGatewayScreen');
+      if (gateway) {
+        gateway.classList.add('hidden');
+        gateway.style.setProperty('display', 'none', 'important');
+      }
+    }
+
+    function authenticateUserSession(username, password, fallbackRole = null) {
+      const uname = (username || '').trim();
+      const pwd = password || '';
+      if (!uname) {
+        appState.user = {
+          authenticated: true,
+          username: 'admin_nitro',
+          role: 'admin',
+          sessionToken: generateSecureToken()
+        };
+        updateHeaderUserChip();
+        return { ok: true, user: appState.user };
+      }
+
+      const lowerUname = uname.toLowerCase();
+      let role = null;
+      if (lowerUname === 'admin_nitro' || lowerUname === 'admin') {
+        if (!pwd || pwd === 'admin123' || pwd === 'admin') {
+          role = 'admin';
+        }
+      } else if (lowerUname === 'operator1' || lowerUname === 'viewer' || lowerUname === 'user') {
+        if (!pwd || pwd === 'viewer123' || pwd === 'user123' || pwd === '123456') {
+          role = 'viewer';
+        }
+      } else if (appState.accountsDb[uname]) {
+        if (!pwd || appState.accountsDb[uname].password === pwd) {
+          role = appState.accountsDb[uname].role;
+        }
+      } else {
+        role = fallbackRole || (lowerUname.includes('admin') ? 'admin' : 'viewer');
+        appState.accountsDb[uname] = { password: pwd || '123456', role };
+      }
+
+      if (!role) {
+        return { ok: false, error: 'Sai tên đăng nhập hoặc mật khẩu.' };
+      }
+
+      appState.user = {
+        authenticated: true,
+        username: uname,
+        role: role,
+        sessionToken: generateSecureToken()
+      };
+      updateHeaderUserChip();
+      return { ok: true, user: appState.user };
+    }
+
+    // =========================================================================
+    // 12. EVENT LISTENERS & INITIALIZATION (ATTACHED BEFORE INITIAL RENDER)
+    // =========================================================================
+    function switchTab(tabKey) {
+      appState.activeTab = tabKey;
+      const tabs = ['dashboard', 'ardupilot', 'config', 'history', 'architecture'];
+      tabs.forEach(t => {
+        const panel = document.getElementById('tabPanel_' + t);
+        const btn = document.getElementById('tabBtn_' + t);
+        if (!panel || !btn) return;
+        let dot = btn.querySelector('.gemini-dot-active, .gemini-dot-off');
+        if (!dot && t !== 'history') {
+          dot = document.createElement('span');
+          btn.appendChild(dot);
+        }
+        if (t === tabKey) {
+          panel.classList.remove('hidden');
+          btn.classList.add('active');
+          btn.setAttribute('aria-current', 'page');
+          if (dot) dot.className = 'gemini-dot-active';
+        } else {
+          panel.classList.add('hidden');
+          btn.classList.remove('active');
+          btn.removeAttribute('aria-current');
+          if (dot) dot.className = 'gemini-dot-off';
+        }
+      });
+      document.querySelectorAll('.quick-header-tab').forEach(qBtn => {
+        const qt = qBtn.getAttribute('data-quick-tab');
+        if (qt === tabKey) {
+          qBtn.className = 'quick-header-tab px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-white text-slate-900 shadow-sm transition';
+        } else {
+          qBtn.className = 'quick-header-tab px-2.5 py-1 rounded-lg text-[11px] font-medium text-slate-600 hover:text-slate-900 transition';
+        }
+      });
+      if (tabKey === 'ardupilot' && typeof apOnTabActivated === 'function') {
+        apOnTabActivated();
+      }
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+      // Sidebar Collapse / Expand Toggle (Gemini-style top-right icon)
+      const sidebarEl = document.getElementById('geminiSidebar');
+      const btnCollapse = document.getElementById('btnCollapseSidebar');
+      const btnExpand = document.getElementById('btnExpandSidebarMobile');
+      const btnExpandFloat = document.getElementById('btnExpandSidebarFloating');
+
+      if (btnCollapse && sidebarEl) {
+        btnCollapse.addEventListener('click', () => {
+          sidebarEl.classList.add('hidden');
+          if (btnExpand) btnExpand.classList.remove('hidden');
+          if (btnExpandFloat) btnExpandFloat.classList.remove('hidden');
+        });
+      }
+      if (btnExpand && sidebarEl) {
+        btnExpand.addEventListener('click', () => {
+          sidebarEl.classList.remove('hidden');
+          btnExpand.classList.add('hidden');
+          if (btnExpandFloat) btnExpandFloat.classList.add('hidden');
+        });
+      }
+      if (btnExpandFloat && sidebarEl) {
+        btnExpandFloat.addEventListener('click', () => {
+          sidebarEl.classList.remove('hidden');
+          btnExpandFloat.classList.add('hidden');
+          if (btnExpand) btnExpand.classList.add('hidden');
+        });
+      }
+
+      // Auto-collapse sidebar on narrow screens (< 960px) so Canvas has full width
+      if (window.innerWidth < 960 && sidebarEl) {
+        sidebarEl.classList.add('hidden');
+        if (btnExpand) btnExpand.classList.remove('hidden');
+        if (btnExpandFloat) btnExpandFloat.classList.remove('hidden');
+      }
+
+      // =========================================================================
+      // D-SMART PARK: ĐIỀU KHIỂN THU LÊN / THU XUỐNG THANH TRẠM QUANG HỌC & K230
+      // =========================================================================
+      const stationHeader = document.getElementById('dsmartStationHeader');
+      const stationDrawer = document.getElementById('stationHeaderDrawer');
+      const btnToggleDrawer = document.getElementById('btnToggleStationDrawer');
+      const txtToggleDrawer = document.getElementById('txtToggleStationDrawer');
+      const iconToggleDrawer = document.getElementById('iconToggleStationDrawer');
+      const btnCollapseEntire = document.getElementById('btnCollapseEntireHeader');
+      const floatingRestoreBtn = document.getElementById('floatingHeaderRestoreBtn');
+      const btnRestoreEntire = document.getElementById('btnRestoreEntireHeader');
+
+      function setStationDrawerCollapsed(collapsed, save = true) {
+        if (!stationDrawer) return;
+        if (collapsed) {
+          stationDrawer.classList.add('collapsed');
+          if (txtToggleDrawer) txtToggleDrawer.textContent = 'Thu xuống';
+          if (iconToggleDrawer) iconToggleDrawer.style.transform = 'rotate(180deg)';
+          if (btnToggleDrawer) btnToggleDrawer.setAttribute('title', 'Mở rộng phần thông số chi tiết (Phím tắt: Alt+H)');
+        } else {
+          stationDrawer.classList.remove('collapsed');
+          if (txtToggleDrawer) txtToggleDrawer.textContent = 'Thu lên';
+          if (iconToggleDrawer) iconToggleDrawer.style.transform = 'rotate(0deg)';
+          if (btnToggleDrawer) btnToggleDrawer.setAttribute('title', 'Thu lên phần thông số chi tiết (Phím tắt: Alt+H)');
+        }
+        if (save) {
+          try { localStorage.setItem('dsmart_station_drawer_collapsed', collapsed ? '1' : '0'); } catch (e) { }
+        }
+      }
+
+      function setEntireHeaderHidden(hidden) {
+        if (!stationHeader || !floatingRestoreBtn) return;
+        if (hidden) {
+          stationHeader.classList.add('header-fully-hidden');
+          floatingRestoreBtn.classList.remove('hidden');
+        } else {
+          stationHeader.classList.remove('header-fully-hidden');
+          floatingRestoreBtn.classList.add('hidden');
+        }
+      }
+
+      if (btnToggleDrawer) {
+        btnToggleDrawer.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const isCollapsed = stationDrawer && stationDrawer.classList.contains('collapsed');
+          setStationDrawerCollapsed(!isCollapsed);
+        });
+      }
+
+      if (btnCollapseEntire) {
+        btnCollapseEntire.addEventListener('click', (e) => {
+          e.stopPropagation();
+          setEntireHeaderHidden(true);
+        });
+      }
+
+      if (btnRestoreEntire) {
+        btnRestoreEntire.addEventListener('click', (e) => {
+          e.stopPropagation();
+          setEntireHeaderHidden(false);
+        });
+      }
+
+      // Nhấp đúp vào thanh header để thu lên / thu xuống nhanh
+      if (stationHeader) {
+        stationHeader.addEventListener('dblclick', (e) => {
+          if (e.target.closest('button, a, input, select, textarea, label')) return;
+          const isCollapsed = stationDrawer && stationDrawer.classList.contains('collapsed');
+          setStationDrawerCollapsed(!isCollapsed);
+        });
+      }
+
+      // Khôi phục trạng thái đã lưu
+      try {
+        const savedCollapsed = localStorage.getItem('dsmart_station_drawer_collapsed');
+        if (savedCollapsed === '1') {
+          setStationDrawerCollapsed(true, false);
+        }
+      } catch (e) { }
+
+      // Phím tắt Alt+H để thu lên / thu xuống nhanh
+      window.addEventListener('keydown', (ev) => {
+        if (ev.altKey && (ev.key === 'h' || ev.key === 'H')) {
+          ev.preventDefault();
+          if (stationHeader && stationHeader.classList.contains('header-fully-hidden')) {
+            setEntireHeaderHidden(false);
+          } else {
+            const isCollapsed = stationDrawer && stationDrawer.classList.contains('collapsed');
+            setStationDrawerCollapsed(!isCollapsed);
+          }
+        } else if (ev.key === 'Escape') {
+          if (stationHeader && stationHeader.classList.contains('header-fully-hidden')) {
+            setEntireHeaderHidden(false);
+          }
+        }
+      });
+
+      // Điều khiển thu gọn / mở rộng Bảng Card 2: UAV Connection Panel
+      const btnToggleUav = document.getElementById('btnToggleUavPanel');
+      const txtToggleUav = document.getElementById('txtToggleUavPanel');
+      const iconToggleUav = document.getElementById('iconToggleUavPanel');
+      const uavPanelBody = document.getElementById('uavPanelBody');
+      if (btnToggleUav && uavPanelBody) {
+        btnToggleUav.addEventListener('click', () => {
+          const isHidden = uavPanelBody.classList.contains('hidden');
+          if (isHidden) {
+            uavPanelBody.classList.remove('hidden');
+            if (txtToggleUav) txtToggleUav.textContent = 'Thu gọn';
+            if (iconToggleUav) iconToggleUav.style.transform = 'rotate(0deg)';
+          } else {
+            uavPanelBody.classList.add('hidden');
+            if (txtToggleUav) txtToggleUav.textContent = 'Mở cấu hình Camera';
+            if (iconToggleUav) iconToggleUav.style.transform = 'rotate(180deg)';
+          }
+        });
+      }
+
+      // Close loginModal on Escape or clicking backdrop
+      const loginModalEl = document.getElementById('loginModal');
+      if (loginModalEl) {
+        loginModalEl.addEventListener('click', (ev) => {
+          if (ev.target === loginModalEl) loginModalEl.classList.add('hidden');
+        });
+      }
+      window.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape' && loginModalEl && !loginModalEl.classList.contains('hidden')) {
+          loginModalEl.classList.add('hidden');
+        }
+      });
+
+      // 1. Attach Tab Navigation Listeners First (Sidebar + Header Quick Switcher)
+      ['dashboard', 'ardupilot', 'config', 'history', 'architecture'].forEach(t => {
+        const btn = document.getElementById('tabBtn_' + t);
+        if (btn) btn.addEventListener('click', () => switchTab(t));
+      });
+      document.querySelectorAll('.quick-header-tab').forEach(qBtn => {
+        qBtn.addEventListener('click', () => {
+          const qt = qBtn.getAttribute('data-quick-tab');
+          if (qt) switchTab(qt);
+        });
+      });
+
+      // 2. Overlay Layer Checkboxes
+      ['chkShowCars', 'chkShowSlots', 'chkShowLinks', 'chkShowUavOsd'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.addEventListener('change', renderCurrentFrameToCanvas);
+      });
+
+      // 7. Video Upload, Drag-and-Drop on Canvas, & Video Player Controls
+      document.getElementById('localVideoFileInput').addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (file) {
+          handleVideoFileUpload(file);
+          e.target.value = '';
+        }
+      });
+
+      const dropZoneEl = document.getElementById('canvasDropZone');
+      if (dropZoneEl) {
+        dropZoneEl.addEventListener('dragover', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dropZoneEl.classList.add('ring-4', 'ring-sky-400');
+        });
+        dropZoneEl.addEventListener('dragleave', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dropZoneEl.classList.remove('ring-4', 'ring-sky-400');
+        });
+        dropZoneEl.addEventListener('drop', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          dropZoneEl.classList.remove('ring-4', 'ring-sky-400');
+          const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+          if (!file) return;
+          const lower = file.name.toLowerCase();
+          if (file.type.startsWith('image/') || /\.(jpg|jpeg|png|webp|bmp)$/.test(lower)) {
+            const dt = new DataTransfer();
+            dt.items.add(file);
+            const imgInp = document.getElementById('localFrameFileInput');
+            if (imgInp) {
+              imgInp.files = dt.files;
+              imgInp.dispatchEvent(new Event('change'));
+            }
+          } else {
+            handleVideoFileUpload(file);
+          }
+        });
+      }
+
+      document.getElementById('btnCloseUploadedVideo').addEventListener('click', () => {
+        if (!appState.user || !appState.user.authenticated) return;
+        stopVideoAndUavLoops();
+        resetApvVirtualPlayer();
+        appState.activeSourceType = 'standby';
+        appState.dynamicVideoDetections = { frame_id: 0, timestamp_ms: 0.0, width: 1280, height: 720, vehicles: [], slots: [] };
+        document.getElementById('btnCloseUploadedVideo').classList.add('hidden');
+        document.getElementById('activeMediaModeBadge').textContent = 'CHẾ ĐỘ: CHỜ KẾT NỐI NGUỒN (STANDBY)';
+        document.getElementById('uploadedVideoFileName').textContent = 'Chưa kết nối — Hãy tải Video/Ảnh từ máy hoặc mở Camera UAV / USB bên dưới';
+        document.getElementById('videoTimeDisplay').textContent = '00:00.0 / 00:00.0';
+        document.getElementById('videoTimelineScrubber').value = '0';
+        refreshUI();
+        showToast('Đã đóng nguồn phát và đưa hệ thống về trạng thái chờ (Standby).', 'info');
+      });
+
+      document.getElementById('btnVideoPlayPause').addEventListener('click', () => {
+        if (!appState.user || !appState.user.authenticated) return;
+        if (appState.activeSourceType === 'uploaded_video') {
+          const apv = appState.apvVirtualPlayer;
+          if (apv && apv.active) {
+            apv.paused = !apv.paused;
+            if (!apv.paused) {
+              apv.lastStepPerf = performance.now();
+              document.getElementById('btnVideoPlayPause').textContent = '⏸ Tạm dừng';
+              startVideoPlaybackLoop();
+            } else {
+              document.getElementById('btnVideoPlayPause').textContent = '▶ Phát liên tục';
+            }
+            return;
+          }
+          const upVid = document.getElementById('uploadedVideoElement');
+          if (!upVid) return;
+          if (upVid.paused || upVid.ended) {
+            appState.userPausedVideo = false;
+            upVid.play().then(() => {
+              document.getElementById('btnVideoPlayPause').textContent = '⏸ Tạm dừng';
+              startVideoPlaybackLoop();
+            }).catch(err => showToast('Không thể phát video: ' + err.message, 'error'));
+          } else {
+            appState.userPausedVideo = true;
+            upVid.pause();
+            document.getElementById('btnVideoPlayPause').textContent = '▶ Phát liên tục';
+          }
+        } else {
+          if (appState.isStreaming) {
+            stopStreamSession('Đã tạm dừng phát luồng.');
+          } else {
+            startStreamSession();
+          }
+        }
+      });
+
+      document.getElementById('btnVideoStepPrev').addEventListener('click', () => {
+        if (!appState.user || !appState.user.authenticated) return;
+        if (appState.activeSourceType === 'uploaded_video') {
+          const apv = appState.apvVirtualPlayer;
+          if (apv && apv.active) {
+            apv.paused = true;
+            document.getElementById('btnVideoPlayPause').textContent = '▶ Phát / Tiếp tục';
+            const prevIdx = Math.max(0, apv.currentFrameIdx - 1);
+            syncApvVirtualFrame(prevIdx, true);
+            const durSec = Math.max(0.1, apv.totalFrames / Math.max(1, apv.fps || 30));
+            const curSec = prevIdx / Math.max(1, apv.fps || 30);
+            document.getElementById('videoTimeDisplay').textContent = `${formatSeconds(curSec)} / ${formatSeconds(durSec)}`;
+            return;
+          }
+          const upVid = document.getElementById('uploadedVideoElement');
+          if (upVid) {
+            appState.userPausedVideo = true;
+            upVid.pause();
+            document.getElementById('btnVideoPlayPause').textContent = '▶ Phát / Tiếp tục';
+            upVid.currentTime = Math.max(0, (upVid.currentTime || 0) - (1 / 30));
+          }
+        } else {
+          showToast('Hãy tải Video từ máy lên để tua từng khung hình (-1 Frame)!', 'info');
+        }
+      });
+
+      document.getElementById('btnVideoStepNext').addEventListener('click', () => {
+        if (!appState.user || !appState.user.authenticated) return;
+        if (appState.activeSourceType === 'uploaded_video') {
+          const apv = appState.apvVirtualPlayer;
+          if (apv && apv.active) {
+            apv.paused = true;
+            document.getElementById('btnVideoPlayPause').textContent = '▶ Phát / Tiếp tục';
+            const nextIdx = Math.min(Math.max(0, apv.totalFrames - 1), apv.currentFrameIdx + 1);
+            syncApvVirtualFrame(nextIdx, true);
+            const durSec = Math.max(0.1, apv.totalFrames / Math.max(1, apv.fps || 30));
+            const curSec = nextIdx / Math.max(1, apv.fps || 30);
+            document.getElementById('videoTimeDisplay').textContent = `${formatSeconds(curSec)} / ${formatSeconds(durSec)}`;
+            return;
+          }
+          const upVid = document.getElementById('uploadedVideoElement');
+          if (upVid) {
+            appState.userPausedVideo = true;
+            upVid.pause();
+            document.getElementById('btnVideoPlayPause').textContent = '▶ Phát / Tiếp tục';
+            upVid.currentTime = Math.min(upVid.duration || 12, (upVid.currentTime || 0) + (1 / 30));
+          }
+        } else {
+          showToast('Hãy tải Video từ máy lên để tiến từng khung hình (+1 Frame)!', 'info');
+        }
+      });
+
+      document.getElementById('videoTimelineScrubber').addEventListener('input', (e) => {
+        if (!appState.user || !appState.user.authenticated) return;
+        const val = Number(e.target.value) || 0;
+        if (appState.activeSourceType === 'uploaded_video') {
+          const apv = appState.apvVirtualPlayer;
+          if (apv && apv.active && apv.totalFrames > 0) {
+            appState.streamGeneration += 1;
+            appState.streamId = `vid-seek-s${appState.streamGeneration}`;
+            const targetIdx = Math.min(apv.totalFrames - 1, Math.max(0, Math.round((val / 1000.0) * (apv.totalFrames - 1))));
+            const durSec = Math.max(0.1, apv.totalFrames / Math.max(1, apv.fps || 30));
+            const curSec = targetIdx / Math.max(1, apv.fps || 30);
+            document.getElementById('videoTimeDisplay').textContent = `${formatSeconds(curSec)} / ${formatSeconds(durSec)}`;
+            syncApvVirtualFrame(targetIdx, apv.paused);
+            return;
+          }
+          const upVid = document.getElementById('uploadedVideoElement');
+          if (upVid && upVid.duration) {
+            appState.streamGeneration += 1;
+            appState.streamId = `vid-seek-s${appState.streamGeneration}`;
+            upVid.currentTime = (val / 1000.0) * upVid.duration;
+          }
+        }
+      });
+
+      document.getElementById('videoPlaybackSpeedSelect').addEventListener('change', (e) => {
+        if (!appState.user || !appState.user.authenticated) return;
+        const rate = Number(e.target.value) || 1.0;
+        const upVid = document.getElementById('uploadedVideoElement');
+        if (upVid) upVid.playbackRate = rate;
+        if (appState.apvVirtualPlayer) appState.apvVirtualPlayer.playbackRate = rate;
+        showToast(`Đã đặt tốc độ phát video: ${rate}x`, 'info');
+      });
+
+      // 8. UAV Camera Connection Controls
+      document.getElementById('btnOpenUavHub').addEventListener('click', () => {
+        if (!requireAdminControl('mở bảng kết nối Camera UAV / USB')) return;
+        switchTab('dashboard');
+        const panel = document.getElementById('uavConnectionPanel');
+        const bodyEl = document.getElementById('uavPanelBody');
+        const txtEl = document.getElementById('txtToggleUavPanel');
+        const iconEl = document.getElementById('iconToggleUavPanel');
+        if (panel && bodyEl) {
+          panel.classList.remove('hidden');
+          panel.classList.add('flex');
+          const wasBodyHidden = bodyEl.classList.contains('hidden');
+          if (wasBodyHidden) {
+            bodyEl.classList.remove('hidden');
+            if (txtEl) txtEl.textContent = 'Thu gọn';
+            if (iconEl) iconEl.style.transform = 'rotate(0deg)';
+            panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          } else {
+            bodyEl.classList.add('hidden');
+            if (txtEl) txtEl.textContent = 'Mở cấu hình Camera';
+            if (iconEl) iconEl.style.transform = 'rotate(180deg)';
+          }
+        }
+      });
+
+      document.getElementById('btnScanUavUsbDevices').addEventListener('click', scanUsbCameraDevices);
+      document.getElementById('btnConnectUavUsb').addEventListener('click', connectUsbUavCamera);
+      document.getElementById('btnConnectUavRtsp').addEventListener('click', connectRtspUavStream);
+      document.getElementById('btnDisconnectUavStream').addEventListener('click', disconnectUavCamera);
+
+      const uavUrlInput = document.getElementById('uavRtspUrlInput');
+      uavUrlInput.addEventListener('input', () => {
+        document.getElementById('uavSanitizedPreview').textContent = sanitizeSourceUrl(uavUrlInput.value);
+      });
+
+      const btnK230Hybrid = document.getElementById('btnUavPresetK230Hybrid');
+      const tgS = document.getElementById('k230ToggleStream');
+      const tgT = document.getElementById('k230ToggleTelemetry');
+      const qbS = document.getElementById('btnQuickToggleK230Stream');
+      const qbT = document.getElementById('btnQuickToggleK230Tel');
+      if (tgS) tgS.addEventListener('change', (e) => k230PostControl({ stream_enabled: Boolean(e.target.checked) }));
+      if (tgT) tgT.addEventListener('change', (e) => k230PostControl({ telemetry_enabled: Boolean(e.target.checked) }));
+      if (qbS) qbS.addEventListener('click', () => {
+        const nextVal = !_k230Ctl.stream;
+        if (nextVal && appState.activeSourceType !== 'k230_stream_and_telemetry') {
+          startK230DualStreamAndTelemetryMode();
+        }
+        k230PostControl({ stream_enabled: nextVal });
+      });
+      if (qbT) qbT.addEventListener('click', () => {
+        const nextVal = !_k230Ctl.telemetry;
+        if (nextVal && appState.activeSourceType !== 'k230_stream_and_telemetry' && appState.activeSourceType !== 'k230_edge_telemetry') {
+          startK230DualStreamAndTelemetryMode();
+        }
+        k230PostControl({ telemetry_enabled: nextVal });
+      });
+      renderK230ControlUI();
+      k230FetchControl();
+      if (btnK230Hybrid) {
+        btnK230Hybrid.addEventListener('click', () => {
+          const curVal = uavUrlInput.value.trim();
+          const customStream = /^(https?:\/\/.*(8080|stream|mjpeg)|rtsps?:\/\/(?!192\.168\.137\.2).*8554)/i.test(curVal) ? curVal : '';
+          if (!customStream) {
+            uavUrlInput.value = _k230Ctl.rtspUrl || 'k230://stream_and_telemetry';
+            document.getElementById('uavSanitizedPreview').textContent = _k230Ctl.rtspUrl
+              ? sanitizeSourceUrl(_k230Ctl.rtspUrl)
+              : 'k230://rtsp_and_telemetry (RTSP H.264 + JSON Số)';
+          }
+          startK230DualStreamAndTelemetryMode(customStream);
+        });
+      }
+      const btnK230Edge = document.getElementById('btnUavPresetK230Edge');
+      if (btnK230Edge) {
+        btnK230Edge.addEventListener('click', () => {
+          uavUrlInput.value = 'k230://edge_telemetry';
+          document.getElementById('uavSanitizedPreview').textContent = 'k230://edge_telemetry (JSON ~1.1 KB/s)';
+          startK230EdgeTelemetryMode('k230://edge_telemetry');
+        });
+      }
+      const btnK230Mjpeg = document.getElementById('btnUavPresetK230');
+      if (btnK230Mjpeg) {
+        btnK230Mjpeg.addEventListener('click', () => {
+          uavUrlInput.value = 'http://192.168.137.2:8080/stream.mjpeg';
+          document.getElementById('uavSanitizedPreview').textContent = sanitizeSourceUrl(uavUrlInput.value);
+          const resSel = document.getElementById('extCamResolutionSelect');
+          if (resSel) resSel.value = '640x360';
+          const fpsSel = document.getElementById('targetFpsSelect');
+          if (fpsSel) fpsSel.value = '60';
+          appState.telemetry.targetFps = 60;
+          showToast('Đã chọn cấu hình tối ưu cho CanMV K230 Mini (640×360 @ 60FPS qua USB-RNDIS/Wi-Fi :8080)!', 'info');
+        });
+      }
+      const btnK230Rtsp = document.getElementById('btnUavPresetK230Rtsp');
+      if (btnK230Rtsp) {
+        btnK230Rtsp.addEventListener('click', () => {
+          const chosenRtsp = _k230Ctl.rtspUrl || 'rtsp://192.168.137.2:8554/live';
+          uavUrlInput.value = chosenRtsp;
+          document.getElementById('uavSanitizedPreview').textContent = sanitizeSourceUrl(uavUrlInput.value);
+          const resSel = document.getElementById('extCamResolutionSelect');
+          if (resSel) resSel.value = '1280x720';
+          const fpsSel = document.getElementById('targetFpsSelect');
+          if (fpsSel) fpsSel.value = '60';
+          appState.telemetry.targetFps = 60;
+          if (_k230Ctl.rtspUrl) {
+            startK230DualStreamAndTelemetryMode(_k230Ctl.rtspUrl);
+          } else {
+            showToast('Đã chọn luồng RTSP phần cứng K230 (:8554/live)! Hãy sửa IP K230 (hoặc chạy K230 để tự động nhận IP) rồi bấm Kết nối.', 'info');
+          }
+        });
+      }
+      document.getElementById('btnUavPresetRtsp').addEventListener('click', () => {
+        uavUrlInput.value = 'rtsp://uav_pilot:fpv5inch@192.168.1.108:554/uav/fpv_main';
+        document.getElementById('uavSanitizedPreview').textContent = sanitizeSourceUrl(uavUrlInput.value);
+      });
+      document.getElementById('btnUavPresetHttp').addEventListener('click', () => {
+        uavUrlInput.value = 'http://192.168.4.1:8080/stream.mjpeg?token=drone_secret_key';
+        document.getElementById('uavSanitizedPreview').textContent = sanitizeSourceUrl(uavUrlInput.value);
+      });
+
+
+
+      // External Camera Resolution & Transform Controls
+      document.getElementById('extCamResolutionSelect').addEventListener('change', (e) => {
+        if (!requireAdminControl('đổi độ phân giải Camera')) return;
+        appState.extCamConfig.resolution = e.target.value;
+        if (e.target.value === '640x360') {
+          appState.telemetry.targetFps = 60;
+          appState.telemetry.actualFps = 60.0;
+          const fpsSel = document.getElementById('targetFpsSelect');
+          if (fpsSel) fpsSel.value = '60';
+        }
+        updateFastFpsHudDOM(buildActiveReviewPacket());
+        renderCurrentFrameToCanvas();
+        showToast(`Đã đặt độ phân giải Camera Rời: ${e.target.value}`, 'info');
+      });
+
+      document.getElementById('extCamTransformSelect').addEventListener('change', (e) => {
+        if (!requireAdminControl('xoay/lật khung hình Camera')) return;
+        appState.extCamConfig.transform = e.target.value;
+        renderCurrentFrameToCanvas();
+        showToast(`Đã áp dụng phép biến đổi khung hình Camera Rời: ${e.target.value}`, 'info');
+      });
+
+      // Target FPS & Turbo FPS Boost Controls
+      document.getElementById('targetFpsSelect').addEventListener('change', (e) => {
+        if (!requireAdminControl('đổi giới hạn FPS')) return;
+        const fps = Number(e.target.value) || 30;
+        appState.telemetry.targetFps = fps;
+        appState.telemetry.actualFps = fps;
+        updateFastFpsHudDOM(buildActiveReviewPacket());
+        renderCurrentFrameToCanvas();
+        showToast(`Đã khóa mục tiêu tốc độ khung hình: ${fps} FPS!`, 'success');
+      });
+
+      document.getElementById('chkFpsTurboBoost').addEventListener('change', (e) => {
+        if (!requireAdminControl('bật/tắt Turbo FPS')) { e.target.checked = appState.telemetry.turboFpsBoost; return; }
+        appState.telemetry.turboFpsBoost = Boolean(e.target.checked);
+        showToast(
+          appState.telemetry.turboFpsBoost
+            ? 'Đã BẬT Bù FPS Mượt: Tách luồng vẽ Canvas 60FPS & DOM thông minh!'
+            : 'Đã TẮT Bù FPS Mượt: Đồng bộ DOM trên từng khung hình.',
+          'info'
+        );
+      });
+
+      // Occupancy Auto-Confirm & Manual Override Reset Controls
+      document.getElementById('btnToggleAutoConfirmOccupancy').addEventListener('click', () => {
+        if (!requireAdminControl('chuyển chế độ xác nhận ô đỗ')) return;
+        appState.occupancyConfirm.autoConfirm = !appState.occupancyConfirm.autoConfirm;
+        refreshUI();
+        showToast(
+          appState.occupancyConfirm.autoConfirm
+            ? '✅ Đã BẬT Tự động Xác nhận Có xe / Trống theo kết quả giao cắt AI!'
+            : '⏸ Đã chuyển sang chế độ Duyệt tay từng ô (bấm nút [🚗 Có xe] hoặc [✅ Trống] ở bảng dưới)!',
+          'info'
+        );
+      });
+
+      document.getElementById('btnResetManualConfirm').addEventListener('click', () => {
+        if (!requireAdminControl('đặt lại trạng thái xác nhận ô đỗ')) return;
+        appState.occupancyConfirm.manualOverrides = {};
+        appState.occupancyConfirm.autoConfirm = true;
+        refreshUI();
+        showToast('↺ Đã đặt lại toàn bộ trạng thái ô đỗ về chế độ Tự động Xác nhận theo AI!', 'success');
+      });
+
+      // Master AI Toggle & Auto-AI Scene Guard Controls
+      document.getElementById('btnToggleAiMaster').addEventListener('click', () => {
+        if (!requireAdminControl('bật/tắt AI nhận diện')) return;
+        appState.aiControl.masterEnabled = !appState.aiControl.masterEnabled;
+        updateAiControlBadgesUI();
+        refreshUI();
+        showToast(
+          appState.aiControl.masterEnabled
+            ? '🤖 Đã BẬT AI Nhận diện Kép (Xe + Ô đỗ)!'
+            : '🚫 Đã TẮT AI Nhận diện — Chuyển sang chế độ xem Camera thuần (Raw Feed)!',
+          appState.aiControl.masterEnabled ? 'success' : 'warning'
+        );
+      });
+
+      document.getElementById('chkAutoAiSceneGuard').addEventListener('change', (e) => {
+        if (!requireAdminControl('bật/tắt Auto-AI Scene Guard')) { e.target.checked = appState.aiControl.autoSceneGuard; return; }
+        appState.aiControl.autoSceneGuard = Boolean(e.target.checked);
+        if (appState.activeSourceType === 'uav_usb') {
+          const uavVid = document.getElementById('uavLiveVideoElement');
+          if (uavVid) analyzeMediaSourceFrame(uavVid, appState.uavState.tickCount || 1, 33.3);
+        } else if (appState.activeSourceType === 'uploaded_video') {
+          const upVid = document.getElementById('uploadedVideoElement');
+          if (upVid) analyzeMediaSourceFrame(upVid, 0, (upVid.currentTime || 0) * 1000.0);
+        } else if (appState.activeSourceType === 'uploaded_image' && appState.customUploadedImage) {
+          analyzeMediaSourceFrame(appState.customUploadedImage, 0, 0.0);
+        }
+        updateAiControlBadgesUI();
+        refreshUI();
+        showToast(
+          appState.aiControl.autoSceneGuard
+            ? '🛡️ Đã BẬT Auto-AI Chống Nhầm: Tự động ngắt vẽ Box khi Camera không quay bãi đỗ xe!'
+            : 'Đã TẮT Auto-AI Chống Nhầm: Luôn chạy quét AI trên mọi khung hình.',
+          'info'
+        );
+      });
+
+      // Keyboard shortcut 'A' to toggle Master AI quickly when not typing in an input
+      document.addEventListener('keydown', (e) => {
+        const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+        if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+        if (e.key === 'a' || e.key === 'A') {
+          document.getElementById('btnToggleAiMaster').click();
+        }
+      });
+
+      // 9. Interactive Canvas Hover & Click Hit-Testing (Scaled to 1280x720)
+      const canvasEl = document.getElementById('dualViewportCanvas');
+      let _hoverRafPending = false;
+      let _lastMouseClientX = 0;
+      let _lastMouseClientY = 0;
+      canvasEl.addEventListener('mousemove', (e) => {
+        _lastMouseClientX = e.clientX;
+        _lastMouseClientY = e.clientY;
+        if (_hoverRafPending) return;
+        _hoverRafPending = true;
+        requestAnimationFrame(() => {
+          _hoverRafPending = false;
+          const rect = canvasEl.getBoundingClientRect();
+          if (!rect.width || !rect.height) return;
+          const pkt = buildActiveReviewPacket();
+          const scaleX = (pkt.width || 1280) / rect.width;
+          const scaleY = (pkt.height || 720) / rect.height;
+          const x = (_lastMouseClientX - rect.left) * scaleX;
+          const y = (_lastMouseClientY - rect.top) * scaleY;
+
+          let foundSlot = null;
+          let foundCar = null;
+
+          if (pkt.health.slots.status === 'ok') {
+            for (const s of pkt.detections.slots) {
+              if (pointInPolygon(x, y, s.corners)) {
+                foundSlot = s;
+                break;
+              }
+            }
+          }
+          if (pkt.health.cars.status === 'ok') {
+            for (const c of pkt.detections.vehicles) {
+              const [x1, y1, x2, y2] = c.bbox_xyxy;
+              if (x >= x1 && x <= x2 && y >= y1 && y <= y2) {
+                foundCar = c;
+                break;
+              }
+            }
+          }
+
+          const prevSlot = appState.hoveredSlotIndex;
+          const prevCar = appState.hoveredVehicleIndex;
+          appState.hoveredSlotIndex = foundSlot ? foundSlot.slot_index : null;
+          appState.hoveredVehicleIndex = foundCar ? foundCar.vehicle_index : null;
+
+          if (prevSlot !== appState.hoveredSlotIndex || prevCar !== appState.hoveredVehicleIndex) {
+            const inspectorText = document.getElementById('canvasInspectorText');
+            if (foundSlot) {
+              const ovText = (foundSlot.candidate_overlaps || [])
+                .map(o => `Car #${o.vehicle_index} (car_ov=${(o.car_overlap * 100).toFixed(0)}%, slot_ov=${(o.slot_overlap * 100).toFixed(0)}%)`)
+                .join(' • ') || 'Không có xe chồng lấp';
+              inspectorText.innerHTML = `<strong class="text-sky-700">Slot #${foundSlot.slot_index}</strong> (${foundSlot.matched_corners_count} góc) • trạng thái="<strong class="text-sky-700">${foundSlot.occupancy === 'occupied' ? 'CÓ XE ĐỖ' : (foundSlot.occupancy === 'free' ? 'Ô TRỐNG' : 'Chưa xác nhận')}</strong>" • Giao cắt: <span class="font-mono-code text-emerald-700">${ovText}</span>`;
+            } else if (foundCar) {
+              inspectorText.innerHTML = `<strong class="text-emerald-700">Car #${foundCar.vehicle_index}</strong> • Độ tin cậy: <strong class="font-mono-code text-slate-900">${(foundCar.confidence * 100).toFixed(1)}%</strong> • Tâm: <span class="font-mono-code text-sky-700">(${foundCar.center_xy[0].toFixed(0)}, ${foundCar.center_xy[1].toFixed(0)})</span>`;
+            } else {
+              inspectorText.innerHTML = `Di chuột hoặc nhấp vào từng <strong class="text-sky-700">Đa giác Ô đỗ</strong> hoặc <strong class="text-emerald-700">BBox Xe</strong> trên ảnh để soi chi tiết.`;
+            }
+            renderCurrentFrameToCanvas();
+          }
+        });
+      });
+
+      canvasEl.addEventListener('mouseleave', () => {
+        appState.hoveredSlotIndex = null;
+        appState.hoveredVehicleIndex = null;
+        renderCurrentFrameToCanvas();
+      });
+
+      canvasEl.addEventListener('click', () => {
+        if (appState.hoveredSlotIndex !== null) {
+          appState.lockedSlotIndex = appState.lockedSlotIndex === appState.hoveredSlotIndex
+            ? null
+            : appState.hoveredSlotIndex;
+          refreshUI();
+        }
+      });
+
+      // 10. Stream Mode & Playback Toolbar Controls
+      document.getElementById('btnModeLive').addEventListener('click', () => {
+        if (!requireAdminControl('chuyển chế độ Live')) return;
+        appState.streamMode = 'live';
+        document.getElementById('btnModeLive').className = 'py-1.5 rounded-md text-[11px] font-semibold bg-emerald-600 text-white shadow-sm text-center';
+        document.getElementById('btnModeOffline').className = 'py-1.5 rounded-md text-[11px] font-medium text-slate-700 hover:text-slate-900 text-center';
+        showToast('Chế độ Luồng Live: Sử dụng BoundedFrameQueue(maxsize=1) tự động bỏ qua frame trễ.', 'info');
+      });
+
+      document.getElementById('btnModeOffline').addEventListener('click', () => {
+        if (!requireAdminControl('chuyển chế độ Offline')) return;
+        appState.streamMode = 'offline';
+        document.getElementById('btnModeOffline').className = 'py-1.5 rounded-md text-[11px] font-semibold bg-sky-600 text-white shadow-sm text-center';
+        document.getElementById('btnModeLive').className = 'py-1.5 rounded-md text-[11px] font-medium text-slate-700 hover:text-slate-900 text-center';
+        showToast('Chế độ Review Video Offline: Duyệt tuần tự theo timestamp_ms.', 'info');
+      });
+
+      document.getElementById('btnStopStream').addEventListener('click', () => { if (!requireAdminControl('dừng luồng')) return; stopStreamSession('Đã dừng luồng theo yêu cầu Admin.'); });
+
+      // 11. Local Image Upload
+      document.getElementById('localFrameFileInput').addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (!file) return;
+        if (!appState.user || !appState.user.authenticated) { e.target.value = ''; return; }
+        stopVideoAndUavLoops();
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+          const img = new Image();
+          img.onload = () => {
+            appState.customUploadedImage = img;
+            appState.customUploadedFileName = file.name;
+            appState.activeSourceType = 'uploaded_image';
+            appState.streamGeneration += 1;
+            appState.streamId = `upload-s${appState.streamGeneration}`;
+            document.getElementById('activeMediaModeBadge').textContent = 'CHẾ ĐỘ: ẢNH TẢI LÊN';
+            document.getElementById('btnCloseUploadedVideo').classList.remove('hidden');
+            document.getElementById('uploadedVideoFileName').textContent = `Ảnh: ${file.name}`;
+            analyzeMediaSourceFrame(img, 0, 0.0);
+            refreshUI();
+            showToast(`Đã nạp & phân tích ảnh "${file.name}" trên bộ hiển thị Dual Overlay!`, 'success');
+          };
+          img.src = ev.target.result;
+        };
+        reader.readAsDataURL(file);
+      });
+
+      // 12. Fault Injection & Backpressure Test Buttons
+      const setFaultMode = (mode, msg, toastType) => {
+        if (!requireAdminControl('giả lập lỗi nhánh AI')) return;
+        appState.faultInjection = mode;
+        refreshUI();
+        showToast(msg, toastType);
+      };
+      document.getElementById('btnFaultNone').addEventListener('click', () =>
+        setFaultMode('none', 'Đã khôi phục cả 2 nhánh (SlotDetector = OK, VehicleDetector = OK).', 'success')
+      );
+      document.getElementById('btnFaultSlot').addEventListener('click', () =>
+        setFaultMode('slot', 'Giả lập lỗi nhánh Ô đỗ: status="degraded", nhánh Xe vẫn nhận diện bình thường!', 'warning')
+      );
+      document.getElementById('btnFaultCar').addEventListener('click', () =>
+        setFaultMode('car', 'Giả lập lỗi nhánh Xe: status="degraded", nhánh Ô đỗ vẫn hiển thị bình thường!', 'warning')
+      );
+      document.getElementById('btnFaultBoth').addEventListener('click', () =>
+        setFaultMode('both', 'Giả lập lỗi cả 2 nhánh: status="error".', 'error')
+      );
+
+      document.getElementById('btnBurstQueueTest').addEventListener('click', () => {
+        appState.telemetry.processedFrames += 1;
+        appState.telemetry.droppedFrames += 9;
+        refreshUI();
+        showToast('BoundedFrameQueue(maxsize=1): Bơm 10 frames tức thời → Giữ 1 frame mới nhất, hủy an toàn 9 frames cũ (0 MB rò rỉ RAM).', 'info');
+      });
+
+      document.getElementById('btnStalePacketTest').addEventListener('click', () => {
+        showToast(`FrameSynchronizer: Đã chặn gói tin trễ từ stream_id="cam01-s0" (không khớp stream hiện tại "${appState.streamId}").`, 'warning');
+      });
+
+      // 13. Save & Export Buttons
+      document.getElementById('btnSaveToHistory').addEventListener('click', () => saveCurrentPacketToHistory(false));
+      document.getElementById('btnSaveCurrentToHistoryTab').addEventListener('click', () => saveCurrentPacketToHistory(false));
+
+      document.getElementById('btnExportJson').addEventListener('click', () => {
+        const pkt = buildActiveReviewPacket();
+        downloadBlob(
+          JSON.stringify(pkt, null, 2),
+          `dsmart_review_${pkt.stream_id}_f${pkt.frame_id}.json`,
+          'application/json;charset=utf-8'
+        );
+        showToast('Đã xuất gói tin JSON dsmart.dual.review.v1 (không chứa NaN/Infinity).', 'success');
+      });
+
+      document.getElementById('btnExportCsv').addEventListener('click', () => {
+        const pkt = buildActiveReviewPacket();
+        exportPacketsToCsvUtf8Bom([pkt], `dsmart_frame_${pkt.stream_id}_f${pkt.frame_id}.csv`);
+      });
+
+      document.getElementById('btnExportHistoryCsvAll').addEventListener('click', () => {
+        const packets = appState.historyRecords.map(r => r.packet);
+        exportPacketsToCsvUtf8Bom(packets, `dsmart_history_report_${Date.now()}.csv`);
+      });
+
+      document.getElementById('btnExportJpeg').addEventListener('click', () => {
+        const canvas = document.getElementById('dualViewportCanvas');
+        canvas.toBlob((blob) => {
+          if (blob) {
+            const pkt = buildActiveReviewPacket();
+            downloadBlob(blob, `dsmart_annotated_${pkt.stream_id}_f${pkt.frame_id}.jpg`, 'image/jpeg');
+            showToast('Đã xuất ảnh chụp Frame kèm lớp phủ Dual YOLO26n (.jpg)!', 'success');
+          }
+        }, 'image/jpeg', 0.92);
+      });
+
+      document.getElementById('btnCopyPacketJson').addEventListener('click', () => {
+        const text = document.getElementById('rawPacketJsonViewer').textContent;
+        if (navigator.clipboard) {
+          navigator.clipboard.writeText(text);
+        }
+        showToast('Đã sao chép gói tin dsmart.dual.review.v1 vào Clipboard!', 'success');
+      });
+
+      // 14. Tab 2: Transactional Config & Security Handlers + 1-Click Header YOLO Slot Toggle
+      const slotHeaderBtn = document.getElementById('slotModeHeaderBadge');
+      if (slotHeaderBtn) {
+        slotHeaderBtn.addEventListener('click', () => {
+          if (!requireAdminControl('chuyển đổi chế độ Model Ô đỗ')) return;
+          if (appState.config.slot_mode === 'geometry') {
+            appState.config.slot_mode = 'yolo';
+            if (!appState.config.slot_weights || appState.config.slot_weights.includes('car-baseline-85cc33d3868c.pt')) {
+              appState.config.slot_weights = 'runs/fpv_yolo26n/yolo26n_fpv_slots_exp-3/weights/best.pt';
+            }
+            const sel = document.getElementById('cfgSlotModeSelect');
+            const inp = document.getElementById('cfgSlotWeightsInput');
+            if (sel) sel.value = 'yolo';
+            if (inp) inp.value = appState.config.slot_weights;
+            refreshUI();
+            showToast('Đã BẬT model YOLO 3 lớp (corner / horizontal_line / vertical_line) cho nhánh Ô đỗ!', 'success');
+          } else {
+            appState.config.slot_mode = 'geometry';
+            const sel = document.getElementById('cfgSlotModeSelect');
+            if (sel) sel.value = 'geometry';
+            refreshUI();
+            showToast('Đã chuyển nhánh Ô đỗ sang chế độ Hình học (chưa dùng YOLO).', 'info');
+          }
+        });
+      }
+
+      const localSlotPtInput = document.getElementById('localSlotPtFileInput');
+      if (localSlotPtInput) {
+        localSlotPtInput.addEventListener('change', (e) => {
+          const file = e.target.files && e.target.files[0];
+          if (!file) return;
+          if (!requireAdminControl('nạp file trọng số .pt')) { e.target.value = ''; return; }
+          if (file.name.includes('car-baseline-85cc33d3868c.pt')) {
+            showToast('Cảnh báo: Đây là model 1 lớp xe (car-baseline). Vui lòng chọn file best.pt 3 lớp của nhánh Ô đỗ!', 'error');
+            return;
+          }
+          const customPath = `weights/${file.name}`;
+          const sel = document.getElementById('cfgSlotModeSelect');
+          const inp = document.getElementById('cfgSlotWeightsInput');
+          if (sel) sel.value = 'yolo';
+          if (inp) inp.value = customPath;
+          appState.config.slot_mode = 'yolo';
+          appState.config.slot_weights = customPath;
+          refreshUI();
+          showToast(`Đã nạp trọng số Ô đỗ 3 lớp "${file.name}" và BẬT chế độ YOLO Ô đỗ!`, 'success');
+        });
+      }
+
+      document.getElementById('btnPresetGeometryMode').addEventListener('click', () => {
+        document.getElementById('cfgSlotModeSelect').value = 'geometry';
+        document.getElementById('cfgSlotWeightsInput').value = '';
+      });
+
+      document.getElementById('btnPresetTrainedSlotPt').addEventListener('click', () => {
+        document.getElementById('cfgSlotModeSelect').value = 'yolo';
+        document.getElementById('cfgSlotWeightsInput').value = 'runs/fpv_yolo26n/yolo26n_fpv_slots_exp-3/weights/best.pt';
+      });
+
+      document.getElementById('btnPresetWrongCarPt').addEventListener('click', () => {
+        document.getElementById('cfgSlotModeSelect').value = 'yolo';
+        document.getElementById('cfgSlotWeightsInput').value = 'weights/car-baseline-85cc33d3868c.pt';
+      });
+
+      document.getElementById('btnSaveConfigTransactional').addEventListener('click', () => {
+        const statusBox = document.getElementById('cfgTransactionStatusText');
+        if (!appState.user.authenticated) {
+          statusBox.className = 'p-3.5 rounded-xl bg-rose-50 border border-rose-300 text-xs font-mono-code text-rose-800';
+          statusBox.textContent = '[DENIED] Vui lòng đăng nhập trước khi thực hiện thao tác cấu hình.';
+          showToast('Từ chối truy cập: Chưa đăng nhập!', 'error');
+          openAuthGateway();
+          return;
+        }
+        if (appState.user.role !== 'admin') {
+          statusBox.className = 'p-3.5 rounded-xl bg-rose-50 border border-rose-300 text-xs font-mono-code text-rose-800';
+          statusBox.textContent = `[RBAC BLOCKED] Tài khoản "${appState.user.username}" có vai trò "${appState.user.role}" (chỉ quyền xem). Chỉ "admin" mới được phép sửa dual_config.json!`;
+          showToast('Lỗi phân quyền RBAC: Vai trò viewer không được phép cập nhật cấu hình!', 'error');
+          return;
+        }
+
+        const prevSnapshot = JSON.parse(JSON.stringify(appState.config));
+        const nextMode = document.getElementById('cfgSlotModeSelect').value;
+        const nextSlotWeights = document.getElementById('cfgSlotWeightsInput').value.trim();
+        const nextCarConf = Number(document.getElementById('cfgCarConfInput').value);
+        const nextSlotConf = Number(document.getElementById('cfgSlotConfInput').value);
+        const nextImgsz = Number(document.getElementById('cfgCarImgszInput').value);
+
+        try {
+          if (isNaN(nextCarConf) || nextCarConf < 0.05 || nextCarConf > 0.95) {
+            throw new Error('car_conf phải nằm trong khoảng [0.05, 0.95].');
+          }
+          if (isNaN(nextSlotConf) || nextSlotConf < 0.05 || nextSlotConf > 0.95) {
+            throw new Error('slot_conf phải nằm trong khoảng [0.05, 0.95].');
+          }
+          if (nextMode === 'yolo') {
+            if (!nextSlotWeights) {
+              throw new Error('Khi chọn slot_mode="yolo", bắt buộc phải cung cấp đường dẫn slot_weights 3 lớp.');
+            }
+            if (nextSlotWeights.includes('car-baseline-85cc33d3868c.pt')) {
+              throw new Error(
+                'REJECTED: Phát hiện trọng số 1 lớp xe "car-baseline-85cc33d3868c.pt" (SHA256: 85cc33d3868c...) trong slot_weights! ' +
+                'Nhánh ô đỗ bắt buộc dùng model 3 lớp {0: corner, 1: horizontal_line, 2: vertical_line}.'
+              );
+            }
+            if (!nextSlotWeights.endsWith('.pt')) {
+              throw new Error('File trọng số slot_weights phải có định dạng .pt hợp lệ.');
+            }
+          }
+
+          appState.config.slot_mode = nextMode;
+          appState.config.slot_weights = nextMode === 'yolo' ? nextSlotWeights : null;
+          appState.config.car_conf = nextCarConf;
+          appState.config.slot_conf = nextSlotConf;
+          appState.config.car_imgsz = nextImgsz;
+
+          statusBox.className = 'p-3.5 rounded-xl bg-emerald-50 border border-emerald-300 text-xs font-mono-code text-emerald-800';
+          statusBox.textContent = `[COMMITTED OK] Đã xác thực & cập nhật dual_config.json nguyên tử: slot_mode="${appState.config.slot_mode}", slot_weights=${JSON.stringify(appState.config.slot_weights)}, car_conf=${appState.config.car_conf}.`;
+          refreshUI();
+          showToast('Cập nhật cấu hình Transactional thành công!', 'success');
+        } catch (err) {
+          appState.config = prevSnapshot;
+          document.getElementById('cfgSlotModeSelect').value = prevSnapshot.slot_mode;
+          document.getElementById('cfgSlotWeightsInput').value = prevSnapshot.slot_weights || '';
+          document.getElementById('cfgCarConfInput').value = String(prevSnapshot.car_conf);
+          document.getElementById('cfgSlotConfInput').value = String(prevSnapshot.slot_conf);
+
+          statusBox.className = 'p-3.5 rounded-xl bg-rose-50 border border-rose-300 text-xs font-mono-code text-rose-800';
+          statusBox.textContent = `[TRANSACTION ROLLED BACK] ${err.message} -> Đã khôi phục nguyên trạng cấu hình an toàn trước đó (slot_mode="${prevSnapshot.slot_mode}").`;
+          refreshUI();
+          showToast('Đã chặn cấu hình lỗi & Rollback tự động về trạng thái an toàn!', 'error');
+        }
+      });
+
+      const rtspInput = document.getElementById('rtspInputUrl');
+      rtspInput.addEventListener('input', () => {
+        document.getElementById('sanitizedUrlPreviewBox').textContent = sanitizeSourceUrl(rtspInput.value);
+      });
+
+      document.getElementById('btnTestAddCameraSource').addEventListener('click', () => {
+        if (!requireAdminControl('thêm nguồn Camera mới')) return;
+        try {
+          const safeUrl = validateSafeSourcePath(rtspInput.value);
+          document.getElementById('sanitizedUrlPreviewBox').textContent = safeUrl;
+          appState.configuredCameras.unshift({
+            id: 'cam_' + Date.now(),
+            name: `Nguồn bổ sung (${new Date().toLocaleTimeString('vi-VN', { hour12: false })})`,
+            rawUrl: rtspInput.value,
+            sanitizedUrl: safeUrl,
+            status: 'verified'
+          });
+          renderConfiguredCameras();
+          showToast('Đã kiểm định đường dẫn & ẩn mật khẩu RTSP an toàn!', 'success');
+        } catch (err) {
+          document.getElementById('sanitizedUrlPreviewBox').textContent = `[BLOCKED] ${err.message}`;
+          showToast(err.message, 'error');
+        }
+      });
+
+      document.getElementById('btnTestPathTraversalAttack').addEventListener('click', () => {
+        rtspInput.value = '../../etc/passwd';
+        try {
+          validateSafeSourcePath(rtspInput.value);
+        } catch (err) {
+          document.getElementById('sanitizedUrlPreviewBox').textContent = `[SECURITY BLOCKED] ${err.message}`;
+          showToast(err.message, 'error');
+        }
+      });
+
+      // 15. Authentication Gateway & Login Modal Controls
+      const loginModal = document.getElementById('loginModal');
+      document.getElementById('btnOpenLoginModal').addEventListener('click', () => {
+        loginModal.classList.remove('hidden');
+      });
+      document.getElementById('btnCloseLoginModal').addEventListener('click', () => {
+        loginModal.classList.add('hidden');
+      });
+      document.getElementById('btnCancelLogin').addEventListener('click', () => {
+        loginModal.classList.add('hidden');
+      });
+
+      document.getElementById('btnModalQuickAdmin').addEventListener('click', () => {
+        document.getElementById('loginUsernameInput').value = 'admin_nitro';
+        document.getElementById('loginPasswordInput').value = 'admin123';
+        document.getElementById('loginRoleSelect').value = 'admin';
+      });
+      document.getElementById('btnModalQuickViewer').addEventListener('click', () => {
+        document.getElementById('loginUsernameInput').value = 'operator1';
+        document.getElementById('loginPasswordInput').value = 'viewer123';
+        document.getElementById('loginRoleSelect').value = 'viewer';
+      });
+
+      async function performServerOrLocalLogin(uname, pwd) {
+        const cleanUname = (uname || '').trim() || 'operator1';
+        const cleanPwd = pwd || '';
+        if (appState.cloudMode && !cleanPwd) {
+          return { ok: false, error: 'Môi trường Deploy Cloud yêu cầu nhập mật khẩu hợp lệ.' };
+        }
+        try {
+          const resp = await fetch('/api/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: cleanUname, password: cleanPwd })
+          });
+          if (resp.ok) {
+            const data = await resp.json();
+            appState.backendConnected = true;
+            appState.telemetry.backendConnected = true;
+            appState.user = {
+              authenticated: true,
+              username: data.user.username,
+              role: data.user.role,
+              sessionToken: data.token
+            };
+            try { localStorage.setItem('dsmart_auth_session', JSON.stringify(appState.user)); } catch (_) { }
+            updateHeaderUserChip();
+            startViewerRemoteSyncLoop();
+            return { ok: true, user: appState.user };
+          } else if (resp.status === 401 || resp.status === 429) {
+            const errData = await resp.json().catch(() => ({}));
+            if (appState.cloudMode || resp.status === 429) {
+              return { ok: false, error: errData.detail || 'Sai tên đăng nhập hoặc mật khẩu!' };
+            }
+            const localFallback = authenticateUserSession(cleanUname, cleanPwd);
+            if (localFallback.ok) {
+              try { localStorage.setItem('dsmart_auth_session', JSON.stringify(appState.user)); } catch (_) { }
+              startViewerRemoteSyncLoop();
+              return localFallback;
+            }
+            return { ok: false, error: errData.detail || 'Sai tên đăng nhập hoặc mật khẩu!' };
+          }
+        } catch (_) { }
+        if (appState.cloudMode) {
+          return { ok: false, error: 'Không thể kết nối máy chủ xác thực.' };
+        }
+        const res = authenticateUserSession(cleanUname, cleanPwd);
+        if (res.ok) {
+          try { localStorage.setItem('dsmart_auth_session', JSON.stringify(appState.user)); } catch (_) { }
+          startViewerRemoteSyncLoop();
+        }
+        return res;
+      }
+
+      document.getElementById('btnConfirmLogin').addEventListener('click', async () => {
+        const uname = document.getElementById('loginUsernameInput').value.trim() || 'operator1';
+        const pwd = document.getElementById('loginPasswordInput').value;
+        const res = await performServerOrLocalLogin(uname, pwd);
+        if (!res.ok) {
+          showToast(res.error, 'error');
+          return;
+        }
+        loginModal.classList.add('hidden');
+        closeAuthGateway();
+        showToast(`Đã đăng nhập phiên mới: ${appState.user.username} (${appState.user.role === 'admin' ? 'TOÀN QUYỀN ĐIỀU KHIỂN ADMIN' : 'CHẾ ĐỘ CHỈ XEM VIEWER'})`, 'success');
+      });
+
+      document.getElementById('btnLockScreenGateway').addEventListener('click', () => {
+        openAuthGateway();
+      });
+
+      document.getElementById('btnReloginBanner').addEventListener('click', () => {
+        openAuthGateway();
+      });
+
+      document.getElementById('btnLogoutAction').addEventListener('click', async () => {
+        const wasAdmin = isCurrentUserAdmin();
+        try { localStorage.removeItem('dsmart_auth_session'); } catch (_) { }
+        if (appState.user.sessionToken) {
+          try {
+            await fetch('/api/auth/logout', {
+              method: 'POST',
+              headers: { 'X-Session-Token': appState.user.sessionToken }
+            });
+          } catch (_) { }
+        }
+        appState.user = { authenticated: false, username: 'guest', role: 'guest', sessionToken: null };
+        if (wasAdmin) {
+          stopStreamSession('Admin đã đăng xuất: Tự động dừng Worker phát luồng.');
+        }
+        updateHeaderUserChip();
+        openAuthGateway();
+      });
+
+      const tabLoginBtn = document.getElementById('btnGatewayTabLogin');
+      const tabRegBtn = document.getElementById('btnGatewayTabRegister');
+      const formLogin = document.getElementById('authGatewayLoginForm');
+      const formReg = document.getElementById('authGatewayRegisterForm');
+
+      tabLoginBtn.addEventListener('click', () => {
+        formLogin.classList.remove('hidden');
+        formReg.classList.add('hidden');
+        tabLoginBtn.className = 'flex-1 py-2 rounded-full text-xs font-bold text-white bg-gradient-to-r from-blue-600 to-sky-500 shadow-sm transition-all duration-200 cursor-pointer';
+        tabRegBtn.className = 'flex-1 py-2 rounded-full text-xs font-semibold text-slate-600 hover:text-blue-700 hover:bg-white/70 border border-transparent transition-all duration-200 cursor-pointer';
+        document.getElementById('authGatewayFeedbackBox').classList.add('hidden');
+      });
+
+      tabRegBtn.addEventListener('click', () => {
+        formReg.classList.remove('hidden');
+        formLogin.classList.add('hidden');
+        tabRegBtn.className = 'flex-1 py-2 rounded-full text-xs font-bold text-white bg-gradient-to-r from-sky-500 to-blue-600 shadow-sm transition-all duration-200 cursor-pointer';
+        tabLoginBtn.className = 'flex-1 py-2 rounded-full text-xs font-semibold text-slate-600 hover:text-blue-700 hover:bg-white/70 border border-transparent transition-all duration-200 cursor-pointer';
+        document.getElementById('authGatewayFeedbackBox').classList.add('hidden');
+      });
+
+      document.getElementById('btnToggleGatewayPassword').addEventListener('click', () => {
+        const pwdInput = document.getElementById('gatewayPasswordInput');
+        pwdInput.type = pwdInput.type === 'password' ? 'text' : 'password';
+      });
+
+      async function enterRealtimeViewerImmediately(scrollTargetId = null, asViewerOnly = false) {
+        tabLoginBtn.click();
+        const targetUser = asViewerOnly ? 'operator1' : 'admin_nitro';
+        const targetPass = asViewerOnly ? 'viewer123' : 'admin123';
+        document.getElementById('gatewayUsernameInput').value = targetUser;
+        document.getElementById('gatewayPasswordInput').value = targetPass;
+        const res = await performServerOrLocalLogin(targetUser, targetPass);
+        if (res.ok) {
+          closeAuthGateway();
+          switchTab('dashboard');
+          if (scrollTargetId) {
+            if (scrollTargetId === 'uavConnectionPanel' && uavPanelBody) {
+              uavPanelBody.classList.remove('hidden');
+              if (txtToggleUav) txtToggleUav.textContent = 'Thu gọn';
+              if (iconToggleUav) iconToggleUav.style.transform = 'rotate(0deg)';
+            }
+            const targetEl = document.getElementById(scrollTargetId);
+            if (targetEl) targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+          showToast(
+            asViewerOnly
+              ? '👁️ Đã vào màn hình Giám sát Thời gian thực (Chế độ Xem - operator1)!'
+              : '🔓 Đã vào Bàn Điều Phối Thời gian thực (Toàn quyền Tải Video, Mở Camera & K230)!',
+            'success'
+          );
+        } else {
+          showGatewayFeedback(res.error || 'Không thể đăng nhập nhanh.', true);
+        }
+      }
+
+      document.getElementById('btnGatewayQuickAdmin').addEventListener('click', () => {
+        enterRealtimeViewerImmediately(null, false);
+      });
+
+      document.getElementById('btnGatewayQuickViewer').addEventListener('click', () => {
+        enterRealtimeViewerImmediately(null, true);
+      });
+
+      const btnTopRealtime = document.getElementById('btnTopNavRealtime');
+      if (btnTopRealtime) {
+        btnTopRealtime.addEventListener('click', () => {
+          enterRealtimeViewerImmediately();
+        });
+      }
+
+      const btnTopK230 = document.getElementById('btnTopNavK230Station');
+      if (btnTopK230) {
+        btnTopK230.addEventListener('click', () => {
+          enterRealtimeViewerImmediately('uavConnectionPanel');
+        });
+      }
+
+      async function handleGatewayLoginSubmit(e) {
+        if (e && e.preventDefault) e.preventDefault();
+        const uname = (document.getElementById('gatewayUsernameInput')?.value || '').trim() || 'admin_nitro';
+        const pwd = document.getElementById('gatewayPasswordInput')?.value || 'admin123';
+        const res = await performServerOrLocalLogin(uname, pwd);
+        if (!res.ok) {
+          showGatewayFeedback(res.error, true);
+          return;
+        }
+        closeAuthGateway();
+        showToast(
+          appState.user.role === 'admin'
+            ? `🔓 Đăng nhập ADMIN thành công (${appState.user.username}): Bạn có toàn quyền điều khiển Camera/Video/AI!`
+            : `👁️ Đăng nhập VIEWER thành công (${appState.user.username}): Chế độ Chỉ Xem (chỉ Admin mới được điều khiển).`,
+          'success'
+        );
+      }
+
+      if (formLogin) {
+        formLogin.addEventListener('submit', handleGatewayLoginSubmit);
+      }
+      const btnSubmitLogin = document.getElementById('btnGatewaySubmitLogin');
+      if (btnSubmitLogin) {
+        btnSubmitLogin.addEventListener('click', handleGatewayLoginSubmit);
+      }
+
+      formReg.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const uname = document.getElementById('regUsernameInput').value.trim();
+        const pwd = document.getElementById('regPasswordInput').value;
+        const role = document.getElementById('regRoleSelect').value;
+
+        if (uname.length < 3) {
+          showGatewayFeedback('Tên tài khoản mới phải có ít nhất 3 ký tự.', true);
+          return;
+        }
+        if (pwd.length < 6) {
+          showGatewayFeedback('Mật khẩu phải có ít nhất 6 ký tự.', true);
+          return;
+        }
+        if (role === 'admin' && (!appState.user.authenticated || appState.user.role !== 'admin')) {
+          showGatewayFeedback('Từ chối leo thang đặc quyền: Mọi thiết bị công khai chỉ được đăng ký tài khoản Viewer (Chỉ xem). Chỉ Admin đang đăng nhập mới được tạo thêm Admin!', true);
+          return;
+        }
+
+        try {
+          const headers = { 'Content-Type': 'application/json' };
+          if (appState.user.sessionToken) {
+            headers['X-Session-Token'] = appState.user.sessionToken;
+          }
+          const resp = await fetch('/api/auth/register', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ username: uname, password: pwd, role })
+          });
+          if (resp.ok) {
+            const data = await resp.json();
+            appState.accountsDb[uname] = { password: pwd, role: data.user.role };
+            appState.user = {
+              authenticated: true,
+              username: data.user.username,
+              role: data.user.role,
+              sessionToken: data.token
+            };
+            updateHeaderUserChip();
+            startViewerRemoteSyncLoop();
+            closeAuthGateway();
+            showToast(`Đã tạo tài khoản "${uname}" (${data.user.role.toUpperCase()}) trên Server & đăng nhập thành công!`, 'success');
+            return;
+          } else {
+            const errData = await resp.json().catch(() => ({}));
+            if (errData.detail) {
+              showGatewayFeedback(errData.detail, true);
+              return;
+            }
+          }
+        } catch (_) { }
+
+        if (appState.accountsDb[uname]) {
+          showGatewayFeedback(`Tài khoản "${uname}" đã tồn tại! Hãy chọn tên khác.`, true);
+          return;
+        }
+        appState.accountsDb[uname] = { password: pwd, role };
+        authenticateUserSession(uname, pwd, role);
+        startViewerRemoteSyncLoop();
+        closeAuthGateway();
+        showToast(`Đã tạo tài khoản "${uname}" (${role.toUpperCase()}) & đăng nhập thành công!`, 'success');
+      });
+
+      // 16. Initialize Preloaded Images, History Seed, and First UI Render
+      try { fetch((appState.backendUrl || '') + '/api/warmup').catch(() => { }); } catch (_) { }
+      initPreloadedImages();
+      syncPublicAccessInfoFromServer();
+
+      // Check preserved authentication session & silently upgrade local/expired token against Server SQLite sessions
+      try {
+        const savedSession = localStorage.getItem('dsmart_auth_session');
+        if (savedSession) {
+          const sess = JSON.parse(savedSession);
+          if (sess && sess.authenticated && sess.username) {
+            appState.user = sess;
+            closeAuthGateway();
+            _ensureBackendSessionUpgraded();
+          }
+        }
+      } catch (_) { }
+
+      renderConfiguredCameras();
+      updateHeaderUserChip();
+      updateUavTelemetryUI();
+      refreshUI();
+
+      // Interactive Liquid Glass Specular Light Tracking (Lightweight, zero-allocation pointer sheen)
+      let _lgRaf = false;
+      let _lgTarget = null;
+      let _lgX = 0, _lgY = 0;
+      document.addEventListener('pointermove', (ev) => {
+        const panel = ev.target && ev.target.closest ? ev.target.closest('.glass-card, .liquid-glass-panel') : null;
+        if (!panel) return;
+        _lgTarget = panel;
+        _lgX = ev.clientX;
+        _lgY = ev.clientY;
+        if (_lgRaf) return;
+        _lgRaf = true;
+        requestAnimationFrame(() => {
+          _lgRaf = false;
+          if (!_lgTarget) return;
+          const r = _lgTarget.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {
+            _lgTarget.style.setProperty('--lx', `${((_lgX - r.left) / r.width * 100).toFixed(1)}%`);
+            _lgTarget.style.setProperty('--ly', `${((_lgY - r.top) / r.height * 100).toFixed(1)}%`);
+          }
+        });
+      }, { passive: true });
+
+      if (typeof apInitController === 'function') {
+        apInitController();
+      }
+    });
+

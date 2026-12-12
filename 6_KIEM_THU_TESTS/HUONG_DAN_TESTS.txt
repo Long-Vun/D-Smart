@@ -1,0 +1,21 @@
+================================================================================
+          THƯ MỤC KIỂM THỬ TỰ ĐỘNG (UNIT TESTS & VERIFICATION)
+================================================================================
+
+1. BỘ TEST BAO GỒM:
+   - verify_preserved.py: Kiểm tra mã băm SHA256 của toàn bộ 7 file gốc và weight xe ban đầu.
+   - tests/test_dual.py: 29 kịch bản kiểm thử nghiêm ngặt cho:
+     + Bộ phát hiện xe (VehicleDetector)
+     + Bộ phát hiện vạch bãi đỗ (PreservedSlotDetector)
+     + Thuật toán hình học đa giác 4 đỉnh (Quadrilateral Geometry)
+     + Pipeline liên kết trạng thái occupied / free
+   - tests/test_web_integration.py: 11 kịch bản kiểm thử cho:
+     + Bộ quản lý stream video đa luồng
+     + Quản lý giao dịch cấu hình (TransactionalConfigManager)
+     + API Web & phân quyền bảo mật
+
+2. CÁCH CHẠY:
+   - Double-click vào file "CHAY_KIEM_THU_TOAN_BO.cmd".
+   - Kết quả thành công: "Ran 29 tests in ... OK" và "Ran 11 tests in ... OK" (40/40 tests PASS).
+================================================================================
+

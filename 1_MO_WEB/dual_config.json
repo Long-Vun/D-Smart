@@ -1,0 +1,9 @@
+{
+  "slot_mode": "yolo",
+  "slot_weights": "../2_MODELS/weights/parking_slot_yolo26n_best.pt",
+  "slot_conf": 0.3,
+  "car_weights": "../2_MODELS/weights/car-baseline-85cc33d3868c.pt",
+  "car_conf": 0.35,
+  "car_imgsz": 640,
+  "device": "0"
+}

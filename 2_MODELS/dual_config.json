@@ -1,0 +1,9 @@
+{
+  "slot_mode": "yolo",
+  "slot_weights": null,
+  "slot_conf": 0.3,
+  "car_weights": "weights/car-baseline-85cc33d3868c.pt",
+  "car_conf": 0.45,
+  "car_imgsz": 640,
+  "device": "0"
+}

@@ -1,0 +1,37 @@
+================================================================================
+          THƯ MỤC MỞ WEB: D-SMART-PARK-WEB (DUAL YOLO26N REVIEW SERVER)
+================================================================================
+
+1. CÁCH KHỞI ĐỘNG NHANH:
+   - Cách 1: Double-click vào file "👉_CHAY_WEB_LOCAL.cmd".
+     Sau đó mở trình duyệt Web (Chrome, Edge, Cốc Cốc) và truy cập:
+     >>> http://127.0.0.1:8000 <<<
+
+   - Cách 2: Double-click vào file "🌐_CHAY_WEB_LAN_WIFI.cmd".
+     Dùng khi muốn mở cho điện thoại, máy tính bảng hoặc laptop khác trong cùng mạng Wi-Fi xem.
+     (Màn hình terminal sẽ in ra địa chỉ IP LAN để điện thoại truy cập).
+
+   - Cách 3: Double-click vào file "🚀_CHAY_WEB_PUBLIC_INTERNET.cmd".
+     Dùng khi muốn chia sẻ ra ngoài Internet qua Cloudflare tunnel mà không cần mở port modem.
+
+2. TÀI KHOẢN ĐĂNG NHẬP MẶC ĐỊNH TRÊN WEB:
+   - Tài khoản Admin (quản trị toàn quyền, đổi model, chỉnh tham số):
+     + Username: admin
+     + Password: (mật khẩu bạn đã thiết lập ban đầu hoặc admin123)
+   - Tài khoản Xem (chỉ xem camera và ô đỗ, không chỉnh sửa):
+     + Username: viewer
+     + Password: viewer
+
+3. CÁC NGUỒN VIDEO ĐƯỢC HỖ TRỢ:
+   - Nguồn 1: Video file (tải video FPV .mp4, .mkv, .avi lên để kiểm thử).
+   - Nguồn 2: Camera USB / Webcam máy tính (chọn camera://0 hoặc camera://1).
+   - Nguồn 3: RTSP Camera IP / Đầu ghi / OBS Streaming.
+   - Nguồn 4: Luồng truyền từ CanMV K230 Mini (qua cổng telemetry HTTP hoặc RTSP).
+
+4. TÍNH NĂNG NỔI BẬT:
+   - Nhận diện đồng thời 2 Model: Phát hiện Xe + Phát hiện Vạch bãi đỗ.
+   - Thuật toán ổn định vạch kẻ (Temporal Tracking & EMA Vertex Smoothing):
+     Giúp viền bãi đỗ bám chặt vào vạch sơn thực tế, chống rung lắc FPV, không giật nhấp nháy.
+   - Báo cáo số ô trống, ô có xe, cảnh báo xe đỗ trái phép, xuất báo cáo CSV.
+================================================================================
+

@@ -1,0 +1,2365 @@
+<!DOCTYPE html>
+<html lang="vi">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>D-SMART-PARK-WEB — Bàn Điều Phối Quang Học &amp; Edge AI Bãi Đỗ Xe Dual YOLO26n</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
+    rel="stylesheet">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <style>
+    /* ArduPilot Map & Drone Icon Scope */
+    #apMapContainer {
+      z-index: 1;
+    }
+    .ap-drone-marker-wrap {
+      background: transparent !important;
+      border: none !important;
+    }
+    :root {
+      --bg-primary: #f8fafc;
+      --bg-card: #ffffff;
+      --bg-viewport: #f1f5f9;
+      --dsmart-deep: #0f172a;
+      --dsmart-cobalt: #1d4ed8;
+      --dsmart-azure: #2563eb;
+      --dsmart-sky: #0284c7;
+      --dsmart-silver: #f1f5f9;
+      --border-subtle: rgba(226, 232, 240, 0.92);
+      --border-strong: rgba(148, 163, 184, 0.45);
+      --emerald-car: #059669;
+      --cyan-vline: #0284c7;
+      --indigo-k230: #1d4ed8;
+      --amber-hline: #d97706;
+      --rose-error: #e11d48;
+      --drone-card-preview: url("/assets/hero_smart_parking_drone.jpg");
+    }
+
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background-color: var(--bg-primary);
+      color: #0f172a;
+      min-height: 100vh;
+      margin: 0;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      text-rendering: optimizeLegibility;
+      font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    }
+
+    h1, h2, h3, .font-display {
+      font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+
+    .font-mono-code {
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Clean Lightweight Backdrops (0ms GPU blur animation overhead -> silky 60 FPS UI) */
+    .dsmart-hero-backdrop,
+    .liquid-glass-backdrop {
+      background-color: #f8fafc;
+      background-image:
+        radial-gradient(ellipse 65% 50% at 12% 8%, rgba(56, 189, 248, 0.14) 0px, transparent 60%),
+        radial-gradient(ellipse 58% 48% at 88% 12%, rgba(37, 99, 235, 0.10) 0px, transparent 58%),
+        linear-gradient(180deg, #ffffff 0%, #f8fafc 55%, #f1f5f9 100%);
+      position: relative;
+    }
+
+    .dsmart-hero-backdrop::before,
+    .liquid-glass-backdrop::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background-image: radial-gradient(rgba(148, 163, 184, 0.16) 1px, transparent 1px);
+      background-size: 28px 28px;
+      pointer-events: none;
+      z-index: 1;
+    }
+
+    /* Disable heavy full-screen animated Gaussian-blur orbs that starve Chromium compositor */
+    .liquid-blob-container,
+    .workspace-liquid-orbs {
+      display: none !important;
+    }
+
+    /* Modern Crisp Card Surfaces (Zero expensive backdrop-filter blur stacking) */
+    .liquid-glass-panel,
+    .dsmart-portal-card {
+      background: rgba(255, 255, 255, 0.96);
+      border: 1px solid rgba(226, 232, 240, 0.95);
+      box-shadow:
+        0 12px 32px -12px rgba(15, 23, 42, 0.10),
+        0 2px 6px -1px rgba(15, 23, 42, 0.04);
+      position: relative;
+      border-radius: 1.25rem;
+    }
+
+    .dsmart-top-glassbar {
+      background: rgba(255, 255, 255, 0.95);
+      border-bottom: 1px solid rgba(226, 232, 240, 0.95);
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+    }
+
+    .dsmart-app-header {
+      background: #ffffff;
+      color: #0f172a;
+      border-bottom: 1px solid rgba(226, 232, 240, 0.95);
+      box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+      z-index: 50;
+      transition: transform 0.22s ease, opacity 0.2s ease;
+    }
+
+    .station-header-drawer {
+      max-height: 240px;
+      opacity: 1;
+      overflow: hidden;
+      transition: max-height 0.25s ease, opacity 0.2s ease;
+    }
+
+    .station-header-drawer.collapsed {
+      max-height: 0 !important;
+      opacity: 0 !important;
+      padding-top: 0 !important;
+      padding-bottom: 0 !important;
+      margin-top: 0 !important;
+      border-top-width: 0 !important;
+      pointer-events: none !important;
+    }
+
+    #dsmartStationHeader.header-fully-hidden {
+      transform: translateY(-100%);
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .liquid-glass-input {
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      color: #0f172a;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .liquid-glass-input:focus {
+      border-color: #2563eb;
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.16);
+      background: #ffffff;
+    }
+
+    .liquid-glass-btn,
+    .dsmart-primary-btn {
+      background: linear-gradient(180deg, #2563eb 0%, #1d4ed8 100%);
+      border: 1px solid rgba(29, 78, 216, 0.9);
+      box-shadow: 0 2px 8px -2px rgba(37, 99, 235, 0.35);
+      color: #ffffff;
+      position: relative;
+      transition: background-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+    }
+
+    .liquid-glass-btn:hover,
+    .dsmart-primary-btn:hover {
+      background: linear-gradient(180deg, #1d4ed8 0%, #1e40af 100%);
+      box-shadow: 0 6px 16px -4px rgba(37, 99, 235, 0.42);
+      transform: translateY(-1px);
+    }
+
+    .liquid-pill-soft {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+      transition: background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .liquid-pill-soft:hover {
+      background: #f8fafc;
+      border-color: #cbd5e1;
+      box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+    }
+
+    .liquid-workspace-bg {
+      background-color: #f4f7fb;
+      position: relative;
+    }
+
+    .liquid-sidebar-glass {
+      background: #ffffff;
+      border-right: 1px solid #e2e8f0;
+      box-shadow: 1px 0 6px rgba(15, 23, 42, 0.03);
+    }
+
+    .dsmart-bay-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.38rem;
+      padding: 0.28rem 0.7rem;
+      border-radius: 9999px;
+      font-size: 0.72rem;
+      font-weight: 600;
+      cursor: pointer;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.10);
+      transition: transform 0.14s ease, filter 0.14s ease;
+      user-select: none;
+    }
+
+    .dsmart-bay-chip:hover {
+      transform: translateY(-1px);
+      filter: brightness(1.04);
+    }
+
+    .glass-card {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05), 0 1px 2px -1px rgba(15, 23, 42, 0.04);
+      position: relative;
+    }
+
+    .liquid-sub-glass {
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+    }
+
+    /* Clean Flat KPI Cards — Zero redundant colored top accent strips */
+    .kpi-card {
+      position: relative;
+      overflow: hidden;
+      transition: border-color 0.16s ease, box-shadow 0.16s ease;
+    }
+
+    .kpi-card:hover {
+      border-color: #cbd5e1;
+      box-shadow: 0 6px 16px -6px rgba(15, 23, 42, 0.08);
+    }
+
+    .glass-header {
+      background: #ffffff;
+      border-bottom: 1px solid #e2e8f0;
+    }
+
+    .custom-scrollbar::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+
+    .custom-scrollbar::-webkit-scrollbar-track {
+      background: transparent;
+    }
+
+    .custom-scrollbar::-webkit-scrollbar-thumb {
+      background: rgba(148, 163, 184, 0.45);
+      border-radius: 9999px;
+    }
+
+    .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+      background: rgba(100, 116, 139, 0.65);
+    }
+
+    @keyframes pulse-subtle {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.45; }
+    }
+
+    .animate-pulse-subtle {
+      animation: pulse-subtle 2.2s ease-in-out infinite;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .animate-pulse-subtle { animation: none; }
+    }
+
+    canvas#dualViewportCanvas {
+      width: 100%;
+      height: auto;
+      aspect-ratio: 16 / 9;
+      display: block;
+      cursor: crosshair;
+      background: #f8fafc;
+    }
+
+    .gemini-nav-item {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.65rem;
+      padding: 0.5rem 0.85rem;
+      border-radius: 0.75rem;
+      font-size: 0.8125rem;
+      font-weight: 500;
+      color: #334155;
+      transition: background-color 0.14s ease, color 0.14s ease;
+      cursor: pointer;
+      text-align: left;
+      border: 1px solid transparent;
+      background: transparent;
+    }
+
+    .gemini-nav-item:hover {
+      background: #f1f5f9;
+      color: #0f172a;
+    }
+
+    .gemini-nav-item:focus-visible {
+      outline: 2px solid #2563eb;
+      outline-offset: 1px;
+    }
+
+    .gemini-nav-item.active {
+      background: #eff6ff;
+      font-weight: 600;
+      color: #1d4ed8;
+      border: 1px solid #dbeafe;
+    }
+
+    .gemini-section-title {
+      padding: 0.2rem 0.85rem;
+      font-size: 0.6875rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      color: #64748b;
+      letter-spacing: 0.05em;
+    }
+
+    .gemini-dot-active {
+      width: 7px;
+      height: 7px;
+      border-radius: 9999px;
+      background: #2563eb;
+      flex-shrink: 0;
+    }
+
+    .gemini-dot-off {
+      width: 7px;
+      height: 7px;
+      border-radius: 9999px;
+      background-color: #cbd5e1;
+      flex-shrink: 0;
+    }
+
+    .ap-drone-icon-svg {
+      transition: transform 0.16s linear;
+      filter: drop-shadow(0 2px 4px rgba(15, 23, 42, 0.45));
+    }
+
+    details.liquid-accordion>summary {
+      list-style: none;
+    }
+
+    details.liquid-accordion>summary::-webkit-details-marker {
+      display: none;
+    }
+  </style>
+</head>
+
+<body class="min-h-screen flex flex-col selection:bg-emerald-500/30 selection:text-emerald-800">
+
+  <!-- Offscreen Analysis Canvas -->
+  <div
+    style="position:fixed;left:0;bottom:0;width:2px;height:2px;opacity:0.01;pointer-events:none;overflow:hidden;z-index:0;"
+    aria-hidden="true">
+    <canvas id="offscreenAnalysisCanvas" width="640" height="360"></canvas>
+  </div>
+
+  <!-- FULL-SCREEN AUTHENTICATION & LOGIN GATEWAY OVERLAY (LIQUID GLASS ARCHITECTURAL HERO) -->
+  <div id="authGatewayScreen" role="dialog" aria-modal="true" aria-labelledby="gatewayTitleHeading"
+    class="fixed inset-0 z-50 liquid-glass-backdrop flex flex-col justify-between overflow-y-auto">
+
+    <!-- Ambient Liquid Glass Luminous Blobs (Fluid Drift Refraction) -->
+    <div class="liquid-blob-container" aria-hidden="true">
+      <div class="liquid-blob liquid-blob-cyan"></div>
+      <div class="liquid-blob liquid-blob-sapphire"></div>
+      <div class="liquid-blob liquid-blob-emerald"></div>
+      <div class="liquid-blob liquid-blob-violet"></div>
+    </div>
+
+    <!-- Top Translucent Command Header Bar (Bright Daylight Glass) -->
+    <div
+      class="dsmart-top-glassbar relative z-10 w-full px-4 sm:px-8 py-3.5 flex items-center justify-between gap-4 shrink-0">
+      <div class="flex items-center gap-3 shrink-0">
+        <!-- Original D-SMART PARK Optical Bay Reticle Emblem -->
+        <svg class="w-8 h-8 shrink-0 drop-shadow-sm" viewBox="0 0 40 40" fill="none">
+          <rect x="4" y="4" width="32" height="32" rx="9" fill="url(#dsmartBrandGrad)" />
+          <path d="M11 15V11H15M25 11H29V15M29 25V29H25M15 29H11V25" stroke="#ffffff" stroke-width="2.2"
+            stroke-linecap="round" stroke-linejoin="round" />
+          <circle cx="20" cy="20" r="3.5" fill="#38bdf8" />
+          <defs>
+            <linearGradient id="dsmartBrandGrad" x1="4" y1="4" x2="36" y2="36" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#0284c7" />
+              <stop offset="100%" stop-color="#0a2540" />
+            </linearGradient>
+          </defs>
+        </svg>
+        <div class="flex items-center gap-2 whitespace-nowrap">
+          <span class="text-base sm:text-lg font-black tracking-tight text-[#0a2540]">D-SMART</span>
+          <span class="text-base sm:text-lg font-black tracking-tight text-sky-600">PARK</span>
+          <span
+            class="hidden sm:inline-block px-2.5 py-0.5 rounded-full bg-sky-100 border border-sky-300 text-sky-800 font-mono-code text-[10px] font-bold whitespace-nowrap shadow-sm">AI
+            &amp; K230 EDGE</span>
+        </div>
+      </div>
+
+      <div
+        class="flex items-center gap-2.5 sm:gap-3 text-xs font-semibold tracking-wide text-slate-700 whitespace-nowrap">
+        <button id="btnTopNavRealtime" type="button"
+          class="px-4 py-1.5 rounded-full liquid-glass-btn font-bold transition-all cursor-pointer">
+          ⚡ Vào Bàn Điều Phối Ngay
+        </button>
+        <button id="btnTopNavK230Station" type="button"
+          class="hidden sm:inline-block px-3.5 py-1.5 rounded-full liquid-pill-soft text-blue-700 font-bold cursor-pointer">
+          📡 Trạm CanMV K230 Mini
+        </button>
+        <span id="authGatewayModeBadge"
+          class="hidden lg:inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-blue-50/80 text-blue-700 border border-white shadow-sm backdrop-blur-md">
+          <span class="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse"></span> RBAC Ready
+        </span>
+      </div>
+    </div>
+
+    <!-- Main Hero Body: Left Editorial Typography & Architecture Preview + Right Liquid Glass Floating Portal Card -->
+    <div class="relative z-10 flex-1 max-w-6xl w-full mx-auto px-4 sm:px-8 py-6 flex flex-col justify-center">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-center">
+
+        <!-- Left Column (7 cols): Modern Web Typography + Custom Aerial Drone Parking Showcase -->
+        <div class="lg:col-span-7 text-slate-900 space-y-5">
+          <div
+            class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full liquid-pill-soft text-blue-700 text-xs font-semibold">
+            <span class="w-2 h-2 rounded-full bg-blue-500 animate-pulse-subtle"></span>
+            Giám sát bãi đỗ xe từ Drone trên cao • Trực tuyến 24/7
+          </div>
+
+          <div class="space-y-2.5">
+            <h1 id="gatewayTitleHeading"
+              class="font-display text-3xl sm:text-[42px] font-extrabold tracking-[-0.025em] leading-[1.18] text-slate-900">
+              Bãi đỗ xe thông minh<br />
+              <span class="text-transparent bg-clip-text bg-gradient-to-r from-blue-600 to-sky-500">Góc nhìn Drone thời gian thực</span>
+            </h1>
+            <p class="text-sm sm:text-[15px] text-slate-600 leading-relaxed max-w-xl font-normal">
+              Hệ thống nhận diện ô đỗ và phương tiện thời gian thực từ camera FPV &amp; CanMV K230 Mini — truyền luồng RTSP H.264 độ trễ thấp trực tiếp lên Web.
+            </p>
+          </div>
+
+          <!-- Clean Aerial Smart Parking Showcase Card (Generated Project Photo) -->
+          <div
+            class="relative rounded-2xl overflow-hidden border border-slate-200/90 shadow-lg max-w-xl bg-slate-900 group">
+            <img src="/assets/hero_smart_parking_drone.jpg" alt="Bãi đỗ xe thông minh nhìn từ góc Drone trên cao"
+              class="w-full h-52 sm:h-60 object-cover object-center block" />
+            <div class="absolute inset-0 bg-gradient-to-t from-slate-950/80 via-slate-900/15 to-transparent pointer-events-none"></div>
+
+            <!-- Subtle Top-Left Live Tag -->
+            <div class="absolute top-3.5 left-3.5 flex items-center gap-2">
+              <span
+                class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-900/80 text-white text-[11px] font-semibold tracking-wide border border-white/15">
+                <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                Drone Cam Trực tuyến
+              </span>
+              <span
+                class="hidden sm:inline-flex items-center px-2.5 py-1 rounded-full bg-white/90 text-slate-800 text-[11px] font-mono-code font-semibold">
+                RTSP H.264 • 30–60 FPS
+              </span>
+            </div>
+
+            <!-- Clean Bottom Status Bar -->
+            <div class="absolute bottom-3.5 left-3.5 right-3.5 flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <span
+                  class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500 text-white text-[11px] font-semibold shadow-sm">
+                  ✓ Ô trống sẵn sàng
+                </span>
+                <span
+                  class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-500 text-white text-[11px] font-semibold shadow-sm">
+                  🚗 Đã có xe đỗ
+                </span>
+              </div>
+              <span
+                class="px-2.5 py-1 rounded-full bg-white/92 text-slate-800 text-[11px] font-mono-code font-semibold shadow-sm">
+                UAV FPV + CanMV K230
+              </span>
+            </div>
+          </div>
+
+          <!-- Interactive Quick Access & Multi-Device Strip -->
+          <div class="p-4 rounded-2xl liquid-glass-panel max-w-xl space-y-3">
+            <div class="flex items-center justify-between text-xs relative z-10">
+              <span class="font-semibold text-slate-800 flex items-center gap-1.5">
+                <span>🌐</span> Truy cập nhanh 1-chạm (Local &amp; LAN)
+              </span>
+              <span class="font-mono-code text-[11px] text-blue-700 font-semibold flex items-center gap-1.5">
+                <span class="w-1.5 h-1.5 rounded-full bg-blue-500"></span>
+                H.264 • K230 Ready
+              </span>
+            </div>
+            <div id="publicGatewayUrlBox"
+              class="relative z-10 px-3.5 py-2 rounded-xl liquid-sub-glass text-[11px] text-slate-700 font-mono-code break-all">
+              🌐 Sẵn sàng kết nối trực tiếp trên trình duyệt hoặc qua mạng LAN/Wi-Fi.
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 relative z-10">
+              <button id="btnGatewayQuickViewer" type="button"
+                class="text-left p-3 rounded-xl liquid-pill-soft flex items-center justify-between gap-2.5 group cursor-pointer">
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold text-slate-900 group-hover:text-blue-700 transition truncate">Chế độ Xem (Viewer)</div>
+                  <div class="text-[11px] text-slate-500 font-mono-code mt-0.5 truncate">operator1 • Chỉ xem</div>
+                </div>
+                <span
+                  class="whitespace-nowrap shrink-0 px-2.5 py-1 rounded-full bg-blue-50 text-blue-700 text-[11px] font-semibold border border-blue-200/80 group-hover:bg-blue-600 group-hover:text-white group-hover:border-blue-600 transition">Vào ngay →</span>
+              </button>
+
+              <button id="btnGatewayQuickAdmin" type="button"
+                class="text-left p-3 rounded-xl bg-blue-50/70 hover:bg-blue-50 border border-blue-200/80 transition-colors duration-150 flex items-center justify-between gap-2.5 group cursor-pointer">
+                <div class="min-w-0">
+                  <div class="text-xs font-semibold text-slate-900 truncate">Quản trị viên (Admin)</div>
+                  <div class="text-[11px] text-blue-700 font-mono-code mt-0.5 truncate">admin_nitro • Toàn quyền</div>
+                </div>
+                <span class="whitespace-nowrap shrink-0 px-2.5 py-1 rounded-full liquid-glass-btn text-[11px] font-semibold">Vào ngay →</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Column (5 cols): Bespoke Bright Crystal Liquid Glass Command Portal Card -->
+        <div class="lg:col-span-5">
+          <div class="dsmart-portal-card liquid-glass-panel rounded-3xl overflow-hidden flex flex-col">
+
+            <!-- Card Top Header -->
+            <div
+              class="px-6 py-4 bg-slate-50/80 border-b border-slate-200/80 flex items-center justify-between relative z-10">
+              <div>
+                <div
+                  class="text-[11px] font-mono-code uppercase tracking-wider text-blue-600 font-semibold flex items-center gap-1.5">
+                  <span class="w-1.5 h-1.5 rounded-full bg-blue-500"></span>
+                  Trung tâm điều phối
+                </div>
+                <div class="font-display text-lg font-bold text-slate-900 mt-0.5 tracking-tight">Xác thực phiên vận hành</div>
+              </div>
+              <span class="px-2.5 py-1 rounded-full liquid-pill-soft text-[11px] font-mono-code font-semibold text-blue-700">
+                RBAC v1
+              </span>
+            </div>
+
+            <!-- Live Mini Bay Telemetry Bar inside Portal Card -->
+            <div
+              class="bg-white px-6 py-2.5 border-b border-slate-100 flex items-center justify-between text-xs relative z-10">
+              <div class="flex items-center gap-2 text-slate-600 font-medium">
+                <span class="w-2 h-2 rounded-full bg-blue-500"></span>
+                <span>2 Nhánh AI: <strong class="text-slate-900 font-semibold">Car + Slot 3-Class</strong></span>
+              </div>
+              <span
+                class="font-mono-code text-[11px] text-blue-700 bg-blue-50 border border-blue-100 px-2.5 py-0.5 rounded-full font-semibold">K230 Edge Ready</span>
+            </div>
+
+            <!-- Form Container -->
+            <div class="p-6 sm:p-7 flex-1 flex flex-col justify-between relative z-10">
+              <div>
+                <!-- Mode Switcher Tabs: Login vs Register (Liquid Glass Capsule) -->
+                <div class="pb-4 border-b border-slate-200/60">
+                  <div
+                    class="p-1 rounded-full bg-slate-200/50 border border-white/90 backdrop-blur-xl flex gap-1.5 shadow-inner">
+                    <button id="btnGatewayTabLogin" type="button"
+                      class="flex-1 py-2 rounded-full text-xs font-bold text-white bg-gradient-to-r from-blue-600 to-sky-500 shadow-sm transition-all duration-200 cursor-pointer">
+                      Đăng nhập hệ thống
+                    </button>
+                    <button id="btnGatewayTabRegister" type="button"
+                      class="flex-1 py-2 rounded-full text-xs font-semibold text-slate-600 hover:text-blue-700 hover:bg-white/70 border border-transparent transition-all duration-200 cursor-pointer">
+                      Tạo tài khoản mới
+                    </button>
+                  </div>
+                </div>
+
+                <!-- Error / Feedback Banner inside Gateway -->
+                <div id="authGatewayFeedbackBox"
+                  class="hidden mt-3.5 p-3.5 rounded-xl text-xs font-semibold border backdrop-blur-md shadow-sm"></div>
+
+                <!-- Login Form View -->
+                <form id="authGatewayLoginForm" class="mt-4 space-y-4">
+                  <div>
+                    <label for="gatewayUsernameInput"
+                      class="block text-xs font-bold text-slate-800 mb-1.5 flex items-center justify-between">
+                      <span>Tên đăng nhập (Username)</span>
+                      <span class="text-[10px] font-mono-code text-sky-700 font-semibold">admin_nitro / operator1</span>
+                    </label>
+                    <input id="gatewayUsernameInput" type="text" value="admin_nitro" autocomplete="username"
+                      placeholder="Nhập username (admin_nitro hoặc operator1)"
+                      class="w-full liquid-glass-input rounded-2xl px-4 py-3 text-sm text-slate-900 font-mono-code outline-none placeholder:text-slate-400" />
+                  </div>
+
+                  <div>
+                    <div class="flex items-center justify-between mb-1.5">
+                      <label for="gatewayPasswordInput" class="block text-xs font-bold text-slate-800">
+                        Mật khẩu xác thực (Password)
+                      </label>
+                      <button id="btnToggleGatewayPassword" type="button"
+                        class="text-[11px] text-sky-700 hover:text-sky-900 font-bold transition">
+                        Hiện / Ẩn mật khẩu
+                      </button>
+                    </div>
+                    <input id="gatewayPasswordInput" type="password" value="" autocomplete="current-password"
+                      placeholder="Nhập mật khẩu..."
+                      class="w-full liquid-glass-input rounded-2xl px-4 py-3 text-sm text-slate-900 font-mono-code outline-none placeholder:text-slate-400" />
+                  </div>
+
+                  <div class="flex items-center justify-between text-xs pt-0.5">
+                    <label for="chkRememberSession"
+                      class="inline-flex items-center gap-2 text-slate-700 cursor-pointer font-semibold">
+                      <input id="chkRememberSession" type="checkbox" checked
+                        class="rounded border-sky-300 bg-white text-sky-600 focus:ring-0 focus:ring-offset-0" />
+                      <span>Duy trì phiên làm việc</span>
+                    </label>
+                    <span class="text-emerald-700 font-mono-code text-[11px] font-bold flex items-center gap-1.5">
+                      <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                      AUTH_READY
+                    </span>
+                  </div>
+
+                  <div class="pt-2">
+                    <button id="btnGatewaySubmitLogin" type="submit"
+                      class="w-full py-3.5 px-6 rounded-2xl liquid-glass-btn font-extrabold text-sm tracking-wide shadow-lg flex items-center justify-center gap-2 cursor-pointer">
+                      <span>Mở Bàn Điều Phối Quang Học</span>
+                      <span class="text-base transition-transform group-hover:translate-x-1">→</span>
+                    </button>
+                  </div>
+                </form>
+
+                <!-- Register Form View (Hidden by default) -->
+                <form id="authGatewayRegisterForm" class="hidden mt-4 space-y-3.5">
+                  <div>
+                    <label for="regUsernameInput" class="block text-xs font-bold text-slate-800 mb-1.5">
+                      Tên tài khoản mới (tối thiểu 3 ký tự)
+                    </label>
+                    <input id="regUsernameInput" type="text" placeholder="Ví dụ: supervisor_ca1"
+                      class="w-full liquid-glass-input rounded-2xl px-4 py-2.5 text-sm text-slate-900 font-mono-code outline-none placeholder:text-slate-400" />
+                  </div>
+                  <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label for="regPasswordInput" class="block text-xs font-bold text-slate-800 mb-1.5">
+                        Mật khẩu (≥ 6 ký tự)
+                      </label>
+                      <input id="regPasswordInput" type="password" placeholder="Nhập mật khẩu..."
+                        class="w-full liquid-glass-input rounded-2xl px-4 py-2.5 text-sm text-slate-900 font-mono-code outline-none placeholder:text-slate-400" />
+                    </div>
+                    <div>
+                      <label for="regRoleSelect" class="block text-xs font-bold text-slate-800 mb-1.5">
+                        Phân quyền RBAC
+                      </label>
+                      <select id="regRoleSelect"
+                        class="w-full liquid-glass-input rounded-2xl px-3.5 py-2.5 text-xs text-slate-900 outline-none">
+                        <option value="viewer" class="bg-white text-slate-900">Viewer (Chỉ xem &amp; xuất báo cáo)
+                        </option>
+                        <option value="admin" class="bg-white text-slate-900">Admin (Cấu hình Dual Model)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="pt-2">
+                    <button id="btnGatewaySubmitRegister" type="submit"
+                      class="w-full py-3 px-6 rounded-2xl liquid-glass-btn font-extrabold text-sm tracking-wide shadow-lg flex items-center justify-center gap-2 cursor-pointer">
+                      <span>✨ Tạo tài khoản &amp; Truy cập ngay</span>
+                    </button>
+                  </div>
+                </form>
+              </div>
+
+              <!-- Card Footer Account Hint -->
+              <div
+                class="mt-5 pt-3.5 border-t border-slate-200/80 flex items-center justify-between text-[11px] text-slate-600">
+                <span>Tài khoản mẫu: <strong id="gatewayAccountListText" class="text-sky-700 font-mono-code">admin_nitro
+                    (admin), operator1 (viewer)</strong></span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+      </div>
+    </div>
+
+    <!-- Bottom Subtle Bright Footer Bar -->
+    <div
+      class="relative z-10 w-full px-6 py-2.5 bg-white/80 backdrop-blur-md border-t border-white text-[11px] text-slate-600 flex flex-wrap items-center justify-between gap-2 shrink-0">
+      <span class="font-medium">D-SMART PARK — Hệ thống Nhận diện Ô đỗ 3 Lớp &amp; Phương tiện Độc lập (CanMV K230 Mini
+        Edge Ready)</span>
+      <span class="font-mono-code text-sky-700 font-bold">dsmart.dual.review.v1 • 60 FPS</span>
+    </div>
+  </div>
+
+  <!-- Toast Notification Banner -->
+  <div id="toastContainer" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-md pointer-events-none"></div>
+
+  <!-- LIQUID GLASS APP SHELL: Left Frosted Vertical Navigation Sidebar + Right Luminous Fluid Workspace -->
+  <div class="flex h-screen w-full overflow-hidden liquid-workspace-bg">
+
+    <!-- Ambient Radiant Blue + White/Silver Liquid Refraction Orbs behind ALL workspace glass cards -->
+    <div class="workspace-liquid-orbs" aria-hidden="true">
+      <div class="ws-orb ws-orb-1"></div>
+      <div class="ws-orb ws-orb-2"></div>
+      <div class="ws-orb ws-orb-3"></div>
+      <div class="ws-orb ws-orb-4"></div>
+    </div>
+
+    <!-- LEFT VERTICAL SIDEBAR (True Translucent Liquid Glass Sidebar) -->
+    <aside id="geminiSidebar"
+      class="relative w-[288px] shrink-0 liquid-sidebar-glass flex flex-col h-screen select-none transition-all duration-200 z-30">
+
+      <!-- 1. Top Brand Header (D-SMART PARK Optical Bay Reticle Emblem + Title) -->
+      <div class="px-4 pt-3.5 pb-3 border-b border-white/80 flex items-center justify-between">
+        <div class="flex items-center gap-2.5">
+          <svg class="w-7 h-7 shrink-0 drop-shadow-sm" viewBox="0 0 40 40" fill="none">
+            <rect x="3" y="3" width="34" height="34" rx="9" fill="url(#sidebarReticleGrad)" />
+            <path d="M11 15V11H15M25 11H29V15M29 25V29H25M15 29H11V25" stroke="#ffffff" stroke-width="2.2"
+              stroke-linecap="round" stroke-linejoin="round" />
+            <circle cx="20" cy="20" r="3.5" fill="#bae6fd" />
+            <defs>
+              <linearGradient id="sidebarReticleGrad" x1="3" y1="3" x2="37" y2="37" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#38bdf8" />
+                <stop offset="100%" stop-color="#1d4ed8" />
+              </linearGradient>
+            </defs>
+          </svg>
+          <div>
+            <span class="text-[16px] font-extrabold tracking-tight text-slate-900">D-SMART</span> <span
+              class="text-[16px] font-extrabold tracking-tight text-blue-600">PARK</span>
+            <span class="block text-[10px] font-mono-code text-slate-500 -mt-0.5">LIQUID GLASS • K230 EDGE</span>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-1">
+          <button id="btnOpenUavHub" type="button" aria-label="Mở Bảng Kết nối Camera UAV & K230"
+            title="Mở / Thu gọn Bảng Kết nối Camera UAV & USB"
+            class="p-1.5 rounded-full text-slate-600 hover:bg-white/80 hover:text-blue-600 border border-transparent hover:border-white transition">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round"
+                d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
+            </svg>
+          </button>
+          <button id="btnCollapseSidebar" type="button" aria-label="Thu gọn thanh điều hướng bên trái"
+            title="Thu gọn thanh bên"
+            class="p-1.5 rounded-full text-slate-600 hover:bg-white/80 hover:text-blue-600 border border-transparent hover:border-white transition">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <rect x="3" y="4" width="18" height="16" rx="2" stroke-linecap="round" stroke-linejoin="round" />
+              <line x1="9" y1="4" x2="9" y2="20" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- 2. Scrollable Vertical Menu Items (Liquid Glass Capsules) -->
+      <div class="flex-1 overflow-y-auto custom-scrollbar px-3 py-2.5 flex flex-col gap-3.5">
+
+        <!-- Group A: Primary Navigation Views -->
+        <nav class="flex flex-col gap-1" aria-label="Điều hướng chính">
+          <div class="gemini-section-title">Điều hướng Trạm</div>
+          <button id="tabBtn_dashboard" type="button" class="gemini-nav-item active">
+            <span class="flex items-center gap-3">
+              <svg class="w-4 h-4 text-blue-600 shrink-0" fill="none" stroke="currentColor" stroke-width="2"
+                viewBox="0 0 24 24">
+                <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                <rect x="14" y="3" width="7" height="7" rx="1.5" />
+                <rect x="14" y="14" width="7" height="7" rx="1.5" />
+                <rect x="3" y="14" width="7" height="7" rx="1.5" />
+              </svg>
+              <span>Bàn Giám sát Live</span>
+            </span>
+            <span class="gemini-dot-active"></span>
+          </button>
+
+          <button id="tabBtn_ardupilot" type="button" class="gemini-nav-item">
+            <span class="flex items-center gap-3 min-w-0">
+              <svg class="w-4 h-4 text-slate-500 shrink-0" fill="none" stroke="currentColor" stroke-width="1.8"
+                viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round"
+                  d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
+              </svg>
+              <span class="truncate">Điều khiển UAV (ArduPilot)</span>
+            </span>
+            <span id="apSidebarBadge"
+              class="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-600 font-mono-code text-[10px] font-bold shrink-0">OFF</span>
+          </button>
+
+          <button id="tabBtn_config" type="button" class="gemini-nav-item">
+            <span class="flex items-center gap-3">
+              <svg class="w-4 h-4 text-slate-500 shrink-0" fill="none" stroke="currentColor" stroke-width="1.8"
+                viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round"
+                  d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4" />
+              </svg>
+              <span>Cấu hình Model &amp; Bảo mật</span>
+            </span>
+          </button>
+
+          <button id="tabBtn_history" type="button" class="gemini-nav-item">
+            <span class="flex items-center gap-3">
+              <svg class="w-4 h-4 text-slate-500 shrink-0" fill="none" stroke="currentColor" stroke-width="1.8"
+                viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="9" />
+                <path stroke-linecap="round" stroke-linejoin="round" d="M12 7v5l3 3" />
+              </svg>
+              <span>Lịch sử &amp; Báo cáo</span>
+            </span>
+            <span id="historyCountBadge"
+              class="px-2 py-0.5 rounded-full bg-white/80 border border-white text-blue-700 font-mono-code text-[11px] font-bold shadow-sm">0</span>
+          </button>
+
+          <button id="tabBtn_architecture" type="button" class="gemini-nav-item">
+            <span class="flex items-center gap-3">
+              <svg class="w-4 h-4 text-slate-500 shrink-0" fill="none" stroke="currentColor" stroke-width="1.8"
+                viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round"
+                  d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
+              </svg>
+              <span>Kiến trúc &amp; Kiểm định</span>
+            </span>
+          </button>
+        </nav>
+
+        <!-- Group B: Nguồn Media Cục bộ -->
+        <div id="videoPlayerControlBar" class="flex flex-col gap-1">
+          <div class="gemini-section-title">Nạp Dữ liệu Cục bộ</div>
+          <div class="grid grid-cols-2 gap-1.5 px-1">
+            <label
+              class="px-2.5 py-2 rounded-2xl liquid-pill-soft text-xs font-bold text-blue-700 flex items-center justify-center gap-1.5 cursor-pointer"
+              title="Tải video bãi đỗ xe (.apv, .mp4, .avi, .webm)">
+              <span>🎬 Tải Video</span>
+              <input id="localVideoFileInput" type="file"
+                accept="video/*,.apv,.mp4,.avi,.mov,.mkv,.webm,.ts,.mts,.m2ts,.flv,.m4v,.264,.h264,.hevc"
+                class="hidden" />
+            </label>
+            <label
+              class="px-2.5 py-2 rounded-2xl liquid-pill-soft text-xs font-bold text-sky-700 flex items-center justify-center gap-1.5 cursor-pointer"
+              title="Tải ảnh chụp bãi đỗ xe (.jpg, .png)">
+              <span>🖼️ Tải Ảnh</span>
+              <input id="localFrameFileInput" type="file" accept="image/*" class="hidden" />
+            </label>
+          </div>
+          <button id="btnCloseUploadedVideo" type="button"
+            class="hidden gemini-nav-item text-rose-700 bg-rose-50/80 border-rose-200 mt-0.5">
+            <span class="flex items-center gap-2.5 text-rose-700 font-semibold">
+              <span>✕ Đóng nguồn phát hiện tại</span>
+            </span>
+          </button>
+        </div>
+
+        <!-- Group C: Điều khiển AI & Lớp phủ -->
+        <div class="flex flex-col gap-1">
+          <div class="gemini-section-title">AI &amp; Lớp phủ Quang học</div>
+
+          <button id="btnToggleAiMaster" type="button" title="Bật / Tắt toàn bộ AI Nhận diện (Phím tắt: A)"
+            class="gemini-nav-item active">
+            <span class="truncate">AI Nhận diện: ĐANG BẬT</span>
+            <span class="gemini-dot-active"></span>
+          </button>
+
+          <button id="slotModeHeaderBadge" type="button" title="Nhấn để chuyển đổi giữa YOLO 3 lớp và Hình học"
+            class="gemini-nav-item">
+            <span class="truncate">Ô đỗ: YOLO 3 lớp (corner/line)</span>
+            <span class="gemini-dot-active"></span>
+          </button>
+
+          <label class="gemini-nav-item" title="Tự động ngắt vẽ Box khi Camera không quay bãi đỗ xe">
+            <span class="truncate">Auto-AI Chống Nhầm cảnh</span>
+            <input id="chkAutoAiSceneGuard" type="checkbox" checked
+              class="rounded w-4 h-4 text-blue-600 border-slate-300 focus:ring-0" />
+          </label>
+
+          <!-- Compact 2x2 Grid for Overlay Layer Toggles -->
+          <div class="grid grid-cols-2 gap-1.5 px-1 pt-0.5">
+            <label
+              class="px-2.5 py-1.5 rounded-2xl liquid-pill-soft flex items-center justify-between text-[11px] font-semibold text-slate-700 cursor-pointer">
+              <span>BBox Xe</span>
+              <input id="chkShowCars" type="checkbox" checked
+                class="rounded w-3.5 h-3.5 text-blue-600 border-slate-300 focus:ring-0" />
+            </label>
+            <label
+              class="px-2.5 py-1.5 rounded-2xl liquid-pill-soft flex items-center justify-between text-[11px] font-semibold text-slate-700 cursor-pointer">
+              <span>Đa giác Ô</span>
+              <input id="chkShowSlots" type="checkbox" checked
+                class="rounded w-3.5 h-3.5 text-blue-600 border-slate-300 focus:ring-0" />
+            </label>
+            <label
+              class="px-2.5 py-1.5 rounded-2xl liquid-pill-soft flex items-center justify-between text-[11px] font-semibold text-slate-700 cursor-pointer">
+              <span>Tâm xe</span>
+              <input id="chkShowLinks" type="checkbox" checked
+                class="rounded w-3.5 h-3.5 text-blue-600 border-slate-300 focus:ring-0" />
+            </label>
+            <label
+              class="px-2.5 py-1.5 rounded-2xl liquid-pill-soft flex items-center justify-between text-[11px] font-semibold text-slate-700 cursor-pointer">
+              <span>OSD UAV</span>
+              <input id="chkShowUavOsd" type="checkbox"
+                class="rounded w-3.5 h-3.5 text-blue-600 border-slate-300 focus:ring-0" />
+            </label>
+          </div>
+        </div>
+
+        <!-- Group D: Điều khiển Phát & Xuất dữ liệu -->
+        <div class="flex flex-col gap-1.5">
+          <div class="gemini-section-title">Luồng Phát &amp; Xuất Báo cáo</div>
+
+          <div class="grid grid-cols-2 gap-1.5 px-1">
+            <button id="btnVideoPlayPause" type="button"
+              class="px-2.5 py-1.5 rounded-full liquid-glass-btn font-bold text-xs truncate cursor-pointer">
+              ▶ Phát luồng
+            </button>
+            <button id="btnStopStream" type="button"
+              class="px-2.5 py-1.5 rounded-full liquid-pill-soft text-slate-700 hover:text-rose-600 font-semibold text-xs truncate cursor-pointer">
+              ⏹ Dừng luồng
+            </button>
+          </div>
+
+          <div class="px-1 grid grid-cols-2 gap-1.5">
+            <button id="btnVideoStepPrev" type="button"
+              class="py-1 rounded-full liquid-pill-soft text-slate-700 font-mono-code text-[11px] text-center cursor-pointer">
+              ⏮ -1 Frame
+            </button>
+            <button id="btnVideoStepNext" type="button"
+              class="py-1 rounded-full liquid-pill-soft text-slate-700 font-mono-code text-[11px] text-center cursor-pointer">
+              +1 Frame ⏭
+            </button>
+          </div>
+
+          <div
+            class="px-2.5 py-1.5 rounded-2xl liquid-sub-glass flex items-center justify-between text-xs text-slate-700 mx-1">
+            <span class="text-[11px] font-semibold">FPS / Tốc độ</span>
+            <div class="flex items-center gap-1">
+              <select id="targetFpsSelect" aria-label="FPS mục tiêu"
+                class="bg-white/85 text-blue-800 font-bold rounded-lg px-1.5 py-0.5 border border-white font-mono-code text-[11px] shadow-sm">
+                <option value="15">15 FPS</option>
+                <option value="24">24 FPS</option>
+                <option value="30">30 FPS</option>
+                <option value="60" selected>60 FPS</option>
+              </select>
+              <select id="videoPlaybackSpeedSelect" aria-label="Tốc độ phát video"
+                class="bg-white/85 text-slate-800 font-semibold rounded-lg px-1.5 py-0.5 border border-white font-mono-code text-[11px] shadow-sm">
+                <option value="0.25">0.25x</option>
+                <option value="0.5">0.5x</option>
+                <option value="1" selected>1.0x</option>
+                <option value="1.5">1.5x</option>
+                <option value="2">2.0x</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="hidden">
+            <input id="chkFpsTurboBoost" type="checkbox" checked />
+            <button id="btnModeLive" type="button">Live</button>
+            <button id="btnModeOffline" type="button">Offline</button>
+          </div>
+
+          <!-- Compact 2x2 Export & Snapshot Grid -->
+          <div class="grid grid-cols-2 gap-1.5 px-1 pt-0.5">
+            <button id="btnSaveToHistory" type="button"
+              class="px-2.5 py-1.5 rounded-2xl liquid-pill-soft text-[11px] font-semibold text-slate-700 hover:text-blue-700 truncate cursor-pointer">
+              📌 Lưu Snapshot
+            </button>
+            <button id="btnExportCsv" type="button"
+              class="px-2.5 py-1.5 rounded-2xl liquid-pill-soft text-[11px] font-semibold text-slate-700 hover:text-blue-700 truncate cursor-pointer">
+              📊 Xuất CSV
+            </button>
+            <button id="btnExportJson" type="button"
+              class="px-2.5 py-1.5 rounded-2xl liquid-pill-soft text-[11px] font-semibold text-slate-700 hover:text-blue-700 truncate cursor-pointer">
+              📄 Xuất JSON
+            </button>
+            <button id="btnExportJpeg" type="button"
+              class="px-2.5 py-1.5 rounded-2xl liquid-pill-soft text-[11px] font-semibold text-slate-700 hover:text-blue-700 truncate cursor-pointer">
+              📸 Xuất Ảnh .JPG
+            </button>
+          </div>
+        </div>
+
+      </div>
+
+      <!-- 3. Bottom Sticky User Profile Footer (Frosted Blue/White Liquid Glass) -->
+      <div id="userStatusChip"
+        class="p-3 border-t border-white/85 flex items-center justify-between gap-2 bg-white/45 backdrop-blur-xl">
+        <div class="flex items-center gap-3 min-w-0">
+          <div
+            class="relative w-9 h-9 rounded-full bg-gradient-to-br from-sky-400 to-blue-600 text-white font-bold text-sm flex items-center justify-center shrink-0 shadow-md border border-white/70">
+            <span>A</span>
+            <span id="userOnlineDot"
+              class="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-white"></span>
+          </div>
+          <div class="min-w-0">
+            <div id="userDisplayName" class="text-sm font-bold text-slate-900 truncate">admin_nitro</div>
+            <div class="flex items-center gap-1.5">
+              <span class="text-xs text-slate-500 font-medium">Pro</span>
+              <span id="userRoleBadge" class="text-[10px] font-mono-code uppercase font-bold text-blue-700">ADMIN</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-0.5 shrink-0">
+          <button id="btnOpenLoginModal" type="button" aria-label="Đổi tài khoản hoặc cài đặt phiên"
+            title="Đổi tài khoản / Cài đặt phiên"
+            class="p-2 rounded-full text-slate-600 hover:bg-white/85 hover:text-blue-600 transition cursor-pointer">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round"
+                d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
+          </button>
+          <button id="btnLockScreenGateway" type="button" aria-label="Khóa màn hình và mở Cổng Đăng nhập"
+            title="Mở Cổng Đăng nhập"
+            class="p-2 rounded-full text-slate-600 hover:bg-white/85 hover:text-blue-600 transition cursor-pointer">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+              <rect x="5" y="11" width="14" height="10" rx="2" />
+              <path stroke-linecap="round" stroke-linejoin="round" d="M8 11V7a4 4 0 118 0v4" />
+            </svg>
+          </button>
+          <button id="btnLogoutAction" type="button" aria-label="Đăng xuất phiên làm việc" title="Đăng xuất phiên"
+            class="p-2 rounded-full text-rose-500 hover:bg-rose-50/90 hover:text-rose-700 transition cursor-pointer">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round"
+                d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+    </aside>
+
+    <!-- RIGHT MAIN WORKSPACE SCROLL CONTAINER -->
+    <div class="relative z-10 flex-1 flex flex-col h-screen overflow-y-auto custom-scrollbar">
+
+      <!-- Mobile Sidebar Toggle (Bright Liquid Glass Floating Button) -->
+      <button id="btnExpandSidebarFloating" type="button" aria-label="Mở thanh điều hướng bên trái"
+        title="Hiện thanh điều hướng bên trái"
+        class="hidden fixed top-3 left-3 z-30 p-2 rounded-xl bg-white/90 hover:bg-white text-sky-800 border border-sky-300 shadow-lg backdrop-blur-md cursor-pointer transition">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <line x1="4" y1="6" x2="20" y2="6" />
+          <line x1="4" y1="12" x2="20" y2="12" />
+          <line x1="4" y1="18" x2="20" y2="18" />
+        </svg>
+      </button>
+
+      <!-- Hidden Telemetry Anchor Elements (Đã xóa thanh tiêu đề hiển thị theo yêu cầu để giao diện gọn gàng; giữ lại các node DOM ẩn để telemetry JavaScript hoạt động an toàn tuyệt đối) -->
+      <div id="dsmartStationHeader" class="hidden" style="display:none !important;" aria-hidden="true">
+        <button id="btnExpandSidebarMobile" type="button" class="hidden"></button>
+        <span id="viewportStatusBadge"></span>
+        <span id="fpsLiveBadge"></span>
+        <div class="hidden">
+          <button type="button" data-quick-tab="dashboard" class="quick-header-tab hidden"></button>
+          <button type="button" data-quick-tab="ardupilot" class="quick-header-tab hidden"></button>
+          <button type="button" data-quick-tab="config" class="quick-header-tab hidden"></button>
+          <button type="button" data-quick-tab="history" class="quick-header-tab hidden"></button>
+          <button type="button" data-quick-tab="architecture" class="quick-header-tab hidden"></button>
+          <button id="btnToggleStationDrawer" type="button" class="hidden"><span id="txtToggleStationDrawer"></span><svg
+              id="iconToggleStationDrawer"></svg></button>
+          <button id="btnCollapseEntireHeader" type="button" class="hidden"></button>
+        </div>
+        <div id="stationHeaderDrawer" class="hidden">
+          <span id="activeMediaModeBadge"></span>
+          <span id="autoAiSceneStatusBadge"></span>
+          <span id="uploadedVideoFileName"></span>
+          <span id="viewportStreamMeta"></span>
+          <span id="sanitizedSourcePill"></span>
+        </div>
+      </div>
+      <div id="floatingHeaderRestoreBtn" class="hidden" style="display:none !important;" aria-hidden="true">
+        <button type="button" id="btnRestoreEntireHeader" class="hidden"></button>
+      </div>
+
+      <!-- Main Content Container -->
+      <main class="flex-1 max-w-[1440px] w-full mx-auto px-4 lg:px-6 py-4 flex flex-col gap-4">
+
+        <!-- Logged Out Warning Banner (Hidden when authenticated) -->
+        <div id="loggedOutBanner"
+          class="hidden glass-card rounded-2xl p-4 border-rose-300 bg-rose-50 flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-3">
+            <span
+              class="px-2.5 py-1 rounded-lg bg-rose-100 text-rose-700 font-mono-code text-xs font-bold">SESSION_TERMINATED</span>
+            <p class="text-xs sm:text-sm text-rose-800">
+              Phiên làm việc đã đăng xuất. Toàn bộ Worker phát luồng, bộ đếm thời gian và hàng đợi <code
+                class="font-mono-code">maxsize=1</code> đã được dừng và giải phóng an toàn.
+            </p>
+          </div>
+          <button id="btnReloginBanner" type="button"
+            class="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs transition">
+            Đăng nhập lại ngay
+          </button>
+        </div>
+
+        <!-- =========================================================
+             TAB 1: DASHBOARD GIÁM SÁT & REVIEW (LIVE / OFFLINE)
+             ========================================================= -->
+        <section id="tabPanel_dashboard" class="flex flex-col gap-3.5">
+
+          <!-- Top Row: 4 Clean Operational KPI Cards (Zero redundant colored top strips) -->
+          <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <!-- KPI 1: Visible Parking Slots -->
+            <div class="glass-card kpi-card rounded-2xl p-3.5 flex flex-col justify-between">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs text-slate-600 font-semibold">Tổng Ô Đỗ (Slots)</span>
+                <span id="cardSlotBranchBadge"
+                  class="px-2 py-0.5 text-[10px] font-mono-code rounded-full bg-sky-50 text-sky-700 border border-sky-200">
+                  mode: yolo
+                </span>
+              </div>
+              <div class="mt-2 flex items-baseline justify-between gap-2">
+                <span id="kpiVisibleSlotsCount"
+                  class="font-display text-2xl sm:text-3xl font-bold text-slate-900 tabular-nums">0</span>
+                <span id="kpiVisibleSlotsSub" class="text-[11px] text-slate-500 font-medium">YOLO 3 Lớp</span>
+              </div>
+            </div>
+
+            <!-- KPI 2: Free Confirmed -->
+            <div class="glass-card kpi-card rounded-2xl p-3.5 flex flex-col justify-between">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs text-slate-600 font-semibold">Ô Trống Sẵn Sàng</span>
+                <span id="badgeFreeMode"
+                  class="px-2 py-0.5 text-[10px] font-mono-code rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
+                  ✓ Trống
+                </span>
+              </div>
+              <div class="mt-2 flex items-baseline justify-between gap-2">
+                <span id="kpiFreeConfirmed"
+                  class="font-display text-2xl sm:text-3xl font-bold text-emerald-600 tabular-nums">0</span>
+                <span id="kpiFreeSub" class="text-[11px] text-emerald-700 font-mono-code truncate">0 ô trống</span>
+              </div>
+            </div>
+
+            <!-- KPI 3: Occupied Confirmed -->
+            <div class="glass-card kpi-card rounded-2xl p-3.5 flex flex-col justify-between">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs text-slate-600 font-semibold">Ô Đã Có Xe Đỗ</span>
+                <span id="badgeOccupiedMode"
+                  class="px-2 py-0.5 text-[10px] font-mono-code rounded-full bg-rose-50 text-rose-700 border border-rose-200 font-semibold">
+                  🚗 Có xe
+                </span>
+              </div>
+              <div class="mt-2 flex items-baseline justify-between gap-2">
+                <span id="kpiOccupiedConfirmed"
+                  class="font-display text-2xl sm:text-3xl font-bold text-rose-600 tabular-nums">0</span>
+                <span id="kpiOccupiedSub" class="text-[11px] text-slate-500 font-mono-code truncate">0 ô có xe</span>
+              </div>
+            </div>
+
+            <!-- KPI 4: Vehicles Detected + Inline Overlap/Ambiguous Sub-Pills -->
+            <div class="glass-card kpi-card rounded-2xl p-3.5 flex flex-col justify-between">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs text-slate-600 font-semibold">Phương Tiện (YOLO Car)</span>
+                <span id="cardCarBranchBadge"
+                  class="px-2 py-0.5 text-[10px] font-mono-code rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  cars: ok
+                </span>
+              </div>
+              <div class="mt-2 flex items-baseline justify-between gap-2">
+                <span id="kpiVehiclesCount"
+                  class="font-display text-2xl sm:text-3xl font-bold text-slate-900 tabular-nums">0</span>
+                <div class="flex items-center gap-1.5 text-[10px] font-mono-code">
+                  <span id="kpiVehiclesSub" class="hidden">conf ≥ 0.35</span>
+                  <span class="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-200/70" title="Số ô có giao cắt với xe">Khớp:
+                    <strong id="kpiCandidateOverlaps">0</strong></span>
+                  <span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200/70"
+                    title="Số ô cần kiểm tra góc nghiêng">KT: <strong id="kpiAmbiguousCount">0</strong></span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Card 1: D-SMART PARK Quick Station Bar + Interactive Dual Detection Canvas + Pin-P Slot Map Strip -->
+          <div class="glass-card rounded-3xl p-4 flex flex-col gap-3">
+            <!-- D-SMART PARK Top Quick Source & Station Selector Bar -->
+            <div class="flex flex-wrap items-center justify-between gap-2.5 liquid-sub-glass p-2 rounded-full">
+              <div class="flex items-center gap-2 flex-1 min-w-[220px] px-2.5 py-1">
+                <span
+                  class="w-5 h-5 rounded-full bg-gradient-to-br from-sky-400 to-blue-600 text-white font-extrabold text-[11px] flex items-center justify-center shrink-0 shadow-sm">P</span>
+                <span class="text-xs font-extrabold text-slate-900 truncate">Trạm Quang Học FPV &amp; CanMV K230
+                  Mini</span>
+                <span
+                  class="hidden sm:inline-block px-2 py-0.5 rounded-full bg-blue-100/80 text-blue-700 font-mono-code text-[10px] font-bold">24/7
+                  LIVE</span>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button id="btnQuickToggleK230Stream" type="button"
+                  title="Bật/Tắt luồng truyền hình ảnh MJPEG từ CanMV K230 Mini"
+                  class="px-3 py-1.5 rounded-full bg-sky-600 text-white text-[11px] font-bold shadow-sm border border-sky-400/60 transition cursor-pointer">
+                  ⚡ Stream K230: BẬT
+                </button>
+                <button id="btnQuickToggleK230Tel" type="button"
+                  title="Bật/Tắt luồng truyền dữ liệu số (Xe & Ô trống) từ KPU K230 Mini"
+                  class="px-3 py-1.5 rounded-full bg-indigo-600 text-white text-[11px] font-bold shadow-sm border border-indigo-400/60 transition cursor-pointer">
+                  🧠 Dữ liệu số: BẬT
+                </button>
+                <button type="button" onclick="document.getElementById('btnUavPresetK230Hybrid').click()"
+                  class="px-3.5 py-1.5 rounded-full dsmart-primary-btn text-[11px] font-bold cursor-pointer">
+                  📡 Kết nối K230
+                </button>
+                <button type="button" onclick="connectUsbUavCamera(true)"
+                  class="px-3.5 py-1.5 rounded-full bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold shadow-sm transition cursor-pointer">
+                  📷 Mở Cam USB
+                </button>
+                <label
+                  class="px-3.5 py-1.5 rounded-full liquid-pill-soft text-blue-700 text-[11px] font-bold cursor-pointer">
+                  📂 Tải Video (.apv/.mp4)
+                  <input type="file" accept="video/*,.apv,.mp4,.avi,.mov,.mkv,.webm" class="hidden"
+                    onchange="if(this.files&&this.files[0]){handleVideoFileUpload(this.files[0]);this.value='';}" />
+                </label>
+              </div>
+            </div>
+
+            <!-- Interactive Pin-P Parking Slot Map Strip (D-SMART PARK Live Bay Telemetry Chips) -->
+            <div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-2xl liquid-sub-glass">
+              <span class="text-[11px] font-extrabold text-slate-700 uppercase tracking-wide flex items-center gap-1.5">
+                <span>🎯</span> Sơ đồ Ô đỗ Thời gian thực:
+              </span>
+              <div id="dsmartBayMapStrip" class="flex flex-wrap items-center gap-1.5">
+                <span class="text-xs text-slate-500 font-mono-code">Chưa có ô đỗ — Hãy tải Video/Ảnh hoặc mở
+                  Camera</span>
+              </div>
+            </div>
+
+            <div id="canvasDropZone"
+              class="relative rounded-2xl overflow-hidden bg-slate-50 border border-slate-200 flex items-center justify-center min-h-[340px]">
+              <!-- In-Viewport Media Decoders -->
+              <video id="uploadedVideoElement" muted playsinline preload="auto"
+                style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain;opacity:0.005;pointer-events:none;z-index:0;"></video>
+              <video id="uavLiveVideoElement" muted playsinline autoplay
+                style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain;opacity:0.005;pointer-events:none;z-index:0;"></video>
+              <img id="externalMjpegStreamElement" crossorigin="anonymous" alt="External Camera Stream"
+                style="position:absolute;left:0;top:0;width:640px;height:360px;opacity:0.004;pointer-events:none;z-index:0;" />
+              <canvas id="dualViewportCanvas" width="1280" height="720"
+                class="relative z-10 w-full h-auto max-h-[580px] object-contain block cursor-crosshair"></canvas>
+            </div>
+
+            <!-- Slim Video Timeline Scrubber & Inspector Bar below Canvas -->
+            <div
+              class="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2 rounded-2xl liquid-sub-glass text-xs">
+              <div class="flex items-center gap-2 flex-1 min-w-[220px]">
+                <span class="text-[11px] text-slate-600 font-semibold shrink-0">Tiến trình:</span>
+                <span id="videoTimeDisplay" class="font-mono-code text-[11px] text-blue-700 font-bold shrink-0">00:00.0
+                  / 00:00.0</span>
+                <input id="videoTimelineScrubber" aria-label="Thanh tua tiến trình video" type="range" min="0"
+                  max="1000" step="1" value="0" class="w-full accent-blue-600 cursor-pointer" />
+              </div>
+              <div id="canvasHoverInspectorBar" class="flex items-center gap-2 text-xs">
+                <span
+                  class="px-2 py-0.5 rounded-full bg-blue-100/90 text-blue-700 font-mono-code text-[10px] font-bold">INSPECTOR</span>
+                <span id="canvasInspectorText" class="text-slate-700 text-[11px]">
+                  Di chuột hoặc nhấp vào <strong class="text-blue-700">Đa giác Ô đỗ</strong> / <strong
+                    class="text-sky-700">BBox Xe</strong> trên ảnh để khóa tiêu điểm.
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Card 2: External UAV Camera & USB Camera Connection Hub (Collapsed by default to keep workspace clean) -->
+          <div id="uavConnectionPanel" class="flex glass-card px-4 py-3 rounded-2xl flex-col gap-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse-subtle"></span>
+                <h3 class="text-xs sm:text-sm font-bold text-slate-900">
+                  Trung tâm Kết nối Camera UAV, USB Rời &amp; CanMV K230 Mini (UVC • RTSP • HTTP MJPEG)
+                </h3>
+              </div>
+              <div class="flex items-center gap-2 flex-wrap">
+                <span id="uavConnectionStateBadge"
+                  class="px-2.5 py-0.5 rounded-full text-[11px] font-mono-code font-semibold bg-white/80 text-slate-700 border border-slate-300">
+                  CAM UAV / USB: STANDBY
+                </span>
+                <button id="btnDisconnectUavStream" type="button"
+                  class="px-2.5 py-1 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-semibold transition">
+                  ⏹ Ngắt kết nối
+                </button>
+                <button id="btnToggleUavPanel" type="button"
+                  class="inline-flex items-center gap-1 px-3 py-1 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-800 text-[11px] font-bold transition cursor-pointer border border-sky-200 shadow-sm"
+                  title="Thu gọn / Mở rộng bảng kết nối UAV">
+                  <span id="txtToggleUavPanel">Mở cấu hình Camera</span>
+                  <svg id="iconToggleUavPanel" class="w-3.5 h-3.5 transition-transform duration-200"
+                    style="transform: rotate(180deg);" fill="none" stroke="currentColor" stroke-width="2"
+                    viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M5 15l7-7 7 7" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <div id="uavPanelBody"
+              class="hidden grid grid-cols-1 md:grid-cols-2 gap-3 text-xs pt-2 border-t border-slate-200/70 transition-all duration-300">
+              <!-- Method 1: Discrete USB Camera / Webcam / HDMI Capture Card / USB 5.8GHz VRX -->
+              <div
+                class="bg-white/65 p-3.5 rounded-2xl border border-white/90 flex flex-col justify-between gap-2.5 shadow-sm">
+                <div class="font-bold text-emerald-700 flex items-center justify-between">
+                  <span>1. Camera USB Rời / Đầu thu UAV 5.8GHz UVC</span>
+                  <span
+                    class="text-[10px] font-mono-code text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">WebRTC
+                    / MJPG</span>
+                </div>
+                <div class="flex flex-col sm:flex-row gap-2">
+                  <select id="uavUsbDeviceSelect"
+                    class="flex-1 bg-white border border-slate-300 rounded-xl px-2.5 py-1.5 text-xs text-slate-800 font-medium">
+                    <option value="k230_stream_and_telemetry" selected>⚡ CanMV K230 Mini — Luồng Kép (Stream Video + Dữ
+                      liệu số KPU — Nhẹ Web)</option>
+                    <option value="k230_auto">📡 CanMV K230 Mini / Cam USB Rời (Tự động ưu tiên K230 60FPS)</option>
+                    <option value="k230_edge_telemetry">🧠 CanMV K230 Mini — Chỉ nhận Dữ liệu số JSON (Không truyền ảnh)
+                    </option>
+                    <option value="usb://1">🔌 CanMV K230 Mini / Cam Rời #1 (Qua Server MJPG 60FPS)</option>
+                    <option value="usb://0">🔌 Camera USB #0 (Qua Server DirectShow MJPG 60FPS)</option>
+                    <option value="default">Camera WebRTC Trình duyệt Mặc định</option>
+                  </select>
+                  <select id="extCamResolutionSelect" aria-label="Độ phân giải Camera rời"
+                    class="bg-white border border-slate-300 rounded-xl px-2 py-1.5 text-[11px] text-sky-800 font-mono-code">
+                    <option value="1280x720" selected>HD 1280x720</option>
+                    <option value="640x360">Fast 640x360</option>
+                    <option value="1920x1080">FHD 1920x1080</option>
+                  </select>
+                  <select id="extCamTransformSelect" aria-label="Xoay hoặc lật hình Camera rời"
+                    class="bg-white border border-slate-300 rounded-xl px-2 py-1.5 text-[11px] text-amber-800 font-mono-code">
+                    <option value="none" selected>0°</option>
+                    <option value="mirror">Mirror</option>
+                    <option value="rot180">180°</option>
+                  </select>
+                </div>
+                <div class="flex items-center gap-2">
+                  <button id="btnScanUavUsbDevices" type="button"
+                    class="px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-semibold transition">
+                    🔄 Quét cổng USB
+                  </button>
+                  <button id="btnConnectUavUsb" type="button"
+                    class="flex-1 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition shadow-sm">
+                    📡 Mở Camera USB / UAV
+                  </button>
+                </div>
+              </div>
+
+              <!-- Method 2: Network UAV Camera / RTSP / UDP MAVLink / HTTP-MJPEG -->
+              <div
+                class="bg-white/65 p-3.5 rounded-2xl border border-white/90 flex flex-col justify-between gap-2.5 shadow-sm">
+                <div class="font-bold text-sky-700 flex items-center justify-between flex-wrap gap-1">
+                  <span>2. Luồng Camera Không dây (RTSP / HTTP MJPEG / K230)</span>
+                  <span id="uavSanitizedPreview"
+                    class="text-[10px] font-mono-code text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
+                    rtsp://***:***@192.168.1.108:554/uav/fpv_main
+                  </span>
+                </div>
+                <div class="flex flex-col sm:flex-row gap-2">
+                  <input id="uavRtspUrlInput" type="text"
+                    value="rtsp://uav_pilot:fpv5inch@192.168.1.108:554/uav/fpv_main"
+                    placeholder="Nhập rtsp://, http://IP:8080/video, usb://0..."
+                    class="flex-1 bg-white border border-slate-300 rounded-xl px-2.5 py-1.5 text-slate-900 font-mono-code text-xs" />
+                  <button id="btnConnectUavRtsp" type="button"
+                    class="px-4 py-1.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs transition shrink-0 shadow-sm">
+                    🔗 Kết nối Luồng
+                  </button>
+                </div>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <button id="btnUavPresetK230Hybrid" type="button"
+                      class="px-2.5 py-0.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-[10px] font-mono-code font-bold shadow-sm">
+                      ⚡+🧠 K230 Stream + Số
+                    </button>
+                    <button id="btnUavPresetK230Edge" type="button"
+                      class="px-2.5 py-0.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-mono-code font-bold shadow-sm">
+                      🧠 K230 Edge JSON
+                    </button>
+                    <button id="btnUavPresetK230" type="button"
+                      class="px-2.5 py-0.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-mono-code font-bold shadow-sm">
+                      ⚡ K230 MJPEG :8080
+                    </button>
+                    <button id="btnUavPresetK230Rtsp" type="button"
+                      class="px-2.5 py-0.5 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-800 text-[10px] font-mono-code font-semibold border border-sky-300">
+                      ⚡ K230 RTSP :8554
+                    </button>
+                    <button id="btnUavPresetRtsp" type="button"
+                      class="px-2 py-0.5 rounded-lg bg-white hover:bg-slate-100 text-sky-700 text-[10px] font-mono-code border border-slate-300">
+                      RTSP UAV
+                    </button>
+                    <button id="btnUavPresetHttp" type="button"
+                      class="px-2 py-0.5 rounded-lg bg-white hover:bg-slate-100 text-emerald-700 text-[10px] font-mono-code border border-slate-300">
+                      HTTP MJPEG
+                    </button>
+                  </div>
+                  <span id="uavTelemetrySummaryText" class="text-[11px] font-mono-code text-slate-600">
+                    FPS: 0.0 • ALT: 14.5m • PITCH: -26°
+                  </span>
+                </div>
+                <div id="k230ControlPanel" class="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-xl border border-sky-200 bg-sky-50/80 px-3 py-2">
+                  <span class="text-[11px] font-bold text-sky-800">🎛 Điều khiển K230:</span>
+                  <label class="flex items-center gap-1.5 text-[11px] font-mono-code text-slate-800 cursor-pointer select-none">
+                    <input id="k230ToggleStream" type="checkbox" checked class="accent-sky-600 w-3.5 h-3.5" />
+                    ⚡ Luồng hình ảnh (Stream)
+                  </label>
+                  <label class="flex items-center gap-1.5 text-[11px] font-mono-code text-slate-800 cursor-pointer select-none">
+                    <input id="k230ToggleTelemetry" type="checkbox" checked class="accent-indigo-600 w-3.5 h-3.5" />
+                    🧠 Dữ liệu số (Xe + Ô trống)
+                  </label>
+                  <span id="k230ControlStatus" class="text-[10px] font-mono-code text-slate-600">⚡+🧠 Cả 2 kênh đang chạy</span>
+                </div>              </div>
+            </div>
+          </div>
+
+          <!-- Card 3: Slot Inspection Table Card -->
+          <div class="glass-card rounded-3xl p-4 flex flex-col gap-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 class="text-sm font-bold text-slate-900">Bảng Kiểm Duyệt Từng Ô Đỗ (Slot Review Inspector)</h2>
+                <p class="text-xs text-slate-600">
+                  Tự động xác nhận Có xe / Trống theo độ giao cắt hình học (0 chồng chéo) hoặc duyệt tay trực tiếp.
+                </p>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button id="btnToggleAutoConfirmOccupancy" type="button"
+                  title="Bật / Tắt tự động xác nhận ô Có xe & ô Trống dựa trên giao cắt hình học (IoU + Tâm xe)"
+                  class="px-2.5 py-1 rounded-xl bg-emerald-100 hover:bg-emerald-200 text-emerald-800 border border-emerald-300 text-xs font-semibold transition">
+                  ✅ Tự động Xác nhận Có xe / Trống: ĐANG BẬT
+                </button>
+                <button id="btnResetManualConfirm" type="button"
+                  title="Xóa các chỉnh sửa tay để quay về kết quả tự động"
+                  class="px-2.5 py-1 rounded-xl bg-white/80 hover:bg-white text-slate-700 border border-slate-300 text-xs font-medium transition">
+                  ↺ Đặt lại duyệt tay
+                </button>
+                <span id="slotTableSummaryText"
+                  class="px-2.5 py-1 rounded-xl bg-white/90 text-xs font-mono-code font-bold text-sky-700 border border-slate-200">
+                  0 slots
+                </span>
+              </div>
+            </div>
+
+            <div
+              class="overflow-x-auto custom-scrollbar max-h-[300px] rounded-2xl border border-white/90 bg-white/55 shadow-inner">
+              <table class="w-full text-left border-collapse text-xs">
+                <thead
+                  class="bg-white/90 backdrop-blur-md text-slate-600 sticky top-0 z-10 border-b border-slate-200/80">
+                  <tr>
+                    <th class="py-2.5 px-3 font-semibold">Slot</th>
+                    <th class="py-2.5 px-3 font-semibold">Nguồn / Góc</th>
+                    <th class="py-2.5 px-3 font-semibold">Xe ứng viên</th>
+                    <th class="py-2.5 px-3 font-semibold">Chỉ số Giao cắt</th>
+                    <th class="py-2.5 px-3 font-semibold">Trạng thái Review</th>
+                  </tr>
+                </thead>
+                <tbody id="slotInspectionTableBody" class="divide-y divide-slate-200/60">
+                  <!-- Populated by JS -->
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Collapsible Developer Diagnostics & Raw JSON Contract Accordion (Declutters main view while keeping all test controls & telemetry accessible) -->
+          <details class="glass-card liquid-accordion rounded-2xl overflow-hidden group">
+            <summary
+              class="px-4 py-3 cursor-pointer flex flex-wrap items-center justify-between gap-2 select-none hover:bg-white/40 transition">
+              <div class="flex items-center gap-2.5">
+                <span class="px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 font-mono-code text-[10px] font-bold">DEV
+                  DIAGNOSTICS</span>
+                <span class="text-xs font-bold text-slate-800">Chẩn đoán Luồng, Kiểm thử Suy giảm Nhánh (Partial
+                  Degradation) &amp; Hợp đồng JSON <code
+                    class="font-mono-code text-emerald-700">dsmart.dual.review.v1</code></span>
+              </div>
+              <div class="flex items-center gap-2">
+                <span id="workerStatePill"
+                  class="px-2.5 py-0.5 rounded-full text-[11px] font-mono-code bg-emerald-50 text-emerald-700 border border-emerald-300">
+                  Worker: running • Queue(maxsize=1)
+                </span>
+                <span class="text-xs text-sky-700 font-semibold group-open:rotate-180 transition-transform">▼</span>
+              </div>
+            </summary>
+
+            <div class="p-4 pt-2 border-t border-slate-200/70 flex flex-col gap-4">
+              <!-- Telemetry Counters & Fault Injection -->
+              <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                <div class="bg-white/70 p-2.5 rounded-xl border border-white/90">
+                  <span class="text-slate-600 block">Frames đã xử lý</span>
+                  <strong id="telemetryProcessed"
+                    class="text-base font-mono-code text-slate-900 tabular-nums">0</strong>
+                </div>
+                <div class="bg-white/70 p-2.5 rounded-xl border border-white/90">
+                  <span class="text-slate-600 block">Frames bỏ qua (Backpressure)</span>
+                  <strong id="telemetryDropped" class="text-base font-mono-code text-amber-700 tabular-nums">0</strong>
+                </div>
+                <div class="bg-white/70 p-2.5 rounded-xl border border-white/90">
+                  <span class="text-slate-600 block">Độ trễ Suy luận Kép</span>
+                  <strong id="telemetryLatency" class="text-base font-mono-code text-emerald-700 tabular-nums">0.0
+                    ms</strong>
+                </div>
+                <div class="bg-white/70 p-2.5 rounded-xl border border-white/90">
+                  <span class="text-slate-600 block">Quy ước Trung thực</span>
+                  <strong class="text-xs font-mono-code text-slate-700">alerts=[] • Non-overlap</strong>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-xs text-slate-600 font-medium mr-1">Chế độ kiểm thử nhánh:</span>
+                <button id="btnFaultNone" type="button"
+                  class="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-100 text-emerald-700 border border-emerald-300">
+                  ✓ Cả 2 nhánh OK
+                </button>
+                <button id="btnFaultSlot" type="button"
+                  class="px-2.5 py-1 rounded-lg text-xs font-medium bg-white hover:bg-amber-50 text-amber-700 border border-slate-300">
+                  ⚠ Giả lập lỗi nhánh Ô đỗ
+                </button>
+                <button id="btnFaultCar" type="button"
+                  class="px-2.5 py-1 rounded-lg text-xs font-medium bg-white hover:bg-amber-50 text-amber-700 border border-slate-300">
+                  ⚠ Giả lập lỗi nhánh Xe
+                </button>
+                <button id="btnFaultBoth" type="button"
+                  class="px-2.5 py-1 rounded-lg text-xs font-medium bg-white hover:bg-rose-50 text-rose-700 border border-slate-300">
+                  ✕ Giả lập lỗi cả 2 nhánh
+                </button>
+                <button id="btnBurstQueueTest" type="button"
+                  class="ml-auto px-2.5 py-1 rounded-lg text-xs font-mono-code bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-300">
+                  ⚡ Test Bơm 10 Frames (Queue maxsize=1)
+                </button>
+                <button id="btnStalePacketTest" type="button"
+                  class="px-2.5 py-1 rounded-lg text-xs font-mono-code bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-300">
+                  🛡 Chặn Gói Tin Cũ
+                </button>
+              </div>
+
+              <!-- Real-Time dsmart.dual.review.v1 JSON Contract Viewer -->
+              <div class="flex flex-col gap-2 pt-2 border-t border-slate-200/70">
+                <div class="flex items-center justify-between">
+                  <span class="text-xs font-bold text-slate-800">JSON Chuẩn hóa <code
+                      class="font-mono-code text-emerald-700">DualParkingPipeline.process_frame()</code></span>
+                  <button id="btnCopyPacketJson" type="button"
+                    class="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 text-xs font-medium text-sky-700 border border-slate-300 transition">
+                    📋 Sao chép JSON
+                  </button>
+                </div>
+                <pre id="rawPacketJsonViewer"
+                  class="bg-white/90 text-emerald-800 font-mono-code text-[11px] leading-relaxed p-3 rounded-xl border border-sky-200/80 shadow-inner overflow-auto max-h-[220px] custom-scrollbar"></pre>
+              </div>
+            </div>
+          </details>
+
+        </section>
+
+        <!-- =========================================================
+         TAB 2: CẤU HÌNH DUAL MODEL & BẢO MẬT NGUỒN CAMERA
+         ========================================================= -->
+        <section id="tabPanel_config" class="hidden flex flex-col gap-4">
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+
+            <!-- Transactional Model Configuration (7 cols) -->
+            <div class="lg:col-span-7 glass-card rounded-2xl p-5 flex flex-col gap-4">
+              <div class="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200">
+                <div>
+                  <h2 class="text-base font-bold text-slate-900">Cấu hình Transactional Dual YOLO26n (<code
+                      class="font-mono-code text-sky-700">dual_config.json</code>)</h2>
+                  <p class="text-xs text-slate-600">
+                    Kiểm định model mới trước khi áp dụng — tự động <strong class="text-emerald-700">Rollback</strong>
+                    nếu đường dẫn hỏng hoặc nếu chọn nhầm model 1 lớp xe cho nhánh ô đỗ.
+                  </p>
+                </div>
+                <span
+                  class="px-2.5 py-1 rounded-lg text-xs font-mono-code bg-emerald-50 text-emerald-700 border border-emerald-300">
+                  Transactional Rollback Active
+                </span>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+                <!-- Branch 1: Vehicle Detector (Fixed SHA256) -->
+                <div class="bg-slate-50 p-4 rounded-xl border border-slate-200 flex flex-col gap-2.5">
+                  <div class="flex items-center justify-between">
+                    <span class="font-bold text-emerald-700">Nhánh 1: VehicleDetector (1 lớp: car)</span>
+                    <span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-700 font-mono-code text-[10px]">LOCKED
+                      SHA256</span>
+                  </div>
+                  <label class="block text-slate-600">
+                    Đường dẫn trọng số xe (<code class="font-mono-code">car_weights</code>):
+                    <input id="cfgCarWeightsInput" type="text" readonly value="weights/car-baseline-85cc33d3868c.pt"
+                      class="mt-1 w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-slate-700 font-mono-code text-xs cursor-not-allowed" />
+                  </label>
+                  <div class="grid grid-cols-2 gap-2">
+                    <label class="block text-slate-600">
+                      Ngưỡng <code class="font-mono-code">car_conf</code> (0.05–0.95):
+                      <input id="cfgCarConfInput" type="number" step="0.05" min="0.05" max="0.95" value="0.35"
+                        class="mt-1 w-full bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-slate-900 font-mono-code" />
+                    </label>
+                    <label class="block text-slate-600">
+                      Kích thước <code class="font-mono-code">car_imgsz</code>:
+                      <input id="cfgCarImgszInput" type="number" step="32" min="320" max="1280" value="640"
+                        class="mt-1 w-full bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-slate-900 font-mono-code" />
+                    </label>
+                  </div>
+                  <p class="text-[11px] text-slate-600 font-mono-code break-all">
+                    SHA256: 85cc33d3868ce31f87d1d3f532d0fc46015bcfa4e6f5d3fde54e0eb7367a8965
+                  </p>
+                </div>
+
+                <!-- Branch 2: Slot Detector (Geometry or 3-Class YOLO) -->
+                <div class="bg-slate-50 p-4 rounded-xl border border-slate-200 flex flex-col gap-2.5">
+                  <div class="flex items-center justify-between">
+                    <span class="font-bold text-sky-700">Nhánh 2: SlotDetector (Ô đỗ)</span>
+                    <span class="px-2 py-0.5 rounded bg-sky-100 text-sky-700 font-mono-code text-[10px]">3-CLASS /
+                      GEOMETRY</span>
+                  </div>
+                  <label class="block text-slate-600">
+                    Chế độ nhánh ô đỗ (<code class="font-mono-code">slot_mode</code>):
+                    <select id="cfgSlotModeSelect"
+                      class="mt-1 w-full bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-2 text-slate-900">
+                      <option value="yolo" selected>yolo — Đang BẬT model YOLO26n 3 lớp (0: corner, 1: horizontal_line,
+                        2: vertical_line)</option>
+                      <option value="geometry">geometry — Ô đỗ: hình học, chưa dùng YOLO (Fallback hình học)</option>
+                    </select>
+                  </label>
+                  <div class="block text-slate-600">
+                    <div class="flex items-center justify-between gap-2">
+                      <span>Đường dẫn trọng số ô đỗ 3 lớp (<code class="font-mono-code">slot_weights</code>):</span>
+                      <label
+                        class="px-2 py-0.5 rounded bg-sky-100 hover:bg-cyan-500/30 text-sky-700 border border-sky-300 text-[11px] font-semibold cursor-pointer transition">
+                        📂 Chọn file .pt từ máy
+                        <input id="localSlotPtFileInput" type="file" accept=".pt" class="hidden" />
+                      </label>
+                    </div>
+                    <input id="cfgSlotWeightsInput" type="text" placeholder="Nhập đường dẫn best.pt 3 lớp..."
+                      value="runs/fpv_yolo26n/yolo26n_fpv_slots_exp-3/weights/best.pt"
+                      class="mt-1 w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 text-slate-900 font-mono-code text-xs" />
+                  </div>
+                  <label class="block text-slate-600">
+                    Ngưỡng <code class="font-mono-code">slot_conf</code> (0.05–0.95):
+                    <input id="cfgSlotConfInput" type="number" step="0.05" min="0.05" max="0.95" value="0.30"
+                      class="mt-1 w-full bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-slate-900 font-mono-code" />
+                  </label>
+                </div>
+              </div>
+
+              <!-- Preset Scenarios to Test Validation & Rollback -->
+              <div class="bg-slate-50 p-3.5 rounded-xl border border-slate-200 flex flex-col gap-2">
+                <span class="text-xs font-semibold text-slate-700">Kịch bản kiểm thử nhanh Cơ chế Bảo vệ &amp;
+                  Rollback:</span>
+                <div class="flex flex-wrap items-center gap-2">
+                  <button id="btnPresetGeometryMode" type="button"
+                    class="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs text-sky-700 border border-slate-300 transition">
+                    📐 Chuyển sang slot_mode = geometry
+                  </button>
+                  <button id="btnPresetTrainedSlotPt" type="button"
+                    class="px-3 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-xs text-emerald-700 border border-emerald-300 transition">
+                    ✓ Điền best.pt 3 lớp đã train (exp-3)
+                  </button>
+                  <button id="btnPresetWrongCarPt" type="button"
+                    class="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-xs text-rose-700 border border-rose-300 transition">
+                    🚫 Thử gán nhầm car-baseline.pt vào slot_weights (Sẽ bị chặn &amp; Rollback)
+                  </button>
+                  <button id="btnSaveConfigTransactional" type="button"
+                    class="ml-auto px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition shadow-md">
+                    Lưu &amp; Kiểm định Transactional
+                  </button>
+                </div>
+              </div>
+
+              <!-- Transaction Log Banner -->
+              <div id="cfgTransactionStatusText"
+                class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-mono-code text-slate-700">
+                [SYSTEM READY] dual_config.json hiện tại: slot_mode="geometry", slot_weights=null, car_conf=0.35,
+                slot_conf=0.30.
+              </div>
+            </div>
+
+            <!-- Camera Source Sanitization & Path Traversal Guard (5 cols) -->
+            <div class="lg:col-span-5 glass-card rounded-2xl p-5 flex flex-col gap-4">
+              <div class="pb-3 border-b border-slate-200">
+                <h2 class="text-base font-bold text-slate-900">Bảo mật Nguồn Camera &amp; Chống Path Traversal</h2>
+                <p class="text-xs text-slate-600">
+                  Tự động ẩn thông tin đăng nhập RTSP (<code class="font-mono-code">user:pass@</code>, <code
+                    class="font-mono-code">?token=</code>) và chặn mọi đường dẫn chứa <code
+                    class="font-mono-code">..</code> hoặc ngoài thư mục cho phép.
+                </p>
+              </div>
+
+              <div class="flex flex-col gap-3 text-xs">
+                <label class="block text-slate-700 font-medium">
+                  Nhập thử URL RTSP có mật khẩu hoặc Đường dẫn File cục bộ:
+                  <input id="rtspInputUrl" type="text"
+                    value="rtsp://admin:SuperSecret99@192.168.1.108:554/Streaming/Channels/101?token=my_private_jwt_key"
+                    class="mt-1.5 w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900 font-mono-code text-xs" />
+                </label>
+
+                <div class="flex flex-wrap gap-2">
+                  <button id="btnTestAddCameraSource" type="button"
+                    class="px-3.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs transition">
+                    + Kiểm tra &amp; Gắn nguồn Camera
+                  </button>
+                  <button id="btnTestPathTraversalAttack" type="button"
+                    class="px-3 py-1.5 rounded-lg bg-rose-100 hover:bg-rose-500/30 text-rose-700 border border-rose-300 text-xs font-medium transition">
+                    🛡 Thử tấn công ../../etc/passwd
+                  </button>
+                </div>
+
+                <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col gap-1.5">
+                  <span class="text-slate-600">Chuỗi hiển thị trên UI / Log / Báo cáo sau khi qua <code
+                      class="font-mono-code text-sky-700">sanitize_source_url()</code>:</span>
+                  <code id="sanitizedUrlPreviewBox" class="text-emerald-700 font-mono-code break-all text-xs">
+                rtsp://***:***@192.168.1.108:554/Streaming/Channels/101?token=***
+              </code>
+                </div>
+
+                <!-- Saved Sanitized Camera Sources List -->
+                <div class="mt-1">
+                  <span class="text-slate-600 font-semibold block mb-2">Danh sách nguồn Camera đã xác thực an
+                    toàn:</span>
+                  <div id="configuredCamerasList"
+                    class="flex flex-col gap-2 max-h-[180px] overflow-y-auto custom-scrollbar">
+                    <!-- Populated by JS -->
+                  </div>
+                </div>
+              </div>
+            </div>
+
+          </div>
+        </section>
+
+        <!-- =========================================================
+         TAB 3: LỊCH SỬ PHIÊN & XUẤT BÁO CÁO (CSV UTF-8-BOM / JSON)
+         ========================================================= -->
+        <section id="tabPanel_history" class="hidden flex flex-col gap-4">
+          <div class="glass-card rounded-2xl p-5 flex flex-col gap-4">
+            <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200">
+              <div>
+                <h2 class="text-base font-bold text-slate-900">Lịch sử Lưu Snapshot Kiểm Duyệt &amp; Xuất Báo Cáo</h2>
+                <p class="text-xs text-slate-600">
+                  Mọi bản ghi lịch sử đều bảo toàn trạng thái trung thực (<code
+                    class="font-mono-code text-amber-700">occupied_confirmed = null</code>, <code
+                    class="font-mono-code text-amber-700">free_confirmed = null</code>) và mã hóa <code
+                    class="font-mono-code text-emerald-700">UTF-8-BOM (\uFEFF)</code> để mở trực tiếp bằng Microsoft
+                  Excel tiếng Việt.
+                </p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button id="btnSaveCurrentToHistoryTab" type="button"
+                  class="px-3.5 py-1.5 rounded-xl bg-emerald-100 hover:bg-emerald-500/30 text-emerald-700 border border-emerald-300 text-xs font-semibold transition">
+                  + Ghi nhận Frame hiện tại vào Lịch sử
+                </button>
+                <button id="btnExportHistoryCsvAll" type="button"
+                  class="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs transition">
+                  📊 Xuất toàn bộ Lịch sử (.csv UTF-8-BOM)
+                </button>
+              </div>
+            </div>
+
+            <div class="overflow-x-auto rounded-xl border border-slate-200">
+              <table class="w-full text-left border-collapse text-xs">
+                <thead class="bg-white text-slate-600 border-b border-slate-200">
+                  <tr>
+                    <th class="py-2.5 px-3">Thời điểm lưu</th>
+                    <th class="py-2.5 px-3">Người vận hành</th>
+                    <th class="py-2.5 px-3">Stream ID / Frame</th>
+                    <th class="py-2.5 px-3">Nguồn (Đã ẩn mật khẩu)</th>
+                    <th class="py-2.5 px-3">Trạng thái Nhánh</th>
+                    <th class="py-2.5 px-3">Số xe</th>
+                    <th class="py-2.5 px-3">Số ô đỗ</th>
+                    <th class="py-2.5 px-3">Occupied / Free Confirmed</th>
+                    <th class="py-2.5 px-3">Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="historyTableBody" class="divide-y divide-slate-200/70 bg-slate-50">
+                  <!-- Populated by JS -->
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- =========================================================
+         TAB 4: KIỂM ĐỊNH BẢO TOÀN 7 FILE GỐC & KIẾN TRÚC TÍCH HỢP
+         ========================================================= -->
+        <section id="tabPanel_architecture" class="hidden flex flex-col gap-4">
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <!-- Left: 7 Original Files SHA256 Verification Table -->
+            <div class="lg:col-span-7 glass-card rounded-2xl p-5 flex flex-col gap-3">
+              <div class="flex items-center justify-between pb-2 border-b border-slate-200">
+                <div>
+                  <h2 class="text-base font-bold text-slate-900">Bảng Kiểm Định Bảo Toàn 7 File Python Gốc &amp; Model
+                    Xe</h2>
+                  <p class="text-xs text-slate-600">
+                    Xác thực bởi <code class="font-mono-code text-emerald-700">verify_preserved.py</code> và <code
+                      class="font-mono-code text-emerald-700">preservation_manifest.json</code> — Không chỉnh sửa bất kỳ
+                    byte nào.
+                  </p>
+                </div>
+                <span
+                  class="px-3 py-1 rounded-full bg-emerald-100 text-emerald-700 border border-emerald-300 text-xs font-mono-code font-bold">
+                  VERIFIED: 8/8 SHA256 MATCH
+                </span>
+              </div>
+
+              <div class="overflow-x-auto rounded-xl border border-slate-200">
+                <table class="w-full text-left border-collapse text-xs font-mono-code">
+                  <thead class="bg-white text-slate-600 border-b border-slate-200">
+                    <tr>
+                      <th class="py-2 px-3">Tên File Bảo Toàn</th>
+                      <th class="py-2 px-3">Kích thước</th>
+                      <th class="py-2 px-3">SHA256 Checksum</th>
+                      <th class="py-2 px-3">Trạng thái</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-200/70 bg-slate-50 text-slate-700">
+                    <tr>
+                      <td class="py-2 px-3 text-slate-900 font-semibold">config_and_types.py</td>
+                      <td class="py-2 px-3">3,619 B</td>
+                      <td class="py-2 px-3 text-slate-600">f47ea71fba516dd2...d2182c4c</td>
+                      <td class="py-2 px-3 text-emerald-700">✓ Nguyên vẹn</td>
+                    </tr>
+                    <tr>
+                      <td class="py-2 px-3 text-slate-900 font-semibold">fpv_dataset_builder.py</td>
+                      <td class="py-2 px-3">13,708 B</td>
+                      <td class="py-2 px-3 text-slate-600">4fcc592d30d0725f...da6cc20</td>
+                      <td class="py-2 px-3 text-emerald-700">✓ Nguyên vẹn</td>
+                    </tr>
+                    <tr>
+                      <td class="py-2 px-3 text-slate-900 font-semibold">geometry_validator.py</td>
+                      <td class="py-2 px-3">11,648 B</td>
+                      <td class="py-2 px-3 text-slate-600">9256862e1a15f991...10978d</td>
+                      <td class="py-2 px-3 text-emerald-700">✓ Nguyên vẹn</td>
+                    </tr>
+                    <tr>
+                      <td class="py-2 px-3 text-slate-900 font-semibold">yolo26n_trainer_and_infer.py</td>
+                      <td class="py-2 px-3">12,535 B</td>
+                      <td class="py-2 px-3 text-slate-600">ce8a2326bc89fdf4...f077f070</td>
+                      <td class="py-2 px-3 text-emerald-700">✓ Nguyên vẹn</td>
+                    </tr>
+                    <tr>
+                      <td class="py-2 px-3 text-slate-900 font-semibold">main_cli.py</td>
+                      <td class="py-2 px-3">10,368 B</td>
+                      <td class="py-2 px-3 text-slate-600">7b94ec2ab276ceb7...855318</td>
+                      <td class="py-2 px-3 text-emerald-700">✓ Nguyên vẹn</td>
+                    </tr>
+                    <tr>
+                      <td class="py-2 px-3 text-slate-900 font-semibold">quick_label_fpv.py</td>
+                      <td class="py-2 px-3">8,709 B</td>
+                      <td class="py-2 px-3 text-slate-600">b0785c1d47b42e4d...1757ba</td>
+                      <td class="py-2 px-3 text-emerald-700">✓ Nguyên vẹn</td>
+                    </tr>
+                    <tr>
+                      <td class="py-2 px-3 text-slate-900 font-semibold">yolo26n_fpv_parking_module.py</td>
+                      <td class="py-2 px-3">1,458 B</td>
+                      <td class="py-2 px-3 text-slate-600">4877ffe4e03dafcf...8b77</td>
+                      <td class="py-2 px-3 text-emerald-700">✓ Nguyên vẹn</td>
+                    </tr>
+                    <tr class="bg-emerald-50/70">
+                      <td class="py-2 px-3 text-emerald-700 font-bold">weights/car-baseline-85cc33d3868c.pt</td>
+                      <td class="py-2 px-3">5,529,432 B</td>
+                      <td class="py-2 px-3 text-emerald-700">85cc33d3868ce31f...67a8965</td>
+                      <td class="py-2 px-3 text-emerald-700 font-bold">✓ 1-Class Car Locked</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Right: Integration Layer & Test Suite Summary -->
+            <div class="lg:col-span-5 glass-card rounded-2xl p-5 flex flex-col gap-3">
+              <h2 class="text-base font-bold text-slate-900 pb-2 border-b border-slate-200">
+                Kiến trúc Tích hợp <code class="font-mono-code text-sky-700">web_integration_service.py</code>
+              </h2>
+              <div class="flex flex-col gap-2.5 text-xs text-slate-700 leading-relaxed">
+                <div class="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                  <strong class="text-emerald-700 block mb-1">1. BoundedFrameQueue(maxsize=1) &amp;
+                    WebDualStreamManager</strong>
+                  Luồng Live luôn ghi đè frame cũ khi hàng đợi đầy (<code class="font-mono-code">dropped_frames</code>
+                  tăng minh bạch), không bao giờ tích tụ RAM. Khi tua video (<code
+                    class="font-mono-code">seek_offline</code>) hoặc đổi nguồn, <code
+                    class="font-mono-code">stream_id</code> mới được sinh tự động để chặn mọi gói tin trễ.
+                </div>
+                <div class="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                  <strong class="text-sky-700 block mb-1">2. TransactionalConfigManager &amp; Chặn Model 1 Lớp</strong>
+                  Sử dụng <code class="font-mono-code">inspect_slot_checkpoint()</code> từ <code
+                    class="font-mono-code">configure_dual.py</code> để từ chối <code
+                    class="font-mono-code">car-baseline-85cc33d3868c.pt</code> hoặc bất kỳ model nào không khớp 3 lớp
+                  <code class="font-mono-code">(spot_marked, spot_unmarked, no_park_zone)</code>, tự động khôi phục
+                  <code class="font-mono-code">dual_config.json</code> nếu lỗi.
+                </div>
+                <div class="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                  <strong class="text-amber-700 block mb-1">3. Báo cáo Diagnostic Bundle (JSON + CSV UTF-8-BOM +
+                    JPEG)</strong>
+                  Tích hợp <code class="font-mono-code">format_ui_review_packet()</code>, <code
+                    class="font-mono-code">export_review_csv_utf8_bom()</code> và <code
+                    class="font-mono-code">export_review_json()</code> đảm bảo không bao giờ phát sinh giá trị <code
+                    class="font-mono-code">NaN/Infinity</code>.
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- =========================================================
+         TAB 5: ĐIỀU KHIỂN UAV ARDUPILOT (MAVLINK COM + BẢN ĐỒ GPS)
+         ========================================================= -->
+        <section id="tabPanel_ardupilot" class="hidden flex flex-col gap-3.5">
+
+          <!-- 1. Thanh Kết nối Cổng COM / MAVLink -->
+          <div class="glass-card rounded-3xl p-4 flex flex-col gap-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2.5 flex-wrap">
+                <h2 class="text-sm sm:text-base font-extrabold text-slate-900">
+                  🛰 Trạm Mặt Đất ArduPilot MAVLink (COM / Telemetry)
+                </h2>
+                <span id="apConnBadge"
+                  class="px-2.5 py-0.5 rounded-full text-[11px] font-mono-code font-bold bg-slate-100 text-slate-700 border border-slate-300">
+                  DISCONNECTED
+                </span>
+              </div>
+              <span id="apLinkMetaText" class="text-[11px] font-mono-code text-slate-600">
+                Chọn cổng COM (SiK 433/915MHz / Pixhawk USB) hoặc MOCK://SITL-DEMO để kết nối.
+              </span>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-12 gap-2 items-end">
+              <div class="md:col-span-4">
+                <label class="block text-[11px] font-bold text-slate-700 mb-1">Cổng COM / Thiết bị MAVLink</label>
+                <div class="flex items-center gap-1.5">
+                  <select id="apComPortSelect"
+                    class="flex-1 min-w-0 liquid-glass-input rounded-xl px-2.5 py-2 text-xs font-mono-code text-slate-900 bg-white">
+                    <option value="MOCK://SITL-DEMO">MOCK://SITL-DEMO — Mô phỏng ArduPilot SITL</option>
+                  </select>
+                  <button id="btnApScanPorts" type="button"
+                    class="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-300 text-xs font-semibold text-slate-800 whitespace-nowrap shrink-0 transition">
+                    🔄 Quét COM
+                  </button>
+                </div>
+              </div>
+
+              <div class="md:col-span-2">
+                <label class="block text-[11px] font-bold text-slate-700 mb-1">Baudrate</label>
+                <select id="apBaudSelect"
+                  class="w-full liquid-glass-input rounded-xl px-2.5 py-2 text-xs font-mono-code text-slate-900 bg-white">
+                  <option value="57600" selected>57600 (SiK Telemetry)</option>
+                  <option value="115200">115200 (Pixhawk USB)</option>
+                  <option value="921600">921600 (High Speed)</option>
+                  <option value="38400">38400</option>
+                </select>
+              </div>
+
+              <div class="md:col-span-3">
+                <label class="block text-[11px] font-bold text-slate-700 mb-1">Hoặc nhập tay (COM / UDP / TCP)</label>
+                <input id="apCustomPortInput" type="text"
+                  placeholder="VD: COM5 hoặc udp:127.0.0.1:14550"
+                  class="w-full liquid-glass-input rounded-xl px-3 py-2 text-xs font-mono-code text-slate-900" />
+              </div>
+
+              <div class="md:col-span-3 flex flex-wrap items-center gap-1.5">
+                <button id="btnApConnect" type="button"
+                  class="flex-1 px-3 py-2 rounded-xl liquid-glass-btn text-white text-xs font-bold whitespace-nowrap shadow-sm transition">
+                  🔌 Kết nối FC
+                </button>
+                <button id="btnApDisconnect" type="button"
+                  class="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-300 text-xs font-semibold whitespace-nowrap transition">
+                  Ngắt
+                </button>
+                <button id="btnApQuickMock" type="button"
+                  title="Khởi chạy nhanh bộ mô phỏng bay ArduPilot SITL để kiểm thử mà không cần cắm FC"
+                  class="px-2.5 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-300 text-xs font-semibold whitespace-nowrap transition">
+                  🧪 SITL
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 2. Dải 6 Thẻ Telemetry Thời Gian Thực -->
+          <div class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2.5">
+            <!-- Card 1: Armed & Flight Mode -->
+            <div class="glass-card rounded-2xl p-3 flex flex-col justify-between gap-1">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-[11px] font-bold text-slate-500 uppercase">Trạng thái FC</span>
+                <span id="apArmedBadge"
+                  class="px-2 py-0.5 rounded-full text-[10px] font-mono-code font-extrabold bg-slate-200 text-slate-700">
+                  DISARMED
+                </span>
+              </div>
+              <div id="apFlightModeText" class="text-lg font-extrabold font-mono-code text-slate-900 truncate">
+                UNKNOWN
+              </div>
+              <div id="apModeSubText" class="text-[10px] text-slate-500 truncate">MAVLink Heartbeat: --</div>
+            </div>
+
+            <!-- Card 2: Altitude & Climb -->
+            <div class="glass-card rounded-2xl p-3 flex flex-col justify-between gap-1">
+              <span class="text-[11px] font-bold text-slate-500 uppercase">Độ cao (REL)</span>
+              <div class="flex items-baseline gap-1.5">
+                <span id="apAltRelText" class="text-xl font-extrabold font-mono-code text-blue-700">0.0</span>
+                <span class="text-xs font-semibold text-slate-500">m</span>
+                <span id="apClimbText" class="ml-auto text-[11px] font-mono-code text-emerald-700">+0.0 m/s</span>
+              </div>
+              <div id="apAltMslText" class="text-[10px] font-mono-code text-slate-500">MSL: 0.0 m</div>
+            </div>
+
+            <!-- Card 3: Speed, Heading, Throttle -->
+            <div class="glass-card rounded-2xl p-3 flex flex-col justify-between gap-1">
+              <span class="text-[11px] font-bold text-slate-500 uppercase">Tốc độ &amp; Hướng</span>
+              <div class="flex items-baseline gap-1.5">
+                <span id="apGroundSpeedText" class="text-xl font-extrabold font-mono-code text-slate-900">0.0</span>
+                <span class="text-xs font-semibold text-slate-500">m/s</span>
+                <span id="apHeadingText" class="ml-auto text-xs font-mono-code font-bold text-sky-700">0°</span>
+              </div>
+              <div id="apThrottleText" class="text-[10px] font-mono-code text-slate-500">Ga (Throttle): 0%</div>
+            </div>
+
+            <!-- Card 4: Battery -->
+            <div class="glass-card rounded-2xl p-3 flex flex-col justify-between gap-1">
+              <span class="text-[11px] font-bold text-slate-500 uppercase">Pin UAV</span>
+              <div class="flex items-baseline gap-1.5">
+                <span id="apBatteryVoltText" class="text-xl font-extrabold font-mono-code text-emerald-700">0.00V</span>
+                <span id="apBatteryPctText" class="ml-auto text-xs font-mono-code font-bold text-slate-700">--%</span>
+              </div>
+              <div id="apBatteryAmpText" class="text-[10px] font-mono-code text-slate-500">Dòng: 0.0 A</div>
+            </div>
+
+            <!-- Card 5: GPS & Coordinates -->
+            <div class="glass-card rounded-2xl p-3 flex flex-col justify-between gap-1">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-[11px] font-bold text-slate-500 uppercase">GPS GNSS</span>
+                <span id="apGpsFixText" class="text-[10px] font-mono-code font-bold text-slate-700">No GPS</span>
+              </div>
+              <div class="flex items-baseline gap-2">
+                <span id="apGpsSatsText" class="text-base font-extrabold font-mono-code text-slate-900">0 Sats</span>
+                <span id="apGpsHdopText" class="ml-auto text-[10px] font-mono-code text-slate-500">HDOP: --</span>
+              </div>
+              <div id="apCoordsText" class="text-[10px] font-mono-code text-slate-600 truncate">0.000000, 0.000000</div>
+            </div>
+
+            <!-- Card 6: Attitude Artificial Horizon -->
+            <div class="glass-card rounded-2xl p-3 flex items-center gap-2.5">
+              <svg viewBox="0 0 60 60" class="w-12 h-12 rounded-xl border border-slate-300 shrink-0 bg-sky-200 overflow-hidden">
+                <defs>
+                  <clipPath id="apAttClip">
+                    <rect x="0" y="0" width="60" height="60" rx="8" />
+                  </clipPath>
+                </defs>
+                <g clip-path="url(#apAttClip)">
+                  <g id="apHorizonGroup" transform="translate(30,30) rotate(0)">
+                    <rect x="-60" y="-60" width="120" height="60" fill="#38bdf8" />
+                    <rect x="-60" y="0" width="120" height="60" fill="#b45309" opacity="0.82" />
+                    <line x1="-50" y1="0" x2="50" y2="0" stroke="#ffffff" stroke-width="1.6" />
+                  </g>
+                  <path d="M16 30 L26 30 L30 34 L34 30 L44 30" fill="none" stroke="#facc15" stroke-width="2" stroke-linecap="round" />
+                  <circle cx="30" cy="30" r="1.8" fill="#facc15" />
+                </g>
+              </svg>
+              <div class="min-w-0 flex-1">
+                <div class="text-[11px] font-bold text-slate-500 uppercase">Thái độ bay</div>
+                <div id="apAttitudeText" class="text-[11px] font-mono-code font-bold text-slate-800 leading-snug mt-0.5">
+                  R: 0.0°<br />P: 0.0° • Y: 0°
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. Lưới Vận hành Chính: Bản đồ GPS (8 cột) & Điều khiển Bay + Nhật ký FC (4 cột) -->
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-3.5">
+
+            <!-- Left 8 Cols: Interactive GPS Map & Waypoint Mission -->
+            <div class="lg:col-span-8 glass-card rounded-3xl p-4 flex flex-col gap-3">
+              <!-- Map Toolbar -->
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button id="btnApMapModeView" type="button"
+                    class="px-2.5 py-1 rounded-xl bg-blue-600 text-white text-xs font-bold transition whitespace-nowrap">
+                    🧭 Xem bản đồ
+                  </button>
+                  <button id="btnApMapModeGoto" type="button"
+                    class="px-2.5 py-1 rounded-xl bg-white hover:bg-sky-50 text-slate-700 border border-slate-300 text-xs font-semibold transition whitespace-nowrap">
+                    📍 Chạm để Bay tới (GUIDED)
+                  </button>
+                  <button id="btnApMapModeMission" type="button"
+                    class="px-2.5 py-1 rounded-xl bg-white hover:bg-emerald-50 text-slate-700 border border-slate-300 text-xs font-semibold transition whitespace-nowrap">
+                    🚩 Thêm Waypoint
+                  </button>
+                </div>
+
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button id="btnApMapLayerHybrid" type="button"
+                    class="px-2.5 py-1 rounded-xl bg-slate-900 text-white text-[11px] font-semibold transition whitespace-nowrap">
+                    🛰 GG Vệ tinh + Đường
+                  </button>
+                  <button id="btnApMapLayerRoad" type="button"
+                    class="px-2.5 py-1 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-[11px] font-semibold transition whitespace-nowrap">
+                    🗺 GG Đường phố
+                  </button>
+                  <button id="btnApMapLayerSat" type="button"
+                    class="px-2.5 py-1 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-[11px] font-semibold transition whitespace-nowrap">
+                    📷 GG Vệ tinh thuần
+                  </button>
+                  <button id="btnApMapLayerTerrain" type="button"
+                    class="px-2.5 py-1 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-[11px] font-semibold transition whitespace-nowrap">
+                    ⛰ GG Địa hình
+                  </button>
+                  <label class="flex items-center gap-1 px-2 py-1 rounded-xl bg-slate-50 border border-slate-200 text-[11px] font-semibold text-slate-700 cursor-pointer">
+                    <input id="chkApFollowUav" type="checkbox" checked class="accent-blue-600 w-3.5 h-3.5" />
+                    Theo dõi UAV
+                  </label>
+                  <button id="btnApCenterUav" type="button"
+                    class="px-2 py-1 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-[11px] font-semibold text-slate-700 transition">
+                    🎯 Tâm UAV
+                  </button>
+                  <button id="btnApClearPath" type="button"
+                    class="px-2 py-1 rounded-xl bg-white hover:bg-rose-50 border border-slate-300 text-[11px] font-semibold text-slate-700 transition">
+                    🧹 Xóa vệt bay
+                  </button>
+                </div>
+              </div>
+
+              <!-- Google Maps Search & Quick Jump Bar -->
+              <div class="flex flex-wrap items-center gap-1.5">
+                <input id="apMapSearchInput" type="text"
+                  placeholder="Tìm địa điểm (VD: Sân vận động Mỹ Đình) hoặc dán tọa độ 21.0285, 105.8542..."
+                  class="flex-1 min-w-[220px] liquid-glass-input rounded-xl px-3 py-1.5 text-xs font-mono-code text-slate-900" />
+                <button id="btnApMapSearch" type="button"
+                  class="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold whitespace-nowrap transition">
+                  🔍 Tìm vị trí
+                </button>
+                <button id="btnApMyLocation" type="button"
+                  class="px-2.5 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-xs font-semibold text-slate-700 whitespace-nowrap transition">
+                  📍 Vị trí của tôi
+                </button>
+                <button id="btnApOpenExternalGmaps" type="button"
+                  class="px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-xs font-semibold text-emerald-800 whitespace-nowrap transition">
+                  🗺 Mở Google Maps ↗
+                </button>
+              </div>
+
+              <!-- Map Canvas / Leaflet Viewport -->
+              <div id="apMapContainer"
+                class="h-[430px] w-full rounded-2xl border border-slate-200 overflow-hidden bg-slate-100 relative">
+                <canvas id="apOfflineMapCanvas" width="880" height="430"
+                  class="hidden w-full h-full block"></canvas>
+              </div>
+              <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-code text-slate-600 px-1">
+                <span id="apMapCursorCoords">Con trỏ: --, --</span>
+                <span id="apMapZoomInfo">Zoom: 18 • Google Maps (VN)</span>
+              </div>
+
+              <!-- Pending GUIDED Go-To Confirm Strip -->
+              <div id="apGotoConfirmBar"
+                class="hidden rounded-2xl border border-sky-300 bg-sky-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div class="text-xs text-slate-800">
+                  <strong class="text-sky-800">Điểm đến GUIDED:</strong>
+                  <span id="apGotoCoordsText" class="font-mono-code font-bold ml-1">--</span>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <label class="text-xs font-semibold text-slate-700 flex items-center gap-1">
+                    Độ cao (m):
+                    <input id="apGotoAltInput" type="number" min="1" max="120" step="1" value="15"
+                      class="w-16 liquid-glass-input rounded-lg px-2 py-1 text-xs font-mono-code text-slate-900" />
+                  </label>
+                  <button id="btnApConfirmGoto" type="button"
+                    class="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition whitespace-nowrap">
+                    🚀 Bay tới điểm này
+                  </button>
+                  <button id="btnApCancelGoto" type="button"
+                    class="px-2.5 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-xs font-semibold transition">
+                    Hủy
+                  </button>
+                </div>
+              </div>
+
+              <!-- Waypoint Mission Planner Table -->
+              <div class="rounded-2xl border border-slate-200 bg-white/80 p-3 flex flex-col gap-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex items-center gap-2">
+                    <h3 class="text-xs font-extrabold text-slate-800 uppercase">Lộ trình Mission Waypoints</h3>
+                    <span id="apMissionCountBadge"
+                      class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-mono-code text-[11px] font-bold">
+                      0 điểm
+                    </span>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <label class="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 cursor-pointer">
+                      <input id="chkApMissionAutoRtl" type="checkbox" checked class="accent-emerald-600 w-3.5 h-3.5" />
+                      Tự động RTL khi xong
+                    </label>
+                    <button id="btnApUploadMission" type="button"
+                      class="px-2.5 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition whitespace-nowrap">
+                      📤 Nạp lên FC
+                    </button>
+                    <button id="btnApStartAutoMission" type="button"
+                      class="px-2.5 py-1 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition whitespace-nowrap">
+                      ▶ Chạy AUTO
+                    </button>
+                    <button id="btnApClearMission" type="button"
+                      class="px-2.5 py-1 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-semibold transition whitespace-nowrap">
+                      🗑 Xóa hết
+                    </button>
+                  </div>
+                </div>
+                <div class="max-h-36 overflow-y-auto custom-scrollbar">
+                  <table class="w-full text-left border-collapse text-xs font-mono-code">
+                    <thead class="text-slate-500 border-b border-slate-200">
+                      <tr>
+                        <th class="py-1.5 px-2">#</th>
+                        <th class="py-1.5 px-2">Latitude</th>
+                        <th class="py-1.5 px-2">Longitude</th>
+                        <th class="py-1.5 px-2">Độ cao (m)</th>
+                        <th class="py-1.5 px-2 text-right">Xóa</th>
+                      </tr>
+                    </thead>
+                    <tbody id="apMissionTableBody" class="divide-y divide-slate-100 text-slate-700">
+                      <tr>
+                        <td colspan="5" class="py-3 text-center text-slate-400 font-sans">
+                          Chọn "🚩 Thêm Waypoint" rồi nhấn lên bản đồ để lập lộ trình bay tự động.
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            <!-- Right 4 Cols: Flight Controls & FC Status Log -->
+            <div class="lg:col-span-4 flex flex-col gap-3">
+              <div id="apViewerReadonlyBanner"
+                class="hidden rounded-2xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                <strong>Chế độ Viewer:</strong> Bạn đang xem telemetry &amp; bản đồ trực tiếp. Chỉ tài khoản <b>Admin</b> mới được phép gửi lệnh ARM / điều khiển bay.
+              </div>
+
+              <!-- Emergency Actions -->
+              <div class="glass-card rounded-3xl p-4 flex flex-col gap-2.5">
+                <h3 class="text-xs font-extrabold text-slate-800 uppercase">Lệnh An toàn &amp; Khẩn cấp</h3>
+                <div class="grid grid-cols-2 gap-2">
+                  <button id="btnApRtl" type="button"
+                    class="px-3 py-2.5 rounded-2xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-extrabold shadow-sm transition">
+                    🏠 RTL (Về Home)
+                  </button>
+                  <button id="btnApLand" type="button"
+                    class="px-3 py-2.5 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold shadow-sm transition">
+                    ⬇ LAND (Hạ cánh)
+                  </button>
+                </div>
+              </div>
+
+              <!-- ARM / DISARM & Takeoff -->
+              <div class="glass-card rounded-3xl p-4 flex flex-col gap-3">
+                <h3 class="text-xs font-extrabold text-slate-800 uppercase">Động cơ &amp; Cất cánh</h3>
+                <label
+                  class="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2 text-[11px] font-semibold text-rose-900 cursor-pointer">
+                  <input id="chkApSafetyUnlock" type="checkbox" class="mt-0.5 accent-rose-600 w-4 h-4 shrink-0" />
+                  <span>Tôi đã kiểm tra cánh quạt, pin và không gian an toàn — Mở khóa lệnh ARM / Takeoff.</span>
+                </label>
+                <div class="grid grid-cols-2 gap-2">
+                  <button id="btnApArm" type="button"
+                    class="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition">
+                    ⚡ ARM Động cơ
+                  </button>
+                  <button id="btnApDisarm" type="button"
+                    class="px-3 py-2 rounded-xl bg-slate-700 hover:bg-slate-800 text-white text-xs font-bold transition">
+                    ⏹ DISARM
+                  </button>
+                </div>
+                <div class="flex items-center gap-2 pt-1 border-t border-slate-200">
+                  <label class="text-xs font-semibold text-slate-700 whitespace-nowrap">Độ cao (m):</label>
+                  <input id="apTakeoffAltInput" type="number" min="1" max="120" step="1" value="10"
+                    class="w-20 liquid-glass-input rounded-xl px-2.5 py-1.5 text-xs font-mono-code text-slate-900" />
+                  <button id="btnApTakeoff" type="button"
+                    class="flex-1 px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition whitespace-nowrap">
+                    🛫 Cất cánh (Takeoff)
+                  </button>
+                </div>
+              </div>
+
+              <!-- Flight Modes Grid -->
+              <div class="glass-card rounded-3xl p-4 flex flex-col gap-2.5">
+                <h3 class="text-xs font-extrabold text-slate-800 uppercase">Chế độ bay (Flight Modes)</h3>
+                <div id="apModesGrid" class="grid grid-cols-3 gap-1.5">
+                  <button type="button" data-ap-mode="STABILIZE"
+                    class="ap-mode-btn px-2 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">
+                    STABILIZE
+                  </button>
+                  <button type="button" data-ap-mode="ALT_HOLD"
+                    class="ap-mode-btn px-2 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">
+                    ALT_HOLD
+                  </button>
+                  <button type="button" data-ap-mode="LOITER"
+                    class="ap-mode-btn px-2 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">
+                    LOITER
+                  </button>
+                  <button type="button" data-ap-mode="GUIDED"
+                    class="ap-mode-btn px-2 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">
+                    GUIDED
+                  </button>
+                  <button type="button" data-ap-mode="AUTO"
+                    class="ap-mode-btn px-2 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">
+                    AUTO
+                  </button>
+                  <button type="button" data-ap-mode="BRAKE"
+                    class="ap-mode-btn px-2 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">
+                    BRAKE
+                  </button>
+                </div>
+              </div>
+
+              <!-- FC STATUSTEXT Log -->
+              <div class="glass-card rounded-3xl p-4 flex flex-col gap-2 flex-1 min-h-[180px]">
+                <div class="flex items-center justify-between">
+                  <h3 class="text-xs font-extrabold text-slate-800 uppercase">Nhật ký Flight Controller (STATUSTEXT)</h3>
+                  <span class="text-[10px] font-mono-code text-slate-500">MAVLink2</span>
+                </div>
+                <div id="apStatusLogBox"
+                  class="flex-1 max-h-48 overflow-y-auto custom-scrollbar rounded-xl bg-slate-900 text-slate-100 p-2.5 text-[11px] font-mono-code leading-relaxed">
+                  [SYSTEM] Sẵn sàng kết nối ArduPilot qua cổng COM hoặc MOCK://SITL-DEMO.
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+      </main>
+    </div>
+  </div>
+
+  <!-- Account Switching & Password Verification Modal (Bright Daylight Liquid Glass Modal) -->
+  <div id="loginModal" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle"
+    class="hidden fixed inset-0 z-40 bg-sky-950/25 backdrop-blur-md flex items-center justify-center p-4">
+    <div class="liquid-glass-panel rounded-3xl max-w-md w-full p-6 flex flex-col gap-4 text-slate-900">
+      <div class="flex items-center justify-between pb-3 border-b border-slate-200/80 relative z-10">
+        <div>
+          <h3 id="loginModalTitle" class="text-base font-extrabold text-[#0a2540] flex items-center gap-2">
+            <span class="inline-block w-2 h-2 rounded-full bg-sky-500"></span>
+            Chuyển đổi Tài khoản &amp; Phân quyền RBAC
+          </h3>
+          <p class="text-[11px] text-slate-600">Xác thực tên đăng nhập, mật khẩu và phân quyền vận hành</p>
+        </div>
+        <button id="btnCloseLoginModal" type="button" aria-label="Đóng hộp thoại chuyển đổi tài khoản"
+          class="text-slate-500 hover:text-slate-900 text-sm w-7 h-7 flex items-center justify-center rounded-full bg-slate-100 hover:bg-slate-200 border border-slate-200 transition">✕</button>
+      </div>
+      <div class="flex flex-col gap-3.5 text-xs relative z-10">
+        <label class="block text-slate-700 font-bold">
+          Tên người vận hành (Username):
+          <input id="loginUsernameInput" type="text" value="admin_nitro"
+            class="mt-1.5 w-full liquid-glass-input rounded-xl px-3.5 py-2 text-slate-900 font-mono-code placeholder-slate-400" />
+        </label>
+        <label class="block text-slate-700 font-bold">
+          Mật khẩu xác thực (Password):
+          <input id="loginPasswordInput" type="password" value=""
+            placeholder="Nhập mật khẩu (admin123 / viewer123)"
+            class="mt-1.5 w-full liquid-glass-input rounded-xl px-3.5 py-2 text-slate-900 font-mono-code placeholder-slate-400" />
+        </label>
+        <label class="block text-slate-700 font-bold">
+          Vai trò (Role):
+          <select id="loginRoleSelect"
+            class="mt-1.5 w-full liquid-glass-input rounded-xl px-3.5 py-2 text-slate-900 bg-white">
+            <option value="admin" selected class="bg-white text-slate-900">admin — Toàn quyền cấu hình Dual Model, xem
+              luồng &amp; xuất báo cáo</option>
+            <option value="viewer" class="bg-white text-slate-900">viewer — Chỉ xem luồng &amp; xuất báo cáo (Chặn sửa
+              cấu hình model)</option>
+          </select>
+        </label>
+        <div class="grid grid-cols-2 gap-2.5 pt-1">
+          <button id="btnModalQuickAdmin" type="button"
+            class="px-2.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-[11px] font-bold transition">
+            ⚡ Điền Admin (admin123)
+          </button>
+          <button id="btnModalQuickViewer" type="button"
+            class="px-2.5 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-300 text-[11px] font-bold transition">
+            ⚡ Điền Viewer (viewer123)
+          </button>
+        </div>
+      </div>
+      <div class="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-200/80 relative z-10">
+        <button id="btnCancelLogin" type="button"
+          class="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 border border-slate-200 transition">
+          Hủy
+        </button>
+        <button id="btnConfirmLogin" type="button"
+          class="px-5 py-2 rounded-xl liquid-glass-btn text-white font-bold text-xs shadow-md">
+          Đăng nhập phiên mới
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/assets/dsmart_samples.js?v=20261211"></script>
+  <script src="/assets/dsmart_fpv_engine.js?v=20261211"></script>
+  <script src="/assets/dsmart_app.js?v=20261211"></script>
+  <script src="/assets/dsmart_ardupilot.js?v=20261211"></script>
+</body>
+
+</html>

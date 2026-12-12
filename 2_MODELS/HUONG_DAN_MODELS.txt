@@ -1,0 +1,36 @@
+================================================================================
+          THƯ MỤC LƯU TRỮ MODEL: DUAL YOLO26N (YOLO11 NANO EDGE AI)
+================================================================================
+
+1. CẤU TRÚC 2 MODEL CHÍNH TRONG THƯ MỤC weights/:
+   -----------------------------------------------------------------------------
+   a) Model nhận diện Xe Ô tô:
+      - File PyTorch: weights/car-baseline-85cc33d3868c.pt (5.4 MB)
+      - File ONNX:    weights/car_yolo26n_baseline.onnx / car_fpv_multialt_yolo26n.onnx (10 MB)
+      - Kiến trúc:    Ultralytics YOLO11n (2.59M tham số, C3k2 + C2PSA Attention)
+      - Nhiệm vụ:     Nhận diện xe ô tô (class 0: 'car') từ góc nhìn camera trên cao FPV.
+
+   b) Model nhận diện Vạch & Ô bãi đỗ xe:
+      - File PyTorch: weights/parking_slot_yolo26n_best.pt (5.4 MB)
+      - File ONNX:    weights/parking_slot_yolo26n_best.onnx (10 MB)
+      - Kiến trúc:    Ultralytics YOLO11n (2.59M tham số)
+      - Nhiệm vụ:     Nhận diện 3 thành phần vạch kẻ bãi đỗ:
+                      + Class 0: 'corner'          (đỉnh góc bãi đỗ)
+                      + Class 1: 'horizontal_line' (vạch sơn ngang)
+                      + Class 2: 'vertical_line'   (vạch sơn dọc)
+                      Sau đó thuật toán hình học đa giác tự động liên kết thành ô đỗ chuẩn.
+
+2. CÁC ĐỊNH DẠNG ĐƯỢC XUẤT CHO CHIP NHÚNG VÀ NPU:
+   -----------------------------------------------------------------------------
+   - exported_k230_models/ :
+     Cấu hình và model Kmodel tối ưu hóa cho NPU (KPU) của board CanMV K230 Mini.
+   - exported_slot_model/ :
+     Gói trích xuất độc lập kèm metadata JSON của model bãi đỗ.
+   - parking_slot_yolo26n_trained_export/ & file .zip :
+     Gói xuất đầy đủ kèm file cấu hình dataset YAML.
+
+3. FILE ĐIỀU KHIỂN LIÊN KẾT 2 MODEL (dual_config.json):
+   - Quản lý đường dẫn model, ngưỡng tin cậy (confidence), kích thước ảnh (imgsz), và thiết bị chạy (CPU: 'cpu', GPU: '0').
+   - Thay đổi đường dẫn model hoặc tham số ở đây sẽ tự động có hiệu lực trên toàn hệ thống.
+================================================================================
+

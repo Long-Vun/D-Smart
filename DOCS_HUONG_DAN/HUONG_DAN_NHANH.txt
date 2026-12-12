@@ -1,0 +1,17 @@
+================================================================================
+          D-SMART-PARK: HƯỚNG DẪN CẤU TRÚC THƯ MỤC MỚI ĐÃ ĐÓNG GÓI
+================================================================================
+
+1. MỞ WEB NHANH:
+   - Click đúp vào file: 👉_1_MO_WEB_DSMART_PARK.cmd
+   - Mở trình duyệt truy cập: http://127.0.0.1:8000
+
+2. CÁC THƯ MỤC CHỨC NĂNG RIÊNG BIỆT:
+   📁 1_MO_WEB/             : Thư mục chuyên dùng để mở Web, giao diện HTML, Web Server.
+   📁 2_MODELS/             : Thư mục chứa tất cả các model weights (.pt, .onnx, .kmodel).
+   📁 3_CODE_THUAT_TOAN/    : Thư mục chứa mã nguồn cốt lõi (Core Python Code, Pipeline, Detectors).
+   📁 4_TRAIN_VA_XUAT_MODEL/: Thư mục công cụ huấn luyện model mới và xuất sang ONNX, Kmodel K230.
+   📁 5_DATASETS/           : Thư mục dữ liệu ảnh và nhãn bãi đỗ xe FPV.
+   📁 6_KIEM_THU_TESTS/     : Thư mục chứa 40 bài test tự động kiểm định chất lượng.
+   📁 DOCS_HUONG_DAN/       : Tài liệu hướng dẫn sử dụng chi tiết từ A-Z.
+================================================================================
