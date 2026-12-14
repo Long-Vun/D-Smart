@@ -4078,13 +4078,18 @@ def create_web_app(
                     is_skid_px[ry0:ry1, W-140:] = (luma[ry0:ry1, W-140:] < 92) | ((luma[ry0:ry1, W-140:] > 170) & (chr_c[ry0:ry1, W-140:] <= 30))
 
             yy_grid = np.arange(H)[:, None]
-            _blue_shed_raw = ((yy_grid >= 252) & (b > r + 28) & (g >= r + 8) & (b >= 108) & (r < 126) & (luma >= 82)).astype(np.uint8)
+            xx_grid = np.arange(W)[None, :]
+            _shed_band = (yy_grid >= 248) | (yy_grid <= 112) | (xx_grid <= 110) | (xx_grid >= W - 110)
+            _blue_shed_raw = (_shed_band & (b > r + 20) & (g >= r + 4) & (b >= 92) & (r < 138) & (luma >= 72)).astype(np.uint8)
             is_blue_shed = np.zeros((H, W), dtype=bool)
             if np.any(_blue_shed_raw):
                 _blue_shed_op = cv2.morphologyEx(_blue_shed_raw, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
                 _n_bs, _lbl_bs, _st_bs, _ = cv2.connectedComponentsWithStats(_blue_shed_op)
                 for _bi in range(1, _n_bs):
-                    if int(_st_bs[_bi, cv2.CC_STAT_AREA]) >= 2200:
+                    _bs_area = int(_st_bs[_bi, cv2.CC_STAT_AREA])
+                    _bs_w = int(_st_bs[_bi, cv2.CC_STAT_WIDTH])
+                    _bs_h = int(_st_bs[_bi, cv2.CC_STAT_HEIGHT])
+                    if _bs_area >= 1400 and (_bs_w >= 88 or _bs_h >= 88):
                         is_blue_shed |= (_lbl_bs == _bi)
             is_foliage_only = (
                 ((g > r + 8) & (g > b + 14) & (g > 42) & (b < 145))
@@ -4134,6 +4139,7 @@ def create_web_app(
             _ii_dark = cv2.integral(dark_mask)
             _ii_asph = cv2.integral(asphalt_mask)
             _ii_fol = cv2.integral((is_foliage_only | is_blue_shed).astype(np.uint8))
+            _ii_shed = cv2.integral(is_blue_shed.astype(np.uint8))
             bright_conc_mask = ((~is_green) & (chr_c <= 26) & (luma >= max(132, int(p75 - 34))) & (luma <= min(232, int(p75 + 22))) & (np.abs(luma - bg29) <= 22)).astype(np.uint8)
             dark_asph_mask = ((~is_green) & (chr_c <= 30) & (luma >= 38) & (luma < min(134, max(108, int(p75 - 42))))).astype(np.uint8)
             _ii_bconc = cv2.integral(bright_conc_mask)
@@ -4291,11 +4297,11 @@ def create_web_app(
                             r_s = _t_slot.predict(img, device=_t_dev, imgsz=_sz_slot, conf=0.30, iou=0.45, save=False, verbose=False)[0] if _t_slot is not None else None
                         if _is_stale_req():
                             return None, None, None
-                        r_cm = _t_car_multi.predict(img, device=_t_dev, imgsz=_sz_multi, conf=0.18, iou=0.48, save=False, verbose=False)[0] if _t_car_multi is not None else None
+                        r_cm = _t_car_multi.predict(img, device=_t_dev, imgsz=_sz_multi, conf=0.22, iou=0.48, save=False, verbose=False)[0] if _t_car_multi is not None else None
                         if _is_stale_req():
                             return None, None, None
                         _run_base_car = (not _is_cloud_cpu) or _reuse_slot_cache or (r_cm is None) or (r_cm.boxes is None) or (len(r_cm.boxes) < 6)
-                        r_c = _t_car.predict(img, device=_t_dev, imgsz=_sz_base, conf=0.18, iou=0.48, save=False, verbose=False)[0] if (_t_car is not None and _run_base_car) else None
+                        r_c = _t_car.predict(img, device=_t_dev, imgsz=_sz_base, conf=0.22, iou=0.48, save=False, verbose=False)[0] if (_t_car is not None and _run_base_car) else None
                         return r_s, r_cm, r_c
 
                     if _th_inf is not None:
@@ -4316,6 +4322,20 @@ def create_web_app(
                     if not (16 <= _bw <= 360 and 22 <= _bh <= 230 and 680 <= _rectA <= 42000):
                         return False
                     _mcx_t, _mcy_t = 0.5 * (_bx1 + _bx2), 0.5 * (_by1 + _by2)
+                    if _has_black_border:
+                        if (
+                            _ii_mean(_ii_blk, _by1, _by2, _bx1, _bx2) > 0.08
+                            or _mcx_t < valid_x_min + 10
+                            or _mcx_t > valid_x_max - 10
+                            or _mcy_t < valid_y_min + 10
+                            or _mcy_t > valid_y_max - 10
+                        ):
+                            return False
+                    _shed_in = _ii_mean(_ii_shed, _by1, _by2, _bx1, _bx2)
+                    if _shed_in > 0.14:
+                        return False
+                    if _cf < 0.55 and _ii_mean(_ii_shed, max(0, _by1 - 6), min(H, _by2 + 6), max(0, _bx1 - 6), min(W, _bx2 + 6)) > 0.22:
+                        return False
                     _near_s3c = bool(slot_3c_dets) and any(
                         abs(_scx - _mcx_t) <= max(75.0, _bw * 0.9) and abs(_scy - _mcy_t) <= max(75.0, _bh * 0.9) and _scf >= 0.36
                         for _, _, _, _, _, _scx, _scy, _scf in slot_3c_dets
@@ -4363,10 +4383,14 @@ def create_web_app(
                     _wx0, _wx1 = max(0, _bx1 - 68), min(W, _bx2 + 68)
                     _rd_wide = _ii_mean(_ii_road, _wy0, _wy1, _wx0, _wx1)
                     _gl_r = _ii_mean(_ii_glass, max(0, _by1 - 2), min(H, _by2 + 2), max(0, _bx1 - 2), min(W, _bx2 + 2))
+                    if _rectA > 12500 and _cf < 0.48 and not (_gl_r >= 0.14 and _gr_r <= 0.12 and _rd_r <= 0.42):
+                        return False
+                    if _rd_r > 0.62 and _gl_r < 0.05 and _cf < 0.55:
+                        return False
                     _blue_ct = _ii_mean(_ii_blue_ct, _by1, _by2, _bx1, _bx2)
                     _teal_ct = _ii_mean(_ii_teal_ct, _by1, _by2, _bx1, _bx2)
                     _max_rd_in = 0.78 if _gl_r >= 0.05 else 0.68
-                    _max_gr_c = 0.48 if (_cf >= 0.19 and (_bc_ring >= 0.08 or _near_s3c or _rd_sur >= 0.12)) else 0.32
+                    _max_gr_c = 0.38 if (_cf >= 0.30 and (_bc_ring >= 0.08 or _near_s3c)) else 0.28
                     if ((_blue_ct > 0.14 or _teal_ct > 0.18) and _gl_r < 0.06) or _gr_r > _max_gr_c or _rd_r > _max_rd_in:
                         return False
                     _min_sur = 0.05 if (_cf >= 0.42 and _rd_wide >= 0.13) else (0.11 if _is_multi else 0.10)
@@ -4379,7 +4403,7 @@ def create_web_app(
                     _cnt = _p90_n - _p10_n
                     if _cnt < 26.0:
                         return False
-                    if _is_multi and not (_gl_r >= 0.030 or _cl_r >= 0.095 or _dk_r >= 0.080 or _cf >= 0.42 or (_cf >= 0.20 and (_bc_ring >= 0.12 or _near_s3c))):
+                    if _is_multi and not (_gl_r >= 0.040 or _cl_r >= 0.11 or _dk_r >= 0.095 or _cf >= 0.48 or (_cf >= 0.28 and _bc_ring >= 0.14 and _gl_r >= 0.025)):
                         return False
                     if slot_3c_dets and _rectA > 14500 and _cf < 0.62 and not _near_s3c:
                         return False
@@ -4456,6 +4480,15 @@ def create_web_app(
                             continue
                     _unmerged_neural.append(_nb)
 
+                _conf_areas = [((_cb[2] - _cb[0]) * (_cb[3] - _cb[1])) for _cb in _unmerged_neural if _cb[4] >= 0.48]
+                if len(_conf_areas) >= 3:
+                    _med_ca = float(np.median(_conf_areas))
+                    _max_lowconf_ca = max(11500.0, 2.35 * _med_ca)
+                    _unmerged_neural = [
+                        _cb for _cb in _unmerged_neural
+                        if not (_cb[4] < 0.58 and ((_cb[2] - _cb[0]) * (_cb[3] - _cb[1])) > _max_lowconf_ca)
+                    ]
+
                 _unmerged_neural.sort(
                     key=lambda x: (
                         2 if x[5] == 'yolo' else (1 if (x[2] - x[0]) * (x[3] - x[1]) <= 9500 else 0),
@@ -4480,7 +4513,7 @@ def create_web_app(
                         if _inter / max(1, _ma + _ea - _inter) > _iou_n_lim or _inter / min(_ma, _ea) > _ovm_n_lim:
                             _is_dup_m = True
                             break
-                        if _ma > 1.45 * _ea and _inter / _ea > 0.32:
+                        if (_ma > 1.45 * _ea and _inter / _ea > 0.32) or (_mc[4] < 0.55 and _ma > 1.35 * _ea and _inter / _ea > 0.22):
                             _is_dup_m = True
                             break
                     if not _is_dup_m:
@@ -5670,12 +5703,12 @@ def create_web_app(
                 _car_bb_x1 = min(W, int(math.ceil(max(p[0] for p in pts_640_car))))
                 _car_bb_y1 = min(H, int(math.ceil(max(p[1] for p in pts_640_car))))
                 if _car_bb_x1 > _car_bb_x0 and _car_bb_y1 > _car_bb_y0:
-                    if (_has_black_border and _ii_mean(_ii_blk, _car_bb_y0, _car_bb_y1, _car_bb_x0, _car_bb_x1) > 0.15) or _ii_mean(_ii_fol, _car_bb_y0, _car_bb_y1, _car_bb_x0, _car_bb_x1) > 0.36:
+                    if (_has_black_border and _ii_mean(_ii_blk, _car_bb_y0, _car_bb_y1, _car_bb_x0, _car_bb_x1) > 0.15) or _ii_mean(_ii_shed, _car_bb_y0, _car_bb_y1, _car_bb_x0, _car_bb_x1) > 0.18 or _ii_mean(_ii_fol, _car_bb_y0, _car_bb_y1, _car_bb_x0, _car_bb_x1) > 0.36:
                         continue
                     _sub_rd_c = _ii_mean(_ii_road, _car_bb_y0, _car_bb_y1, _car_bb_x0, _car_bb_x1)
                     _sub_gl_c = _ii_mean(_ii_glass, _car_bb_y0, _car_bb_y1, _car_bb_x0, _car_bb_x1)
                     _sub_cl_c = _ii_mean(_ii_color, _car_bb_y0, _car_bb_y1, _car_bb_x0, _car_bb_x1)
-                    if _sub_rd_c > 0.72 and _sub_gl_c < 0.04 and _sub_cl_c < 0.08:
+                    if (_sub_rd_c > 0.72 and _sub_gl_c < 0.04 and _sub_cl_c < 0.08) or (_sub_rd_c > 0.64 and _sub_gl_c < 0.05 and _sub_cl_c < 0.09 and conf < 0.62):
                         continue
                 poly = [[round(p[0] * scaleX, 1), round(p[1] * scaleY, 1)] for p in pts_640_car]
                 pts_1280_car = np.array(poly, dtype=np.float32)
@@ -5769,6 +5802,19 @@ def create_web_app(
                         [_mcx + _hw_c * _wx_c + _hl_c * _vx_c, _mcy + _hw_c * _wy_c + _hl_c * _vy_c],
                         [_mcx - _hw_c * _wx_c + _hl_c * _vx_c, _mcy - _hw_c * _wy_c + _hl_c * _vy_c],
                     ]
+                    _fx0 = max(0, int(math.floor(min(p[0] for p in _pts_cov))))
+                    _fy0 = max(0, int(math.floor(min(p[1] for p in _pts_cov))))
+                    _fx1 = min(W, int(math.ceil(max(p[0] for p in _pts_cov))))
+                    _fy1 = min(H, int(math.ceil(max(p[1] for p in _pts_cov))))
+                    if _fx1 <= _fx0 or _fy1 <= _fy0:
+                        continue
+                    if (
+                        (_has_black_border and _ii_mean(_ii_blk, _fy0, _fy1, _fx0, _fx1) > 0.10)
+                        or _ii_mean(_ii_shed, _fy0, _fy1, _fx0, _fx1) > 0.18
+                        or _ii_mean(_ii_fol, _fy0, _fy1, _fx0, _fx1) > 0.34
+                        or (_ii_mean(_ii_road, _fy0, _fy1, _fx0, _fx1) > 0.68 and _ii_mean(_ii_glass, _fy0, _fy1, _fx0, _fx1) < 0.04 and _ccf < 0.62)
+                    ):
+                        continue
                     _poly_cov = [[round(max(0.0, min(1280.0, p[0] * scaleX)), 1), round(max(0.0, min(720.0, p[1] * scaleY)), 1)] for p in _pts_cov]
                     _a_cov = max(1.0, float(cv2.contourArea(np.array(_poly_cov, dtype=np.float32))))
                     if _a_cov >= 1800.0:
@@ -5786,6 +5832,8 @@ def create_web_app(
                 for i_s in range(n_init_slots):
                     for j_s in range(i_s + 1, n_init_slots):
                         sa, sb = car_slots_info[i_s], car_slots_info[j_s]
+                        if sa.get('is_closeup') or sb.get('is_closeup'):
+                            continue
                         if abs(sa['vx'] * sb['vx'] + sa['vy'] * sb['vy']) < 0.85:
                             continue
                         vx = 0.5 * (sa['vx'] + sb['vx'])
@@ -5860,16 +5908,16 @@ def create_web_app(
                             roi_asph = float(np.count_nonzero(asphalt_mask[by0:by1, bx0:bx1][sub_m > 0])) / area_p
                             p10_r, p90_r = _fast_p10_p90(roi_l)
                             contrast_r = p90_r - p10_r
-                            _min_gl_lat = 0.14 if _n_yolo_cars >= 3 else 0.08
-                            _min_cnt_lat = 62.0 if _n_yolo_cars >= 3 else 52.0
+                            _min_gl_lat = 0.17 if _n_yolo_cars >= 2 else 0.08
+                            _min_cnt_lat = 68.0 if _n_yolo_cars >= 2 else 52.0
                             _lat_in_bounds = (valid_x_min + 22 <= ccx <= valid_x_max - 22 and valid_y_min + 16 <= ccy <= valid_y_max - 16)
-                            _lat_paint_ok = True
-                            if _n_yolo_cars >= 3:
+                            _lat_paint_ok = (_ii_mean(_ii_shed, by0, by1, bx0, bx1) <= 0.10)
+                            if _lat_paint_ok and _n_yolo_cars >= 2:
                                 _lp0, _lp1, _lp2, _lp3 = pts_640
                                 _v_lat_L = sample_strip_ratio(clean_paint_dil, _lp0[0], _lp0[1], _lp3[0], _lp3[1], n_pts=12, half_w=4)
                                 _v_lat_R = sample_strip_ratio(clean_paint_dil, _lp1[0], _lp1[1], _lp2[0], _lp2[1], n_pts=12, half_w=4)
-                                _lat_paint_ok = (_v_lat_L >= 0.16 or _v_lat_R >= 0.16) and roi_asph <= 0.22 and roi_gr <= 0.10 and roi_rd <= 0.42
-                            if _lat_in_bounds and _lat_paint_ok and roi_gr <= 0.14 and roi_rd <= 0.48 and contrast_r >= _min_cnt_lat and (roi_gl >= _min_gl_lat or (_n_yolo_cars < 3 and (roi_cl >= 0.18 or roi_drk >= 0.22))):
+                                _lat_paint_ok = (_v_lat_L >= 0.16 and _v_lat_R >= 0.16) and roi_asph <= 0.20 and roi_gr <= 0.10 and roi_rd <= 0.36
+                            if _lat_in_bounds and _lat_paint_ok and roi_gr <= 0.14 and roi_rd <= 0.44 and contrast_r >= _min_cnt_lat and (roi_gl >= _min_gl_lat or (_n_yolo_cars < 2 and (roi_cl >= 0.18 or roi_drk >= 0.22))):
                                 poly = [[round(p[0]*scaleX, 1), round(p[1]*scaleY, 1)] for p in pts_640]
                                 kept_cars.append([bx0, by0, bx1, by1, 0.86, 'lattice'])
                                 computed_slots.append({
@@ -6096,6 +6144,8 @@ def create_web_app(
                 sx1, sy1 = min(W, x0 + bw_q), min(H, y0 + bh_q)
                 if sx1 - sx0 < 12 or sy1 - sy0 < 12:
                     return False
+                if _ii_mean(_ii_shed, sy0, sy1, sx0, sx1) > 0.12 or (_has_black_border and _ii_mean(_ii_blk, sy0, sy1, sx0, sx1) > 0.06):
+                    return False
                 if _ii_mean(_ii_fol, sy0, sy1, sx0, sx1) > 0.18:
                     return False
                 if _ii_mean(_ii_road, sy0, sy1, sx0, sx1) < (0.34 if is_bright_concrete else 0.42):
@@ -6126,6 +6176,25 @@ def create_web_app(
                 has_car_below = any(abs(c_info['mcx'] - center[0]) <= 95.0 and c_info['mcy'] > center[1] + 58.0 for c_info in car_slots_info)
                 if has_car_above and has_car_below:
                     return False
+                _qp0, _qp1, _qp2, _qp3 = pts_640
+                _qax_x = 0.5 * ((_qp3[0] - _qp0[0]) + (_qp2[0] - _qp1[0]))
+                _qax_y = 0.5 * ((_qp3[1] - _qp0[1]) + (_qp2[1] - _qp1[1]))
+                _qan = math.hypot(_qax_x, _qax_y)
+                if _qan > 1e-3:
+                    _qvx, _qvy = _qax_x / _qan, _qax_y / _qan
+                    _qwx, _qwy = _qvy, -_qvx
+                    has_car_fore = any(
+                        abs((c_info['mcx'] - center[0]) * _qwx + (c_info['mcy'] - center[1]) * _qwy) <= 95.0
+                        and ((c_info['mcx'] - center[0]) * _qvx + (c_info['mcy'] - center[1]) * _qvy) < -58.0
+                        for c_info in car_slots_info
+                    )
+                    has_car_aft = any(
+                        abs((c_info['mcx'] - center[0]) * _qwx + (c_info['mcy'] - center[1]) * _qwy) <= 95.0
+                        and ((c_info['mcx'] - center[0]) * _qvx + (c_info['mcy'] - center[1]) * _qvy) > 58.0
+                        for c_info in car_slots_info
+                    )
+                    if has_car_fore and has_car_aft:
+                        return False
                 shrunk = (center + 0.65 * (pts_arr - center)).astype(np.int32)
                 sx0, sy0 = max(0, x0), max(0, y0)
                 sx1, sy1 = min(W, x0 + bw_q), min(H, y0 + bh_q)
@@ -6178,7 +6247,7 @@ def create_web_app(
                     ((end_LT >= 0.22 and end_RT >= 0.22) or (end_LB >= 0.22 and end_RB >= 0.22))
                     and (
                         ends_hit >= 3
-                        or (s3c_hits >= 2 and s3c_best >= 0.62 and conc_r >= 0.64 and in_contrast <= 46.0 and (v_paint_L + v_paint_R) >= 0.24)
+                        or (s3c_hits >= 2 and s3c_best >= 0.65 and conc_r >= 0.66 and in_contrast <= 44.0 and (v_paint_L + v_paint_R) >= 0.36 and min(mid_L, mid_R) >= 0.14)
                     )
                 )
                 has_neural_boost = (s3c_hits >= 2 and s3c_best >= 0.52)
@@ -6465,7 +6534,7 @@ def create_web_app(
                                 pts_640 = [p0, p1, p2, p3] if v_dir > 0 else [p3, p2, p1, p0]
                                 # Verify real white paint at BOTH sides (T-stems) + clean empty concrete interior
                                 s3_cnt, _ = _count_slot_3c_support(pts_640)
-                                if s3_cnt >= 2 and quad_is_free_and_valid(pts_640, min_v_each=0.18, min_v_sum=0.40, min_h_max=0.14, max_drk=0.07, require_mid_stem=False):
+                                if s3_cnt >= 2 and quad_is_free_and_valid(pts_640, min_v_each=0.18, min_v_sum=0.40, min_h_max=0.14, max_drk=0.07, require_mid_stem=True):
                                     poly_1280 = [[round(p[0]*scaleX, 1), round(p[1]*scaleY, 1)] for p in pts_640]
                                     a_free = max(1.0, float(cv2.contourArea(np.array(poly_1280, dtype=np.float32))))
                                     if a_free < 3600.0 or a_free > 34000.0 or _is_slot_dup(poly_1280, a_free): continue

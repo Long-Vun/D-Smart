@@ -43,6 +43,48 @@ def _median_float(vals: List[float]) -> float:
     return 0.5 * (float(s[mid - 1]) + float(s[mid]))
 
 
+def _identity_sim() -> Dict[str, float]:
+    return {"a": 1.0, "b": 0.0, "tx": 0.0, "ty": 0.0}
+
+
+def _compose_sim(s: Dict[str, float], m: Dict[str, float]) -> Dict[str, float]:
+    return {
+        "a": float(s["a"]) * float(m["a"]) - float(s["b"]) * float(m["b"]),
+        "b": float(s["a"]) * float(m["b"]) + float(s["b"]) * float(m["a"]),
+        "tx": float(s["a"]) * float(m["tx"]) - float(s["b"]) * float(m["ty"]) + float(s["tx"]),
+        "ty": float(s["b"]) * float(m["tx"]) + float(s["a"]) * float(m["ty"]) + float(s["ty"]),
+    }
+
+
+def _invert_sim(m: Dict[str, float]) -> Dict[str, float]:
+    a = float(m.get("a", 1.0))
+    b = float(m.get("b", 0.0))
+    tx = float(m.get("tx", 0.0))
+    ty = float(m.get("ty", 0.0))
+    det = a * a + b * b
+    if det < 1e-6:
+        return _identity_sim()
+    ia = a / det
+    ib = -b / det
+    return {
+        "a": ia,
+        "b": ib,
+        "tx": -(ia * tx - ib * ty),
+        "ty": -(ib * tx + ia * ty),
+    }
+
+
+def _apply_sim(m: Dict[str, float], x: float, y: float) -> Tuple[float, float]:
+    dx = x - 640.0
+    dy = y - 360.0
+    a = float(m.get("a", 1.0))
+    b = float(m.get("b", 0.0))
+    return (
+        640.0 + a * dx - b * dy + float(m.get("tx", 0.0)),
+        360.0 + b * dx + a * dy + float(m.get("ty", 0.0)),
+    )
+
+
 class PatrolLapManager:
     """Thread-safe full-lot spatiotemporal inference engine across a UAV patrol lap."""
 
@@ -62,6 +104,7 @@ class PatrolLapManager:
         self._origin_lon: Optional[float] = None
         self._world_cam_x: float = 0.0
         self._world_cam_y: float = 0.0
+        self._world_sim: Dict[str, float] = _identity_sim()
         self._prev_frame_anchors: List[Tuple[float, float, str, str]] = []
         self._last_coord_mode: str = "world_px"
         self._last_scan: Dict[str, Any] = {
@@ -99,6 +142,7 @@ class PatrolLapManager:
         self._origin_lon = None
         self._world_cam_x = 0.0
         self._world_cam_y = 0.0
+        self._world_sim = _identity_sim()
         self._prev_frame_anchors = []
         self._last_coord_mode = "world_px"
         self._last_scan = {
@@ -279,6 +323,9 @@ class PatrolLapManager:
         ox = float(world_offset[0]) if world_offset and len(world_offset) >= 2 else 0.0
         oy = float(world_offset[1]) if world_offset and len(world_offset) >= 2 else 0.0
         self._last_coord_mode = "world_px"
+        if ox == 0.0 and oy == 0.0:
+            wx, wy = _apply_sim(self._world_sim, cx_1280, cy_1280)
+            return ("world_px", wx, wy)
         return (
             "world_px",
             cx_1280 - self._world_cam_x + ox,
@@ -296,6 +343,7 @@ class PatrolLapManager:
         gps: Optional[Dict[str, Any]] = None,
         world_offset: Tuple[float, float] = (0.0, 0.0),
         cam_step: Optional[Tuple[float, float]] = None,
+        cam_step_sim: Optional[Dict[str, float]] = None,
         scene_is_parking_lot: bool = True,
         waypoint_seq: Optional[int] = None,
     ) -> Dict[str, Any]:
@@ -374,13 +422,33 @@ class PatrolLapManager:
             ox = float(world_offset[0]) if world_offset and len(world_offset) >= 2 else 0.0
             oy = float(world_offset[1]) if world_offset and len(world_offset) >= 2 else 0.0
             if not has_gps:
-                if cam_step is not None and (abs(float(cam_step[0])) + abs(float(cam_step[1])) > 0.2):
-                    self._world_cam_x += float(cam_step[0])
-                    self._world_cam_y += float(cam_step[1])
+                if cam_step_sim is not None and (
+                    abs(float(cam_step_sim.get("b", 0.0))) > 0.002
+                    or abs(float(cam_step_sim.get("a", 1.0)) - 1.0) > 0.002
+                    or math.hypot(float(cam_step_sim.get("tx", 0.0)), float(cam_step_sim.get("ty", 0.0))) > 0.2
+                ):
+                    next_w = _compose_sim(self._world_sim, _invert_sim(cam_step_sim))
+                    sc_w = math.hypot(next_w["a"], next_w["b"]) or 1.0
+                    c_sc = max(0.65, min(1.55, sc_w))
+                    fac = c_sc / sc_w
+                    self._world_sim = {
+                        "a": next_w["a"] * fac,
+                        "b": next_w["b"] * fac,
+                        "tx": next_w["tx"],
+                        "ty": next_w["ty"],
+                    }
+                    self._world_cam_x = -self._world_sim["tx"]
+                    self._world_cam_y = -self._world_sim["ty"]
+                elif cam_step is not None and (abs(float(cam_step[0])) + abs(float(cam_step[1])) > 0.2):
+                    self._world_sim = _compose_sim(self._world_sim, {"a": 1.0, "b": 0.0, "tx": -float(cam_step[0]), "ty": -float(cam_step[1])})
+                    self._world_cam_x = -self._world_sim["tx"]
+                    self._world_cam_y = -self._world_sim["ty"]
                 elif ox == 0.0 and oy == 0.0:
                     step_dx, step_dy = self._estimate_constellation_step(self._prev_frame_anchors, cur_anchors)
-                    self._world_cam_x += step_dx
-                    self._world_cam_y += step_dy
+                    if step_dx != 0.0 or step_dy != 0.0:
+                        self._world_sim = _compose_sim(self._world_sim, {"a": 1.0, "b": 0.0, "tx": -step_dx, "ty": -step_dy})
+                        self._world_cam_x = -self._world_sim["tx"]
+                        self._world_cam_y = -self._world_sim["ty"]
 
             self._prev_frame_anchors = cur_anchors
 
@@ -537,7 +605,7 @@ class PatrolLapManager:
                 item = cur_veh_items[di]
                 v = item["raw"]
                 rec = self._vehicle_registry[ri]
-                conf_v = min(0.99, max(0.50, float(v.get("confidence") or 0.85)))
+                conf_v = min(0.99, max(0.15, float(v.get("confidence") or 0.85)))
                 n = rec["seen_count"] + 1
                 rec["seen_count"] = n
                 alpha = max(0.08, 1.0 / float(min(n, 12)))
@@ -557,7 +625,7 @@ class PatrolLapManager:
                 if di in used_veh_det:
                     continue
                 v = item["raw"]
-                conf_v = min(0.99, max(0.50, float(v.get("confidence") or 0.85)))
+                conf_v = min(0.99, max(0.15, float(v.get("confidence") or 0.85)))
                 self._vehicle_registry.append(
                     {
                         "coord_mode": item["coord_mode"],
@@ -693,7 +761,7 @@ class PatrolLapManager:
             if best_s is not None:
                 if -1.0 < best_s["occ_log_odds"] <= 0.12 and vrec["seen_count"] >= min_seen and vrec["max_conf"] >= 0.65:
                     best_s["occ_log_odds"] += 0.9
-            else:
+            elif float(vrec.get("max_conf", 0.0)) >= 0.60:
                 unslotted_vehicles += 1
 
         occ_slots = sum(1 for rec in merged_slots if rec["occ_log_odds"] > 0.08)

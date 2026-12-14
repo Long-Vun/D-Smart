@@ -535,6 +535,66 @@ class PatrolReportTests(unittest.TestCase):
         self.assertEqual(summary["total_vehicles"], 4)
         self.assertGreaterEqual(summary["reasoning"]["noise_rejected"], 1)
 
+    def test_rotating_camera_cam_step_sim_and_low_conf_unslotted_rejection(self):
+        import math
+
+        mgr = PatrolLapManager()
+        mgr.start_lap(source="uav_yaw_90", trigger_start="auto")
+
+        bays = [(260.0, 220.0), (480.0, 220.0), (700.0, 220.0), (920.0, 220.0)]
+
+        def _rot_pt(x, y, ang_rad):
+            dx, dy = x - 640.0, y - 360.0
+            ca, sa = math.cos(ang_rad), math.sin(ang_rad)
+            return (640.0 + ca * dx - sa * dy, 360.0 + sa * dx + ca * dy)
+
+        prev_ang = 0.0
+        for step_idx in range(10):
+            cur_ang = (step_idx * 10.0) * math.pi / 180.0
+            d_ang = cur_ang - prev_ang
+            prev_ang = cur_ang
+            step_sim = None if step_idx == 0 else {"a": math.cos(d_ang), "b": math.sin(d_ang), "tx": 0.0, "ty": 0.0}
+
+            slots_t, vehs_t = [], []
+            for idx, (bx, by) in enumerate(bays):
+                cx, cy = _rot_pt(bx, by, cur_ang)
+                occ = idx < 3
+                poly = [
+                    list(_rot_pt(bx - 38.0, by - 48.0, cur_ang)),
+                    list(_rot_pt(bx + 38.0, by - 48.0, cur_ang)),
+                    list(_rot_pt(bx + 38.0, by + 48.0, cur_ang)),
+                    list(_rot_pt(bx - 38.0, by + 48.0, cur_ang)),
+                ]
+                slots_t.append({
+                    "polygon_xy": poly,
+                    "occupancy": "occupied" if occ else "free",
+                    "confidence": 0.91,
+                    "candidate_vehicle_ids": [idx] if occ else [],
+                })
+                if occ:
+                    vehs_t.append({
+                        "vehicle_index": idx,
+                        "bbox_xyxy": [cx - 30.0, cy - 30.0, cx + 30.0, cy + 30.0],
+                        "center_xy": [cx, cy],
+                        "confidence": 0.90,
+                    })
+            # Inject recurring low-confidence (0.38) false positive far outside any bay
+            fx, fy = _rot_pt(1080.0, 560.0, cur_ang)
+            vehs_t.append({
+                "vehicle_index": 77,
+                "bbox_xyxy": [fx - 45.0, fy - 45.0, fx + 45.0, fy + 45.0],
+                "center_xy": [fx, fy],
+                "confidence": 0.38,
+            })
+            mgr.ingest_frame(vehs_t, slots_t, cam_step_sim=step_sim, scene_is_parking_lot=True)
+
+        rep = mgr.complete_lap(trigger_reason="manual")
+        self.assertEqual(rep["total_slots"], 4)
+        self.assertEqual(rep["occupied_slots"], 3)
+        self.assertEqual(rep["free_slots"], 1)
+        self.assertEqual(rep["total_vehicles"], 3)
+        self.assertEqual(rep["reasoning"]["unslotted_vehicles"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

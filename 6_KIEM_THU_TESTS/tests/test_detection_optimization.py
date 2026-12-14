@@ -530,6 +530,47 @@ class DetectionOptimizationTests(unittest.TestCase):
                 pusher._drain_ws_incoming()
             self.assertEqual(len(fake_ws_sock._rx), 0)
 
+    def test_top_blue_shed_left_pillarbox_and_aisle_tjunction_rejection(self) -> None:
+        # Synthetic overhead rotated lot: dark left pillarbox, blue motorbike shed roof at TOP (y<=75),
+        # real parked cars on concrete, and empty aisle below with only top horizontal paint caps (no side stems).
+        img = np.full((360, 640, 3), 164, dtype=np.uint8)
+        img[:, 0:68] = (20, 22, 24)         # Left dark pillarbox bar
+        img[0:72, 68:640] = (182, 128, 72)  # Top blue motorbike shed roof (BGR)
+        # Draw white bay lines for real upper row (y=88..185) + parked cars
+        for x in (110, 175, 240, 305, 370):
+            cv2.line(img, (x, 88), (x, 185), (242, 242, 242), 3)
+        cv2.line(img, (110, 88), (370, 88), (242, 242, 242), 3)
+        for bx in (118, 183, 248):
+            cv2.rectangle(img, (bx, 96), (bx + 48, 178), (228, 228, 232), -1)
+            cv2.rectangle(img, (bx + 6, 114), (bx + 42, 138), (36, 40, 46), -1)
+        # Aisle white dashes below (y=260) WITHOUT side stems -> must not spawn phantom free slots in aisle
+        for x in (130, 210, 290, 370):
+            cv2.line(img, (x, 260), (x + 28, 260), (240, 240, 240), 3)
+
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        self.assertTrue(ok)
+        r = self.client.post(
+            "/api/frame/infer_dual_raw",
+            content=buf.tobytes(),
+            headers={"Content-Type": "image/jpeg", "X-Session-Token": self.token, "X-Reset-Cache": "1"},
+        )
+        self.assertEqual(r.status_code, 200)
+        d = r.json()
+        self.assertEqual(d["status"], "ok")
+        ab = d.get("active_bounds") or [0.0, 0.0, 640.0, 360.0]
+        self.assertGreaterEqual(ab[0], 64.0)
+        for v in d["vehicles"]:
+            bx = v["bbox_xyxy"]
+            vcx, vcy = 0.5 * (bx[0] + bx[2]), 0.5 * (bx[1] + bx[3])
+            self.assertGreaterEqual(vcx, ab[0] + 4.0, f"Pillarbox vehicle FP: {bx}")
+            self.assertGreaterEqual(vcy, 68.0, f"Top blue shed vehicle FP: {bx}")
+        for s in d["slots"]:
+            pts = s["polygon_xy"]
+            scx = sum(p[0] for p in pts) / len(pts)
+            scy = sum(p[1] for p in pts) / len(pts)
+            self.assertGreaterEqual(scx, ab[0] - 2.0, f"Pillarbox slot FP: {pts}")
+            self.assertFalse(scy > 240.0 and s.get("occupancy") == "occupied", f"Aisle occupied FP: {pts}")
+
 
 if __name__ == "__main__":
     unittest.main()
