@@ -148,12 +148,13 @@ def _preload_torch_models() -> None:
                         if pt.is_file():
                             try:
                                 m = _YOLO(str(pt))
+                                warm_passes = 1 if dev == "cpu" else 2
                                 if _th is not None:
                                     with _th.inference_mode():
-                                        for _ in range(2):
+                                        for _ in range(warm_passes):
                                             m.predict(dummy, device=dev, conf=0.25, iou=0.45, save=False, verbose=False)
                                 else:
-                                    for _ in range(2):
+                                    for _ in range(warm_passes):
                                         m.predict(dummy, device=dev, conf=0.25, iou=0.45, save=False, verbose=False)
                                 globals()[gname] = m
                             except Exception:
@@ -4219,7 +4220,9 @@ def create_web_app(
                     if _prev_slot_cache is not None and _prev_slot_cache[1].shape == _thumb_s.shape:
                         _cache_age_s = _now_perf_s - _prev_slot_cache[0]
                         _cache_diff = float(np.mean(np.abs(_thumb_s.astype(np.int16) - _prev_slot_cache[1].astype(np.int16))))
-                        if _cache_age_s < 0.35 and _cache_diff < 1.8:
+                        _slot_cache_ttl = 2.8 if _t_dev == 'cpu' else 0.35
+                        _slot_cache_diff = 2.2 if _t_dev == 'cpu' else 1.8
+                        if _cache_age_s < _slot_cache_ttl and _cache_diff < _slot_cache_diff:
                             _reuse_slot_cache = True
 
                     if _th_inf is not None:

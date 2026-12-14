@@ -166,7 +166,7 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
         html_src = (ROOT / "1_MO_WEB" / "d_smart_park_web.html").read_text(encoding="utf-8")
 
         self.assertLess(len(html_src.encode("utf-8")), 160000)
-        self.assertIn("dsmart_app.js?v=20261214h", html_src)
+        self.assertIn("dsmart_app.js?v=20261214i", html_src)
         self.assertIn("btnApWebSerial", html_src)
         self.assertIn("aspect-video", html_src)
         self.assertNotIn("max-w-[1031px]", html_src)
@@ -201,6 +201,10 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
         self.assertIn("frameFreezeCount", app_js)
         self.assertIn("lastDecodedPerf", app_js)
         self.assertIn("oldBmp !== apv.currentBitmap", app_js)
+        self.assertIn("_lastBackendAppliedFrameId", app_js)
+        self.assertIn("_lastBackendRttMs", app_js)
+        self.assertIn("isSlowCloudBackend", app_js)
+        self.assertNotIn("const curFrame = appState.dynamicVideoDetections?.frame_id || 0;", app_js)
 
         srv_src = (ROOT / "1_MO_WEB" / "d_smart_park_web_server.py").read_text(encoding="utf-8")
         self.assertIn("cap.grab()", srv_src)
