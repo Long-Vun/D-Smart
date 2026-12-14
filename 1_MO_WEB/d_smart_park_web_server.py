@@ -5690,7 +5690,10 @@ def create_web_app(
 
             # Step 3A-1b: Guaranteed Tight 1-to-1 Occupied Slot Coverage for any verified car still lacking a slot
             if kept_cars:
-                _dom_axes_cov = [(info['vx'], info['vy'], info['mcx'], info['mcy']) for info in car_slots_info]
+                _dom_axes_cov = [
+                    (info['vx'], info['vy'], info['mcx'], info['mcy'], 0.48 * info['bay_w'], 0.48 * info['bay_l'])
+                    for info in car_slots_info
+                ]
                 for _c_idx, _c in enumerate(kept_cars):
                     _cx1, _cy1, _cx2, _cy2, _ccf, _cch = _c
                     _mcx, _mcy = 0.5 * (_cx1 + _cx2), 0.5 * (_cy1 + _cy2)
@@ -5704,19 +5707,25 @@ def create_web_app(
                     if _already_covered:
                         continue
                     _bw_c, _bh_c = max(16.0, float(_cx2 - _cx1)), max(16.0, float(_cy2 - _cy1))
-                    # Borrow nearest row car orientation if available, else box principal axis
+                    # Borrow nearest row car orientation & proportions if available, else box principal axis
                     _vx_c, _vy_c = (0.0, 1.0) if _bh_c >= _bw_c else (1.0, 0.0)
                     _best_ax_d = 180.0
-                    for _avx, _avy, _amx, _amy in _dom_axes_cov:
+                    _ref_hw, _ref_hl = None, None
+                    for _avx, _avy, _amx, _amy, _arhw, _arhl in _dom_axes_cov:
                         _ad = math.hypot(_amx - _mcx, _amy - _mcy)
                         if _ad < _best_ax_d:
                             _best_ax_d = _ad
                             _vx_c, _vy_c = _avx, _avy
+                            if _ad <= 140.0:
+                                _ref_hw, _ref_hl = _arhw, _arhl
                     if _vy_c < 0 or (abs(_vy_c) < 1e-4 and _vx_c < 0):
                         _vx_c, _vy_c = -_vx_c, -_vy_c
                     _wx_c, _wy_c = _vy_c, -_vx_c
                     _hw_c = max(14.0, min(30.0, 0.43 * min(_bw_c, _bh_c)))
                     _hl_c = max(24.0, min(58.0, 0.46 * max(_bw_c, _bh_c)))
+                    if _ref_hw is not None and _ref_hl is not None:
+                        _hw_c = max(14.0, min(32.0, 0.45 * _hw_c + 0.55 * _ref_hw))
+                        _hl_c = max(24.0, min(62.0, 0.45 * _hl_c + 0.55 * _ref_hl))
                     _pts_cov = [
                         [_mcx - _hw_c * _wx_c - _hl_c * _vx_c, _mcy - _hw_c * _wy_c - _hl_c * _vy_c],
                         [_mcx + _hw_c * _wx_c - _hl_c * _vx_c, _mcy + _hw_c * _wy_c - _hl_c * _vy_c],

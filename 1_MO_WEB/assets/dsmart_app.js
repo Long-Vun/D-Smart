@@ -321,6 +321,7 @@
       prevDetCumDy: 0.0,
       prevDetCumSeq: 0,
       liveSim: { a: 1.0, b: 0.0, tx: 0.0, ty: 0.0 },
+      dispLiveSim: { a: 1.0, b: 0.0, tx: 0.0, ty: 0.0 },
       cumSim: { a: 1.0, b: 0.0, tx: 0.0, ty: 0.0 },
       prevDetCumSim: { a: 1.0, b: 0.0, tx: 0.0, ty: 0.0 },
       activeBounds: [0.0, 0.0, 1280.0, 720.0],
@@ -398,9 +399,9 @@
     }
 
     function _bakeLiveOffsetIntoDisp() {
-      const M = _motionState.liveSim || _identitySim();
-      const dx1280 = _motionState.liveDx1280 || M.tx || 0.0;
-      const dy1280 = _motionState.liveDy1280 || M.ty || 0.0;
+      const M = _motionState.dispLiveSim || _motionState.liveSim || _identitySim();
+      const dx1280 = M.tx || _motionState.liveDx1280 || 0.0;
+      const dy1280 = M.ty || _motionState.liveDy1280 || 0.0;
       const hasSim = Math.abs(M.b) > 1e-4 || Math.abs(M.a - 1.0) > 1e-4;
       if (!hasSim && Math.abs(dx1280) < 0.05 && Math.abs(dy1280) < 0.05) return;
       const c = document.getElementById('dualViewportCanvas');
@@ -667,6 +668,10 @@
       b = dScale * Math.sin(dTheta);
       tx = nx - (a * mx - b * my);
       ty = ny - (b * mx + a * my);
+      if (dTheta === 0.0 && dScale === 1.0 && Math.hypot(tx, ty) < 0.65) {
+        tx = 0.0;
+        ty = 0.0;
+      }
       return {
         ok: true,
         sim: { a, b, tx, ty },
@@ -690,6 +695,7 @@
       _motionState.prevDetCumDy = 0.0;
       _motionState.prevDetCumSeq = _motionState.cumSeq;
       _motionState.liveSim = _identitySim();
+      _motionState.dispLiveSim = _identitySim();
       _motionState.cumSim = _identitySim();
       _motionState.prevDetCumSim = _identitySim();
       _motionState.activeBounds = [0.0, 0.0, 1280.0, 720.0];
@@ -2556,37 +2562,50 @@
               bestT.cvx = 0;
               bestT.cvy = 0;
             } else {
-              const smoothedPoly = [];
+              let smoothedPoly = [];
               const nextVx = [0, 0, 0, 0];
               const nextVy = [0, 0, 0, 0];
+              const preds = [];
+              let maxCorn = 0.0;
+              let sumCorn = 0.0;
 
               for (let k = 0; k < 4; k++) {
                 const pNew = pts[k];
                 const pPrev = bestT.polygon_xy[(k + bestRot) % 4];
                 const vxPrev = bestT.vx[(k + bestRot) % 4] || 0;
                 const vyPrev = bestT.vy[(k + bestRot) % 4] || 0;
-
-                // Blend from optical-flow-warped vertex (or damped velocity prediction) to eliminate jitter & overshoot
                 const pPredX = hasFlowStep ? pPrev[0] : (pPrev[0] + vxPrev * 0.25);
                 const pPredY = hasFlowStep ? pPrev[1] : (pPrev[1] + vyPrev * 0.25);
                 const dCorner = Math.hypot(pNew[0] - pPredX, pNew[1] - pPredY);
+                if (dCorner > maxCorn) maxCorn = dCorner;
+                sumCorn += dCorner;
+                preds.push({ pNew, pPrev, vxPrev, vyPrev, pPredX, pPredY });
+              }
 
-                let sx, sy;
-                if (dCorner < 2.2) {
-                  sx = pPrev[0];
-                  sy = pPrev[1];
-                  nextVx[k] = vxPrev * 0.25;
-                  nextVy[k] = vyPrev * 0.25;
-                } else {
-                  const a = dCorner <= 20.0
-                    ? (0.38 + 0.34 * ((dCorner - 2.2) / 17.8))
-                    : Math.min(0.92, 0.72 + (dCorner - 20.0) * 0.015);
-                  sx = +Math.max(0, Math.min(1280, pPredX * (1 - a) + pNew[0] * a)).toFixed(1);
-                  sy = +Math.max(0, Math.min(720, pPredY * (1 - a) + pNew[1] * a)).toFixed(1);
-                  nextVx[k] = Math.max(-20, Math.min(20, vxPrev * 0.45 + (sx - pPrev[0]) * 0.55));
-                  nextVy[k] = Math.max(-20, Math.min(20, vyPrev * 0.45 + (sy - pPrev[1]) * 0.55));
+              if (maxCorn < 1.8) {
+                for (let k = 0; k < 4; k++) {
+                  const pr = preds[k];
+                  smoothedPoly.push([pr.pPrev[0], pr.pPrev[1]]);
+                  nextVx[k] = pr.vxPrev * 0.25;
+                  nextVy[k] = pr.vyPrev * 0.25;
                 }
-                smoothedPoly.push([sx, sy]);
+              } else {
+                const meanCorn = sumCorn * 0.25;
+                const a = meanCorn <= 20.0
+                  ? (0.40 + 0.35 * ((meanCorn - 1.8) / 18.2))
+                  : Math.min(0.92, 0.75 + (meanCorn - 20.0) * 0.015);
+                for (let k = 0; k < 4; k++) {
+                  const pr = preds[k];
+                  const sx = +Math.max(0, Math.min(1280, pr.pPredX * (1 - a) + pr.pNew[0] * a)).toFixed(1);
+                  const sy = +Math.max(0, Math.min(720, pr.pPredY * (1 - a) + pr.pNew[1] * a)).toFixed(1);
+                  smoothedPoly.push([sx, sy]);
+                  nextVx[k] = Math.max(-20, Math.min(20, pr.vxPrev * 0.45 + (sx - pr.pPrev[0]) * 0.55));
+                  nextVy[k] = Math.max(-20, Math.min(20, pr.vyPrev * 0.45 + (sy - pr.pPrev[1]) * 0.55));
+                }
+                const frSmooth = globalPolyFrame(smoothedPoly);
+                if (frSmooth) {
+                  smoothedPoly = globalFrameToPoly(frSmooth);
+                }
               }
 
               bestT.polygon_xy = smoothedPoly;
@@ -3755,6 +3774,7 @@
               _motionState.prevDetCumSeq = _motionState.cumSeq || 0;
               _motionState.prevDetCumSim = { ...(_motionState.cumSim || _identitySim()) };
               _motionState.liveSim = _identitySim();
+              _motionState.dispLiveSim = _identitySim();
               _motionState.liveDx1280 = 0.0;
               _motionState.liveDy1280 = 0.0;
             }
@@ -4392,6 +4412,7 @@
         }
       } else if (!isMotionTrackableMedia) {
         _motionState.liveSim = _identitySim();
+        _motionState.dispLiveSim = _identitySim();
         _motionState.liveDx1280 = 0.0;
         _motionState.liveDy1280 = 0.0;
       }
@@ -4411,8 +4432,36 @@
       const dtMs = _dispInterpolation.lastFramePerf ? Math.min(60, Math.max(4, nowPerf - _dispInterpolation.lastFramePerf)) : 16.6;
       _dispInterpolation.lastFramePerf = nowPerf;
       const isLivePlaying = Boolean(appState.isStreaming && !appState.userPausedVideo);
-      const lerpBase = isLivePlaying ? (1.0 - Math.exp(-28.0 * (dtMs / 1000.0))) : 1.0;
-      const lSim = _motionState.liveSim || _identitySim();
+      const lerpBase = isLivePlaying ? (1.0 - Math.exp(-18.0 * (dtMs / 1000.0))) : 1.0;
+      const targetSim = _motionState.liveSim || _identitySim();
+      let dispSim = _motionState.dispLiveSim || (_motionState.dispLiveSim = { ...targetSim });
+      let anySimMoved = false;
+      if (isLivePlaying) {
+        const dTx = targetSim.tx - dispSim.tx;
+        const dTy = targetSim.ty - dispSim.ty;
+        const dA = targetSim.a - dispSim.a;
+        const dB = targetSim.b - dispSim.b;
+        const distT = Math.hypot(dTx, dTy);
+        const distR = Math.hypot(dA, dB);
+        if (distT > 35.0 || distR > 0.08) {
+          dispSim.a = targetSim.a; dispSim.b = targetSim.b;
+          dispSim.tx = targetSim.tx; dispSim.ty = targetSim.ty;
+        } else if (distT > 0.08 || distR > 0.0005) {
+          const simAlpha = 1.0 - Math.exp(-26.0 * (dtMs / 1000.0));
+          dispSim.a += dA * simAlpha;
+          dispSim.b += dB * simAlpha;
+          dispSim.tx += dTx * simAlpha;
+          dispSim.ty += dTy * simAlpha;
+          anySimMoved = true;
+        } else {
+          dispSim.a = targetSim.a; dispSim.b = targetSim.b;
+          dispSim.tx = targetSim.tx; dispSim.ty = targetSim.ty;
+        }
+      } else {
+        dispSim.a = targetSim.a; dispSim.b = targetSim.b;
+        dispSim.tx = targetSim.tx; dispSim.ty = targetSim.ty;
+      }
+      const lSim = { ...dispSim };
       const simCx = 640.0 * scaleX;
       const simCy = 360.0 * scaleY;
       const simTx = lSim.tx * scaleX;
@@ -4426,8 +4475,8 @@
           simCy + lSim.b * dx + lSim.a * dy + simTy
         ];
       };
-      const liveOffX = _motionState.liveDx1280 * scaleX;
-      const liveOffY = _motionState.liveDy1280 * scaleY;
+      const liveOffX = simTx;
+      const liveOffY = simTy;
       const bMinX = ((_motionState.activeBounds ? _motionState.activeBounds[0] : 0.0)) * scaleX;
       const bMinY = ((_motionState.activeBounds ? _motionState.activeBounds[1] : 0.0)) * scaleY;
       const bMaxX = ((_motionState.activeBounds ? _motionState.activeBounds[2] : 1280.0)) * scaleX;
@@ -4499,15 +4548,20 @@
               }
             }
           }
+          let maxCornDisp = 0.0;
           for (let k = 0; k < targetPts.length; k++) {
             const tk = targetPts[(k + bestRot) % targetPts.length];
             const dCorn = Math.hypot(tk[0] - disp.pts[k][0], tk[1] - disp.pts[k][1]);
-            if (dCorn > 0.75) {
-              const aUse = dCorn > 85.0 ? 1.0 : lerpBase;
+            if (dCorn > maxCornDisp) maxCornDisp = dCorn;
+          }
+          if (maxCornDisp > 0.55) {
+            const aUse = maxCornDisp > 85.0 ? 1.0 : lerpBase;
+            for (let k = 0; k < targetPts.length; k++) {
+              const tk = targetPts[(k + bestRot) % targetPts.length];
               disp.pts[k][0] += (tk[0] - disp.pts[k][0]) * aUse;
               disp.pts[k][1] += (tk[1] - disp.pts[k][1]) * aUse;
-              anyDispMoved = true;
             }
+            anyDispMoved = true;
           }
         }
       }
@@ -4525,10 +4579,10 @@
           anyDispMoved = true;
         }
       }
-      _lastRenderHadDispMotion = anyDispMoved;
+      _lastRenderHadDispMotion = anyDispMoved || anySimMoved;
 
       const pathsKey = `${_packetCacheKey}|${appState.hoveredSlotIndex}|${appState.lockedSlotIndex}|${appState.hoveredVehicleIndex}|${Math.round(lSim.a * 1000)}|${Math.round(lSim.b * 1000)}|${Math.round(liveOffX * 4)}|${Math.round(liveOffY * 4)}`;
-      const needRebuild = !_cachedCanvasPaths || (_canvasPathsKey !== pathsKey) || anyDispMoved;
+      const needRebuild = !_cachedCanvasPaths || (_canvasPathsKey !== pathsKey) || anyDispMoved || anySimMoved;
 
       if (needRebuild) {
         _canvasPathsKey = pathsKey;
@@ -4550,14 +4604,10 @@
             const tp1 = _xformCanvasPt(rawPts[1][0], rawPts[1][1]);
             const tp2 = _xformCanvasPt(rawPts[2][0], rawPts[2][1]);
             const tp3 = _xformCanvasPt(rawPts.length > 3 ? rawPts[3][0] : rawPts[0][0], rawPts.length > 3 ? rawPts[3][1] : rawPts[0][1]);
-            const p0x = Math.max(bMinX, Math.min(bMaxX, tp0[0]));
-            const p0y = Math.max(bMinY, Math.min(bMaxY, tp0[1]));
-            const p1x = Math.max(bMinX, Math.min(bMaxX, tp1[0]));
-            const p1y = Math.max(bMinY, Math.min(bMaxY, tp1[1]));
-            const p2x = Math.max(bMinX, Math.min(bMaxX, tp2[0]));
-            const p2y = Math.max(bMinY, Math.min(bMaxY, tp2[1]));
-            const p3x = Math.max(bMinX, Math.min(bMaxX, tp3[0]));
-            const p3y = Math.max(bMinY, Math.min(bMaxY, tp3[1]));
+            const p0x = tp0[0], p0y = tp0[1];
+            const p1x = tp1[0], p1y = tp1[1];
+            const p2x = tp2[0], p2y = tp2[1];
+            const p3x = tp3[0], p3y = tp3[1];
 
             const isHoveredOrLocked = (appState.hoveredSlotIndex === slot.slot_index) || (appState.lockedSlotIndex === slot.slot_index);
             if (isHoveredOrLocked) {
@@ -4582,7 +4632,7 @@
               pathHCaps.lineTo(p2x, p2y);
             }
 
-            const rDot = isDenseSlots ? 2.2 : 4.0;
+            const rDot = isDenseSlots ? 1.4 : 2.0;
             pathCorners.moveTo(p0x + rDot, p0y); pathCorners.arc(p0x, p0y, rDot, 0, Math.PI * 2);
             pathCorners.moveTo(p1x + rDot, p1y); pathCorners.arc(p1x, p1y, rDot, 0, Math.PI * 2);
             pathCorners.moveTo(p2x + rDot, p2y); pathCorners.arc(p2x, p2y, rDot, 0, Math.PI * 2);
@@ -4624,8 +4674,8 @@
             if (!showSlots || slotsForMatch.length === 0 || !matchedVehicleIds.has(car.vehicle_index)) {
               pathCars.rect(x1, y1, w, h);
             }
-            pathCenters.moveTo(cx + 3.0, cy);
-            pathCenters.arc(cx, cy, 3.0, 0, Math.PI * 2);
+            pathCenters.moveTo(cx + 2.0, cy);
+            pathCenters.arc(cx, cy, 2.0, 0, Math.PI * 2);
           }
         }
 
@@ -4638,27 +4688,32 @@
 
       const cp = _cachedCanvasPaths;
       if (showSlots && pkt.health.slots.status === 'ok' && slotsList.length > 0) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(bMinX, bMinY, Math.max(1, bMaxX - bMinX), Math.max(1, bMaxY - bMinY));
+        ctx.clip();
+
         // CarPark.mp4 Visual Style: Bright GREEN (#22c55e) = Free Slot, Clean RED (#ef4444) = Occupied Slot
-        ctx.fillStyle = 'rgba(34, 197, 94, 0.25)';
+        ctx.fillStyle = 'rgba(34, 197, 94, 0.22)';
         ctx.strokeStyle = '#22c55e';
-        ctx.lineWidth = 3.0;
+        ctx.lineWidth = 2.2;
         ctx.fill(cp.pathFree);
         ctx.stroke(cp.pathFree);
 
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.20)';
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.16)';
         ctx.strokeStyle = '#ef4444';
-        ctx.lineWidth = 2.0;
+        ctx.lineWidth = 1.6;
         ctx.fill(cp.pathOccupied);
         ctx.stroke(cp.pathOccupied);
 
-        ctx.fillStyle = 'rgba(245, 158, 11, 0.24)';
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.20)';
         ctx.strokeStyle = '#fbbf24';
-        ctx.lineWidth = 2.5;
+        ctx.lineWidth = 1.9;
         ctx.fill(cp.pathAmbig);
         ctx.stroke(cp.pathAmbig);
 
         ctx.strokeStyle = '#fb923c';
-        ctx.lineWidth = 2.2;
+        ctx.lineWidth = 1.4;
         ctx.stroke(cp.pathHCaps);
 
         ctx.fillStyle = '#22d3ee';
@@ -4677,17 +4732,11 @@
             const tp1 = _xformCanvasPt(rawPts[1][0], rawPts[1][1]);
             const tp2 = _xformCanvasPt(rawPts[2][0], rawPts[2][1]);
             const tp3 = _xformCanvasPt(rawPts[3] ? rawPts[3][0] : rawPts[0][0], rawPts[3] ? rawPts[3][1] : rawPts[0][1]);
-            const x0p = Math.max(bMinX, Math.min(bMaxX, tp0[0]));
-            const x1p = Math.max(bMinX, Math.min(bMaxX, tp1[0]));
-            const x2p = Math.max(bMinX, Math.min(bMaxX, tp2[0]));
-            const x3p = Math.max(bMinX, Math.min(bMaxX, tp3[0]));
-            const y0p = Math.max(bMinY, Math.min(bMaxY, tp0[1]));
-            const y1p = Math.max(bMinY, Math.min(bMaxY, tp1[1]));
-            const y2p = Math.max(bMinY, Math.min(bMaxY, tp2[1]));
-            const y3p = Math.max(bMinY, Math.min(bMaxY, tp3[1]));
+            const x0p = tp0[0], x1p = tp1[0], x2p = tp2[0], x3p = tp3[0];
+            const y0p = tp0[1], y1p = tp1[1], y2p = tp2[1], y3p = tp3[1];
             const slotVisW = Math.max(x0p, x1p, x2p, x3p) - Math.min(x0p, x1p, x2p, x3p);
             const avgX = (x0p + x1p + x2p + x3p) * 0.25;
-            const staggerY = ((slot.slot_index % 3) - 1) * 20;
+            const staggerY = ((slot.slot_index % 3) - 1) * 14;
             const avgY = ((y0p + y1p + y2p + y3p) * 0.25) + staggerY;
             const isAmbig = Boolean(slot.association_ambiguous);
             const hasCand = slot.occupancy === 'occupied' || (slot.occupancy !== 'free' && (slot.candidate_vehicle_ids || []).length > 0);
@@ -4696,13 +4745,13 @@
               ? (isAmbig ? 'KT' : (hasCand ? 'Xe' : 'Trống'))
               : (isAmbig ? 'Cần KT' : (hasCand ? 'Có xe' : 'Trống'));
             const labelText = isCompact ? `#${slot.slot_index}•${stateShort}` : `Slot #${slot.slot_index} • ${stateShort}`;
-            ctx.font = isCompact ? '700 10px "JetBrains Mono", monospace' : '700 11px "JetBrains Mono", monospace';
-            const textW = labelText.length * (isCompact ? 6.2 : 6.8) + 10;
-            ctx.fillStyle = 'rgba(2, 6, 23, 0.90)';
-            ctx.fillRect(avgX - textW * 0.5, avgY - 10, textW, 20);
+            ctx.font = isCompact ? '700 9.5px "JetBrains Mono", monospace' : '700 10.5px "JetBrains Mono", monospace';
+            const textW = labelText.length * (isCompact ? 5.8 : 6.4) + 8;
+            ctx.fillStyle = 'rgba(2, 6, 23, 0.86)';
+            ctx.fillRect(avgX - textW * 0.5, avgY - 8, textW, 16);
             ctx.strokeStyle = isAmbig ? '#f59e0b' : (hasCand ? '#ef4444' : '#22c55e');
-            ctx.lineWidth = 1.4;
-            ctx.strokeRect(avgX - textW * 0.5, avgY - 10, textW, 20);
+            ctx.lineWidth = 1.1;
+            ctx.strokeRect(avgX - textW * 0.5, avgY - 8, textW, 16);
             ctx.fillStyle = isAmbig ? '#fde68a' : (hasCand ? '#fecaca' : '#bbf7d0');
             ctx.fillText(labelText, avgX, avgY);
           }
@@ -4755,6 +4804,8 @@
           ctx.fillStyle = '#fef08a';
           ctx.fillText(labelText, avgX, avgY);
         }
+
+        ctx.restore();
 
         // CarPark.mp4 Style Live "Free Slots: X" Bright Glass Badge (Positioned cleanly below Top-Left HUD Banner with 0 overlap!)
         let freeCnt = 0, occCnt = 0;
@@ -6840,6 +6891,7 @@
         _motionState.prevDetLuma.set(_motionState.curLuma);
         _motionState.hasPrevDet = true;
         _motionState.liveSim = _identitySim();
+        _motionState.dispLiveSim = _identitySim();
         _motionState.liveDx1280 = 0.0;
         _motionState.liveDy1280 = 0.0;
       }
