@@ -4070,7 +4070,14 @@ def create_web_app(
                     is_skid_px[ry0:ry1, W-140:] = (luma[ry0:ry1, W-140:] < 92) | ((luma[ry0:ry1, W-140:] > 170) & (chr_c[ry0:ry1, W-140:] <= 30))
 
             yy_grid = np.arange(H)[:, None]
-            is_blue_shed = (yy_grid >= 252) & (b > r + 18) & (g >= r + 4) & (b >= 92) & (r < 132)
+            _blue_shed_raw = ((yy_grid >= 252) & (b > r + 28) & (g >= r + 8) & (b >= 108) & (r < 126) & (luma >= 82)).astype(np.uint8)
+            is_blue_shed = np.zeros((H, W), dtype=bool)
+            if np.any(_blue_shed_raw):
+                _blue_shed_op = cv2.morphologyEx(_blue_shed_raw, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+                _n_bs, _lbl_bs, _st_bs, _ = cv2.connectedComponentsWithStats(_blue_shed_op)
+                for _bi in range(1, _n_bs):
+                    if int(_st_bs[_bi, cv2.CC_STAT_AREA]) >= 2200:
+                        is_blue_shed |= (_lbl_bs == _bi)
             is_foliage_only = (
                 ((g > r + 8) & (g > b + 14) & (g > 42) & (b < 145))
                 | ((g >= r - 6) & (g > b + 18) & (g > 42) & (b < 122) & (luma < 155))
@@ -4255,13 +4262,15 @@ def create_web_app(
                             _reuse_slot_cache = True
 
                     def _run_cloud_or_local_yolo():
+                        _sz_slot = 512 if _is_cloud_cpu else 640
+                        _sz_base = 512 if _is_cloud_cpu else 640
                         if _reuse_slot_cache:
                             r_s = None
                             slot_3c_dets.extend(list(_prev_slot_cache[2]))
                         else:
-                            r_s = _t_slot.predict(img, device=_t_dev, conf=0.35, iou=0.45, save=False, verbose=False)[0] if _t_slot is not None else None
-                        r_cm = _t_car_multi.predict(img, device=_t_dev, conf=0.22, iou=0.45, save=False, verbose=False)[0] if _t_car_multi is not None else None
-                        r_c = _t_car.predict(img, device=_t_dev, conf=0.22, iou=0.45, save=False, verbose=False)[0] if _t_car is not None else None
+                            r_s = _t_slot.predict(img, device=_t_dev, imgsz=_sz_slot, conf=0.35, iou=0.45, save=False, verbose=False)[0] if _t_slot is not None else None
+                        r_cm = _t_car_multi.predict(img, device=_t_dev, imgsz=640, conf=0.22, iou=0.45, save=False, verbose=False)[0] if _t_car_multi is not None else None
+                        r_c = _t_car.predict(img, device=_t_dev, imgsz=_sz_base, conf=0.22, iou=0.45, save=False, verbose=False)[0] if _t_car is not None else None
                         return r_s, r_cm, r_c
 
                     if _th_inf is not None:

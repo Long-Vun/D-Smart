@@ -320,6 +320,9 @@
       prevDetCumDx: 0.0,
       prevDetCumDy: 0.0,
       prevDetCumSeq: 0,
+      liveSim: { a: 1.0, b: 0.0, tx: 0.0, ty: 0.0 },
+      cumSim: { a: 1.0, b: 0.0, tx: 0.0, ty: 0.0 },
+      prevDetCumSim: { a: 1.0, b: 0.0, tx: 0.0, ty: 0.0 },
       activeBounds: [0.0, 0.0, 1280.0, 720.0],
       sceneCutStreak: 0,
       lastMotionFrameKey: '',
@@ -330,26 +333,104 @@
       asyncGen: 0
     };
 
+    function _identitySim() {
+      return { a: 1.0, b: 0.0, tx: 0.0, ty: 0.0 };
+    }
+
+    function _applySimPt(M, x, y) {
+      if (!M) return [x, y];
+      const dx = x - 640.0;
+      const dy = y - 360.0;
+      return [
+        640.0 + M.a * dx - M.b * dy + (M.tx || 0.0),
+        360.0 + M.b * dx + M.a * dy + (M.ty || 0.0)
+      ];
+    }
+
+    function _composeSim(S, M) {
+      if (!S) return M ? { ...M } : _identitySim();
+      if (!M) return { ...S };
+      return {
+        a: S.a * M.a - S.b * M.b,
+        b: S.a * M.b + S.b * M.a,
+        tx: S.a * M.tx - S.b * M.ty + S.tx,
+        ty: S.b * M.tx + S.a * M.ty + S.ty
+      };
+    }
+
+    function _invertSim(M) {
+      if (!M) return _identitySim();
+      const det = M.a * M.a + M.b * M.b;
+      if (det < 1e-6) return _identitySim();
+      const ia = M.a / det;
+      const ib = -M.b / det;
+      return {
+        a: ia,
+        b: ib,
+        tx: -(ia * (M.tx || 0.0) - ib * (M.ty || 0.0)),
+        ty: -(ib * (M.tx || 0.0) + ia * (M.ty || 0.0))
+      };
+    }
+
+    function _clampSim(M, maxT = 540.0) {
+      if (!M) return _identitySim();
+      const sc = Math.hypot(M.a, M.b) || 1.0;
+      const cSc = Math.max(0.72, Math.min(1.38, sc));
+      const fac = cSc / sc;
+      return {
+        a: M.a * fac,
+        b: M.b * fac,
+        tx: Math.max(-maxT, Math.min(maxT, M.tx || 0.0)),
+        ty: Math.max(-maxT, Math.min(maxT, M.ty || 0.0))
+      };
+    }
+
+    function _transformBboxBySim(M, x1, y1, x2, y2, abX0 = 0.0, abY0 = 0.0, abX1 = 1280.0, abY1 = 720.0) {
+      const c0 = _applySimPt(M, x1, y1);
+      const c1 = _applySimPt(M, x2, y1);
+      const c2 = _applySimPt(M, x2, y2);
+      const c3 = _applySimPt(M, x1, y2);
+      const nx1 = Math.max(abX0, Math.min(abX1, Math.round(Math.min(c0[0], c1[0], c2[0], c3[0]))));
+      const ny1 = Math.max(abY0, Math.min(abY1, Math.round(Math.min(c0[1], c1[1], c2[1], c3[1]))));
+      const nx2 = Math.max(abX0, Math.min(abX1, Math.round(Math.max(c0[0], c1[0], c2[0], c3[0]))));
+      const ny2 = Math.max(abY0, Math.min(abY1, Math.round(Math.max(c0[1], c1[1], c2[1], c3[1]))));
+      return [nx1, ny1, Math.max(nx1 + 2, nx2), Math.max(ny1 + 2, ny2)];
+    }
+
     function _bakeLiveOffsetIntoDisp() {
-      const dx1280 = _motionState.liveDx1280 || 0.0;
-      const dy1280 = _motionState.liveDy1280 || 0.0;
-      if (Math.abs(dx1280) < 0.05 && Math.abs(dy1280) < 0.05) return;
+      const M = _motionState.liveSim || _identitySim();
+      const dx1280 = _motionState.liveDx1280 || M.tx || 0.0;
+      const dy1280 = _motionState.liveDy1280 || M.ty || 0.0;
+      const hasSim = Math.abs(M.b) > 1e-4 || Math.abs(M.a - 1.0) > 1e-4;
+      if (!hasSim && Math.abs(dx1280) < 0.05 && Math.abs(dy1280) < 0.05) return;
       const c = document.getElementById('dualViewportCanvas');
       const sx = c ? (c.width / 1280.0) : 1.0;
       const sy = c ? (c.height / 720.0) : 1.0;
-      const offX = dx1280 * sx;
-      const offY = dy1280 * sy;
+      const cx0 = 640.0 * sx;
+      const cy0 = 360.0 * sy;
+      const offX = (hasSim ? M.tx : dx1280) * sx;
+      const offY = (hasSim ? M.ty : dy1280) * sy;
+      const lScale = hasSim ? (Math.hypot(M.a, M.b) || 1.0) : 1.0;
+      const rotPt = (px, py) => {
+        const dx = px - cx0;
+        const dy = py - cy0;
+        return [cx0 + M.a * dx - M.b * dy + offX, cy0 + M.b * dx + M.a * dy + offY];
+      };
       for (const disp of _dispInterpolation.cars.values()) {
-        disp.x1 += offX;
-        disp.y1 += offY;
-        disp.cx += offX;
-        disp.cy += offY;
+        const nc = rotPt(disp.cx, disp.cy);
+        disp.cx = nc[0];
+        disp.cy = nc[1];
+        disp.w *= lScale;
+        disp.h *= lScale;
+        disp.x1 = disp.cx - disp.w * 0.5;
+        disp.y1 = disp.cy - disp.h * 0.5;
       }
       for (const disp of _dispInterpolation.slots.values()) {
         if (Array.isArray(disp.pts)) {
           for (let k = 0; k < disp.pts.length; k++) {
-            disp.pts[k][0] += offX;
-            disp.pts[k][1] += offY;
+            const np = rotPt(disp.pts[k][0], disp.pts[k][1]);
+            disp.pts[k][0] = np[0];
+            disp.pts[k][1] = np[1];
           }
         }
       }
@@ -461,6 +542,141 @@
       };
     }
 
+    function _matchRegion64x36(refLuma, targetLuma, x0, x1, y0, y1, maxShiftX = 7, maxShiftY = 5) {
+      function sadReg(dx, dy, stride) {
+        let sum = 0, cnt = 0;
+        for (let y = y0; y < y1; y += stride) {
+          const ty = y + dy;
+          if (ty < 1 || ty >= MOTION_H - 1) continue;
+          const rOff = y * MOTION_W;
+          const tOff = ty * MOTION_W;
+          for (let x = x0; x < x1; x += stride) {
+            const tx = x + dx;
+            if (tx < 2 || tx >= MOTION_W - 2) continue;
+            const d = targetLuma[tOff + tx] - refLuma[rOff + x];
+            sum += d < 0 ? -d : d;
+            cnt++;
+          }
+        }
+        return cnt > 12 ? (sum / cnt) : 999.0;
+      }
+      const mad0 = sadReg(0, 0, 1);
+      if (mad0 < 0.25) {
+        return { dx1280: 0.0, dy1280: 0.0, bestMad: mad0, mad0 };
+      }
+      let bestDx = 0, bestDy = 0, bestMad = mad0;
+      for (let dy = -maxShiftY; dy <= maxShiftY; dy += 2) {
+        for (let dx = -maxShiftX; dx <= maxShiftX; dx += 2) {
+          const m = sadReg(dx, dy, 2);
+          if (m < bestMad - 0.15) {
+            bestMad = m;
+            bestDx = dx;
+            bestDy = dy;
+          }
+        }
+      }
+      const cDx = bestDx, cDy = bestDy;
+      bestMad = sadReg(cDx, cDy, 1);
+      for (let dy = cDy - 1; dy <= cDy + 1; dy++) {
+        if (dy < -maxShiftY - 1 || dy > maxShiftY + 1) continue;
+        for (let dx = cDx - 1; dx <= cDx + 1; dx++) {
+          if (dx < -maxShiftX - 1 || dx > maxShiftX + 1) continue;
+          if (dx === cDx && dy === cDy) continue;
+          const m = sadReg(dx, dy, 1);
+          if (m < bestMad - 0.08) {
+            bestMad = m;
+            bestDx = dx;
+            bestDy = dy;
+          }
+        }
+      }
+      if ((bestDx !== 0 || bestDy !== 0) && bestMad > mad0 - 0.28) {
+        bestDx = 0;
+        bestDy = 0;
+        bestMad = mad0;
+      }
+      let subX = bestDx, subY = bestDy;
+      if (Math.abs(bestDx) <= maxShiftX && Math.abs(bestDy) <= maxShiftY) {
+        const mL = sadReg(bestDx - 1, bestDy, 1), mR = sadReg(bestDx + 1, bestDy, 1);
+        const denomX = 2.0 * (mL + mR - 2.0 * bestMad);
+        if (denomX > 0.20 && Math.abs(mL - mR) >= 0.12) {
+          subX += Math.max(-0.48, Math.min(0.48, (mL - mR) / denomX));
+        }
+        const mU = sadReg(bestDx, bestDy - 1, 1), mD = sadReg(bestDx, bestDy + 1, 1);
+        const denomY = 2.0 * (mU + mD - 2.0 * bestMad);
+        if (denomY > 0.20 && Math.abs(mU - mD) >= 0.12) {
+          subY += Math.max(-0.48, Math.min(0.48, (mU - mD) / denomY));
+        }
+      }
+      return { dx1280: subX * 20.0, dy1280: subY * 20.0, bestMad, mad0 };
+    }
+
+    function _estimateAffine64x36(refLuma, targetLuma) {
+      const quads = [
+        [8, 30, 5, 17, 380.0 - 640.0, 220.0 - 360.0],
+        [34, 56, 5, 17, 900.0 - 640.0, 220.0 - 360.0],
+        [8, 30, 19, 31, 380.0 - 640.0, 500.0 - 360.0],
+        [34, 56, 19, 31, 900.0 - 640.0, 500.0 - 360.0]
+      ];
+      const valid = [];
+      let sumMad = 0.0;
+      for (let i = 0; i < 4; i++) {
+        const [x0, x1, y0, y1, px, py] = quads[i];
+        const m = _matchRegion64x36(refLuma, targetLuma, x0, x1, y0, y1, 7, 5);
+        if (m.bestMad <= 26.0) {
+          valid.push({ px, py, qx: px + m.dx1280, qy: py + m.dy1280, mad: m.bestMad });
+          sumMad += m.bestMad;
+        }
+      }
+      if (valid.length < 3) return { ok: false, avgMad: 999.0 };
+      let mx = 0, my = 0, nx = 0, ny = 0;
+      for (let i = 0; i < valid.length; i++) {
+        mx += valid[i].px; my += valid[i].py;
+        nx += valid[i].qx; ny += valid[i].qy;
+      }
+      mx /= valid.length; my /= valid.length;
+      nx /= valid.length; ny /= valid.length;
+      let den = 0, cSum = 0, sSum = 0;
+      for (let i = 0; i < valid.length; i++) {
+        const dpx = valid[i].px - mx, dpy = valid[i].py - my;
+        const dqx = valid[i].qx - nx, dqy = valid[i].qy - ny;
+        den += dpx * dpx + dpy * dpy;
+        cSum += dpx * dqx + dpy * dqy;
+        sSum += dpx * dqy - dpy * dqx;
+      }
+      if (den < 1e-3) return { ok: false, avgMad: 999.0 };
+      let a = cSum / den;
+      let b = sSum / den;
+      let tx = nx - (a * mx - b * my);
+      let ty = ny - (b * mx + a * my);
+      let errSum = 0.0;
+      for (let i = 0; i < valid.length; i++) {
+        const rx = a * valid[i].px - b * valid[i].py + tx;
+        const ry = b * valid[i].px + a * valid[i].py + ty;
+        errSum += Math.hypot(valid[i].qx - rx, valid[i].qy - ry);
+      }
+      const errMean = errSum / valid.length;
+      let dTheta = Math.atan2(b, a);
+      let dScale = Math.hypot(a, b);
+      if (Math.abs(dTheta) > 0.28 || dScale < 0.90 || dScale > 1.11 || errMean > 38.0) {
+        return { ok: false, avgMad: sumMad / valid.length };
+      }
+      if (Math.abs(dTheta) < 0.0035) dTheta = 0.0;
+      if (Math.abs(dScale - 1.0) < 0.004) dScale = 1.0;
+      a = dScale * Math.cos(dTheta);
+      b = dScale * Math.sin(dTheta);
+      tx = nx - (a * mx - b * my);
+      ty = ny - (b * mx + a * my);
+      return {
+        ok: true,
+        sim: { a, b, tx, ty },
+        dTheta,
+        dScale,
+        avgMad: sumMad / valid.length,
+        isSceneCut: false
+      };
+    }
+
     function _resetMotionState() {
       _motionState.hasPrev = false;
       _motionState.hasAnchor = false;
@@ -473,6 +689,9 @@
       _motionState.prevDetCumDx = 0.0;
       _motionState.prevDetCumDy = 0.0;
       _motionState.prevDetCumSeq = _motionState.cumSeq;
+      _motionState.liveSim = _identitySim();
+      _motionState.cumSim = _identitySim();
+      _motionState.prevDetCumSim = _identitySim();
       _motionState.activeBounds = [0.0, 0.0, 1280.0, 720.0];
       _motionState.sceneCutStreak = 0;
       _motionState.lastMotionFrameKey = '';
@@ -485,48 +704,85 @@
 
     function _applyMotionLumaStep() {
       if (_motionState.hasPrev) {
-        const fStep = _estimateShift64x36(_motionState.prevLuma, _motionState.curLuma, 8, 6);
-        if (fStep.isSceneCut) {
-          _motionState.sceneCutStreak = (_motionState.sceneCutStreak || 0) + 1;
-          if (_motionState.sceneCutStreak >= 2 || fStep.bestMad > 36.0) {
-            _motionState.sceneCutStreak = 0;
-            ++_backendSyncSeq;
-            if (_backendInferAbort) {
-              try { _backendInferAbort.abort(); } catch (_) { }
-              _backendInferAbort = null;
+        const aff = _estimateAffine64x36(_motionState.prevLuma, _motionState.curLuma);
+        if (aff.ok) {
+          _motionState.sceneCutStreak = 0;
+          _motionState.cumSim = _clampSim(_composeSim(aff.sim, _motionState.cumSim), 5000.0);
+          _motionState.cumDx1280 = _motionState.cumSim.tx;
+          _motionState.cumDy1280 = _motionState.cumSim.ty;
+          if (_motionState.hasAnchor) {
+            const curLive = _motionState.liveSim || _identitySim();
+            const smallRotScale = Math.abs(curLive.b) < 0.015 && Math.abs(curLive.a - 1.0) < 0.015 && Math.abs(aff.dTheta) < 0.005 && Math.abs(aff.dScale - 1.0) < 0.005;
+            let anchorApplied = false;
+            if (smallRotScale) {
+              const aShift = _estimateShift64x36(_motionState.detAnchorLuma, _motionState.curLuma, 14, 10);
+              if (!aShift.isSceneCut && aShift.bestMad <= 22.0) {
+                const rawDx = Math.abs(aShift.dx1280) < 0.55 ? 0.0 : aShift.dx1280;
+                const rawDy = Math.abs(aShift.dy1280) < 0.55 ? 0.0 : aShift.dy1280;
+                const nextTx = curLive.tx * 0.35 + rawDx * 0.65;
+                const nextTy = curLive.ty * 0.35 + rawDy * 0.65;
+                _motionState.liveSim = _clampSim({ a: curLive.a, b: curLive.b, tx: nextTx, ty: nextTy }, 540.0);
+                anchorApplied = true;
+              }
             }
-            _backendInferInFlight = false;
-            resetTemporalTracking(false);
-            _motionState.prevLuma.set(_motionState.curLuma);
-            _motionState.hasPrev = true;
-            appState.dynamicVideoDetections = {
-              frame_id: (appState.dynamicVideoDetections?.frame_id || 0) + 1,
-              timestamp_ms: appState.dynamicVideoDetections?.timestamp_ms || 0,
-              width: 1280,
-              height: 720,
-              vehicles: [],
-              slots: []
-            };
-            _detRenderVersion += 1;
-            invalidatePacketCache();
-            return true;
+            if (!anchorApplied) {
+              _motionState.liveSim = _clampSim(_composeSim(aff.sim, curLive), 540.0);
+            }
+            _motionState.liveDx1280 = _motionState.liveSim.tx;
+            _motionState.liveDy1280 = _motionState.liveSim.ty;
           }
         } else {
-          _motionState.sceneCutStreak = 0;
-          if (!fStep.isSceneCut && fStep.bestMad <= 28.0) {
-            _motionState.cumDx1280 = (_motionState.cumDx1280 || 0.0) + fStep.dx1280;
-            _motionState.cumDy1280 = (_motionState.cumDy1280 || 0.0) + fStep.dy1280;
-          }
-          if (_motionState.hasAnchor) {
-            const aShift = _estimateShift64x36(_motionState.detAnchorLuma, _motionState.curLuma, 14, 10);
-            if (!aShift.isSceneCut && aShift.bestMad <= 24.0) {
-              const rawDx = Math.abs(aShift.dx1280) < 0.55 ? 0.0 : aShift.dx1280;
-              const rawDy = Math.abs(aShift.dy1280) < 0.55 ? 0.0 : aShift.dy1280;
-              _motionState.liveDx1280 = _motionState.liveDx1280 * 0.35 + rawDx * 0.65;
-              _motionState.liveDy1280 = _motionState.liveDy1280 * 0.35 + rawDy * 0.65;
-            } else if (!fStep.isSceneCut && fStep.bestMad <= 28.0) {
-              _motionState.liveDx1280 = Math.max(-520.0, Math.min(520.0, (_motionState.liveDx1280 || 0.0) + fStep.dx1280));
-              _motionState.liveDy1280 = Math.max(-520.0, Math.min(520.0, (_motionState.liveDy1280 || 0.0) + fStep.dy1280));
+          const fStep = _estimateShift64x36(_motionState.prevLuma, _motionState.curLuma, 8, 6);
+          if (fStep.isSceneCut) {
+            _motionState.sceneCutStreak = (_motionState.sceneCutStreak || 0) + 1;
+            if (_motionState.sceneCutStreak >= 2 || fStep.bestMad > 36.0) {
+              _motionState.sceneCutStreak = 0;
+              ++_backendSyncSeq;
+              if (_backendInferAbort) {
+                try { _backendInferAbort.abort(); } catch (_) { }
+                _backendInferAbort = null;
+              }
+              _backendInferInFlight = false;
+              resetTemporalTracking(false);
+              _motionState.prevLuma.set(_motionState.curLuma);
+              _motionState.hasPrev = true;
+              appState.dynamicVideoDetections = {
+                frame_id: (appState.dynamicVideoDetections?.frame_id || 0) + 1,
+                timestamp_ms: appState.dynamicVideoDetections?.timestamp_ms || 0,
+                width: 1280,
+                height: 720,
+                vehicles: [],
+                slots: []
+              };
+              _detRenderVersion += 1;
+              invalidatePacketCache();
+              return true;
+            }
+          } else {
+            _motionState.sceneCutStreak = 0;
+            if (fStep.bestMad <= 28.0) {
+              const tSim = { a: 1.0, b: 0.0, tx: fStep.dx1280, ty: fStep.dy1280 };
+              _motionState.cumSim = _clampSim(_composeSim(tSim, _motionState.cumSim), 5000.0);
+              _motionState.cumDx1280 = _motionState.cumSim.tx;
+              _motionState.cumDy1280 = _motionState.cumSim.ty;
+              if (_motionState.hasAnchor) {
+                const aShift = _estimateShift64x36(_motionState.detAnchorLuma, _motionState.curLuma, 14, 10);
+                if (!aShift.isSceneCut && aShift.bestMad <= 24.0) {
+                  const rawDx = Math.abs(aShift.dx1280) < 0.55 ? 0.0 : aShift.dx1280;
+                  const rawDy = Math.abs(aShift.dy1280) < 0.55 ? 0.0 : aShift.dy1280;
+                  const curLive = _motionState.liveSim || _identitySim();
+                  _motionState.liveSim = _clampSim({
+                    a: curLive.a,
+                    b: curLive.b,
+                    tx: curLive.tx * 0.35 + rawDx * 0.65,
+                    ty: curLive.ty * 0.35 + rawDy * 0.65
+                  }, 540.0);
+                } else {
+                  _motionState.liveSim = _clampSim(_composeSim(tSim, _motionState.liveSim), 540.0);
+                }
+                _motionState.liveDx1280 = _motionState.liveSim.tx;
+                _motionState.liveDy1280 = _motionState.liveSim.ty;
+              }
             }
           }
         }
@@ -2087,25 +2343,43 @@
       // Pre-warp existing tracks by inter-detection camera pan BEFORE matching & smoothing (eliminates backward lag & neighbor-bay jumping)
       const camStepDx = Number(opts && opts.camStepDx) || 0;
       const camStepDy = Number(opts && opts.camStepDy) || 0;
+      const camStepSim = opts && opts.camStepSim;
       const immediateConfirm = Boolean(opts && opts.immediateConfirm);
       const isSlowCloud = Boolean(opts && opts.isSlowCloud);
-      const stepDist = Math.hypot(camStepDx, camStepDy);
-      const hasFlowStep = stepDist > 0.15 && stepDist < 260.0;
+      const hasSimFlow = Boolean(camStepSim && (Math.abs(camStepSim.b) > 0.003 || Math.abs(camStepSim.a - 1.0) > 0.003 || Math.hypot(camStepSim.tx || 0, camStepSim.ty || 0) > 0.15));
+      const stepDist = hasSimFlow ? Math.hypot(camStepSim.tx || 0, camStepSim.ty || 0) : Math.hypot(camStepDx, camStepDy);
+      const hasFlowStep = hasSimFlow || (stepDist > 0.15 && stepDist < 260.0);
       if (hasFlowStep) {
+        const flowM = hasSimFlow ? camStepSim : { a: 1.0, b: 0.0, tx: camStepDx, ty: camStepDy };
         for (let j = 0; j < _vehicleTracks.length; j++) {
           const vt = _vehicleTracks[j];
-          vt.bbox_xyxy = [
-            +(vt.bbox_xyxy[0] + camStepDx).toFixed(1),
-            +(vt.bbox_xyxy[1] + camStepDy).toFixed(1),
-            +(vt.bbox_xyxy[2] + camStepDx).toFixed(1),
-            +(vt.bbox_xyxy[3] + camStepDy).toFixed(1)
-          ];
-          vt.center_xy = [+(vt.center_xy[0] + camStepDx).toFixed(1), +(vt.center_xy[1] + camStepDy).toFixed(1)];
+          if (hasSimFlow) {
+            const nc = _applySimPt(flowM, vt.center_xy[0], vt.center_xy[1]);
+            vt.bbox_xyxy = _transformBboxBySim(flowM, vt.bbox_xyxy[0], vt.bbox_xyxy[1], vt.bbox_xyxy[2], vt.bbox_xyxy[3]);
+            vt.center_xy = [+nc[0].toFixed(1), +nc[1].toFixed(1)];
+          } else {
+            vt.bbox_xyxy = [
+              +(vt.bbox_xyxy[0] + camStepDx).toFixed(1),
+              +(vt.bbox_xyxy[1] + camStepDy).toFixed(1),
+              +(vt.bbox_xyxy[2] + camStepDx).toFixed(1),
+              +(vt.bbox_xyxy[3] + camStepDy).toFixed(1)
+            ];
+            vt.center_xy = [+(vt.center_xy[0] + camStepDx).toFixed(1), +(vt.center_xy[1] + camStepDy).toFixed(1)];
+          }
         }
         for (let j = 0; j < _slotTracks.length; j++) {
           const st = _slotTracks[j];
-          st.polygon_xy = st.polygon_xy.map(p => [+(p[0] + camStepDx).toFixed(1), +(p[1] + camStepDy).toFixed(1)]);
-          st.centroid = [+(st.centroid[0] + camStepDx).toFixed(1), +(st.centroid[1] + camStepDy).toFixed(1)];
+          if (hasSimFlow) {
+            st.polygon_xy = st.polygon_xy.map(p => {
+              const np = _applySimPt(flowM, p[0], p[1]);
+              return [+np[0].toFixed(1), +np[1].toFixed(1)];
+            });
+            const ncS = _applySimPt(flowM, st.centroid[0], st.centroid[1]);
+            st.centroid = [+ncS[0].toFixed(1), +ncS[1].toFixed(1)];
+          } else {
+            st.polygon_xy = st.polygon_xy.map(p => [+(p[0] + camStepDx).toFixed(1), +(p[1] + camStepDy).toFixed(1)]);
+            st.centroid = [+(st.centroid[0] + camStepDx).toFixed(1), +(st.centroid[1] + camStepDy).toFixed(1)];
+          }
         }
       }
 
@@ -3167,6 +3441,7 @@
       const reqCapCumDx = _motionState.cumDx1280 || 0.0;
       const reqCapCumDy = _motionState.cumDy1280 || 0.0;
       const reqCapCumSeq = _motionState.cumSeq || 0;
+      const reqCapSim = { ...(_motionState.cumSim || _identitySim()) };
       try {
         let uploadCanvas = directSourceEl ? null : offscreenEl;
         let jpgBlobPromise = null;
@@ -3301,33 +3576,77 @@
             resetTemporalTracking();
             _lastBackendAppliedFrameId = -1;
           }
-          // Compensate camera motion that occurred between capture time (t_cap) and response arrival (t_now)
+          // Compensate camera motion (rotation + scale + translation) between capture time and response arrival
           let roundtripDx = 0.0, roundtripDy = 0.0;
-          if (hasReqCap && _motionState.hasPrev && reqSourceType !== 'uploaded_image') {
-            const rtShift = _estimateShift64x36(_reqCapLumaBuf, _motionState.curLuma, 16, 12);
-            const cumDeltaX = (_motionState.cumDx1280 || 0.0) - reqCapCumDx;
-            const cumDeltaY = (_motionState.cumDy1280 || 0.0) - reqCapCumDy;
-            if (!rtShift.isSceneCut && rtShift.bestMad <= 26.0) {
-              roundtripDx = rtShift.dx1280;
-              roundtripDy = rtShift.dy1280;
-            } else if (reqCapCumSeq === (_motionState.cumSeq || 0) && (rtShift.bestMad <= 42.0 || Math.hypot(cumDeltaX, cumDeltaY) >= 25.0)) {
-              roundtripDx = Math.max(-480.0, Math.min(480.0, cumDeltaX));
-              roundtripDy = Math.max(-480.0, Math.min(480.0, cumDeltaY));
-            } else if (rtShift.bestMad > 42.0) {
-              resetTemporalTracking(false);
+          let roundtripSim = _identitySim();
+          if (_motionState.hasPrev && reqSourceType !== 'uploaded_image') {
+            if (reqCapCumSeq === (_motionState.cumSeq || 0)) {
+              const candSim = _clampSim(_composeSim(_motionState.cumSim, _invertSim(reqCapSim)), 540.0);
+              if (Math.abs(candSim.b) > 0.012 || Math.abs(candSim.a - 1.0) > 0.012) {
+                roundtripSim = candSim;
+                roundtripDx = candSim.tx;
+                roundtripDy = candSim.ty;
+              } else if (hasReqCap) {
+                const rtShift = _estimateShift64x36(_reqCapLumaBuf, _motionState.curLuma, 16, 12);
+                if (!rtShift.isSceneCut && rtShift.bestMad <= 26.0) {
+                  roundtripDx = rtShift.dx1280;
+                  roundtripDy = rtShift.dy1280;
+                  roundtripSim = { a: candSim.a, b: candSim.b, tx: roundtripDx, ty: roundtripDy };
+                } else if (rtShift.bestMad <= 42.0 || Math.hypot(candSim.tx, candSim.ty) >= 20.0) {
+                  roundtripSim = candSim;
+                  roundtripDx = candSim.tx;
+                  roundtripDy = candSim.ty;
+                } else {
+                  resetTemporalTracking(false);
+                }
+              } else {
+                roundtripSim = candSim;
+                roundtripDx = candSim.tx;
+                roundtripDy = candSim.ty;
+              }
+            } else if (hasReqCap) {
+              const rtShift = _estimateShift64x36(_reqCapLumaBuf, _motionState.curLuma, 16, 12);
+              if (!rtShift.isSceneCut && rtShift.bestMad <= 26.0) {
+                roundtripDx = rtShift.dx1280;
+                roundtripDy = rtShift.dy1280;
+                roundtripSim = { a: 1.0, b: 0.0, tx: roundtripDx, ty: roundtripDy };
+              } else if (rtShift.bestMad > 42.0) {
+                resetTemporalTracking(false);
+              }
             }
           }
           let detStepDx = 0.0, detStepDy = 0.0;
+          let detStepSim = _identitySim();
           if (_motionState.hasPrevDet && _motionState.hasPrev && reqSourceType !== 'uploaded_image') {
-            const detShift = _estimateShift64x36(_motionState.prevDetLuma, _motionState.curLuma, 16, 12);
-            if (!detShift.isSceneCut && detShift.bestMad <= 28.0) {
-              detStepDx = detShift.dx1280;
-              detStepDy = detShift.dy1280;
-            } else if (_motionState.prevDetCumSeq === (_motionState.cumSeq || 0)) {
-              detStepDx = Math.max(-520.0, Math.min(520.0, (_motionState.cumDx1280 || 0.0) - (_motionState.prevDetCumDx || 0.0)));
-              detStepDy = Math.max(-520.0, Math.min(520.0, (_motionState.cumDy1280 || 0.0) - (_motionState.prevDetCumDy || 0.0)));
-            } else if (detShift.bestMad > 36.0) {
-              resetTemporalTracking(false);
+            if (_motionState.prevDetCumSeq === (_motionState.cumSeq || 0)) {
+              const candDetSim = _clampSim(_composeSim(_motionState.cumSim, _invertSim(_motionState.prevDetCumSim)), 540.0);
+              if (Math.abs(candDetSim.b) > 0.012 || Math.abs(candDetSim.a - 1.0) > 0.012) {
+                detStepSim = candDetSim;
+                detStepDx = candDetSim.tx;
+                detStepDy = candDetSim.ty;
+              } else {
+                const detShift = _estimateShift64x36(_motionState.prevDetLuma, _motionState.curLuma, 16, 12);
+                if (!detShift.isSceneCut && detShift.bestMad <= 28.0) {
+                  detStepDx = detShift.dx1280;
+                  detStepDy = detShift.dy1280;
+                  detStepSim = { a: candDetSim.a, b: candDetSim.b, tx: detStepDx, ty: detStepDy };
+                } else if (detShift.bestMad <= 42.0 || Math.hypot(candDetSim.tx, candDetSim.ty) >= 20.0) {
+                  detStepSim = candDetSim;
+                  detStepDx = candDetSim.tx;
+                  detStepDy = candDetSim.ty;
+                } else {
+                  resetTemporalTracking(false);
+                }
+              }
+            } else {
+              const detShift = _estimateShift64x36(_motionState.prevDetLuma, _motionState.curLuma, 16, 12);
+              if (!detShift.isSceneCut && detShift.bestMad <= 28.0) {
+                detStepDx = detShift.dx1280;
+                detStepDy = detShift.dy1280;
+                detStepSim = { a: 1.0, b: 0.0, tx: detStepDx, ty: detStepDy };
+              } else if (detShift.bestMad > 36.0) {
+                resetTemporalTracking(false);
+              }
             }
           }
           if (data && data.status === 'ok' && Array.isArray(data.vehicles) && Array.isArray(data.slots)) {
@@ -3385,10 +3704,11 @@
             const abY1 = _motionState.activeBounds ? _motionState.activeBounds[3] : 720.0;
             const srvVehicles = data.vehicles.map((v, idx) => {
               const bx = v.bbox_xyxy || [0, 0, 0, 0];
-              const x1 = Math.max(abX0, Math.min(abX1, Math.round(bx[0] * scaleX + roundtripDx)));
-              const y1 = Math.max(abY0, Math.min(abY1, Math.round(bx[1] * scaleY + roundtripDy)));
-              const x2 = Math.max(abX0, Math.min(abX1, Math.round(bx[2] * scaleX + roundtripDx)));
-              const y2 = Math.max(abY0, Math.min(abY1, Math.round(bx[3] * scaleY + roundtripDy)));
+              const [x1, y1, x2, y2] = _transformBboxBySim(
+                roundtripSim,
+                bx[0] * scaleX, bx[1] * scaleY, bx[2] * scaleX, bx[3] * scaleY,
+                abX0, abY0, abX1, abY1
+              );
               return {
                 vehicle_index: idx,
                 class_id: 0,
@@ -3400,10 +3720,13 @@
             });
             const srvSlots = data.slots.map((s, sIdx) => {
               const rawPoly = s.polygon_xy || s.corners || [];
-              const poly = rawPoly.map(p => [
-                Number(Math.max(abX0, Math.min(abX1, p[0] * scaleX + roundtripDx)).toFixed(1)),
-                Number(Math.max(abY0, Math.min(abY1, p[1] * scaleY + roundtripDy)).toFixed(1))
-              ]);
+              const poly = rawPoly.map(p => {
+                const tp = _applySimPt(roundtripSim, p[0] * scaleX, p[1] * scaleY);
+                return [
+                  Number(Math.max(abX0, Math.min(abX1, tp[0])).toFixed(1)),
+                  Number(Math.max(abY0, Math.min(abY1, tp[1])).toFixed(1))
+                ];
+              });
               return {
                 ...s,
                 slot_index: sIdx,
@@ -3417,6 +3740,7 @@
             const smoothedSrv = smoothDetectionsTemporally(srvVehicles, dedupedSrvSlots, {
               camStepDx: detStepDx,
               camStepDy: detStepDy,
+              camStepSim: detStepSim,
               immediateConfirm: immediateConfirmNow,
               isSlowCloud: isSlowCloudBackend
             });
@@ -3429,6 +3753,8 @@
               _motionState.prevDetCumDx = _motionState.cumDx1280 || 0.0;
               _motionState.prevDetCumDy = _motionState.cumDy1280 || 0.0;
               _motionState.prevDetCumSeq = _motionState.cumSeq || 0;
+              _motionState.prevDetCumSim = { ...(_motionState.cumSim || _identitySim()) };
+              _motionState.liveSim = _identitySim();
               _motionState.liveDx1280 = 0.0;
               _motionState.liveDy1280 = 0.0;
             }
@@ -4065,6 +4391,7 @@
           }
         }
       } else if (!isMotionTrackableMedia) {
+        _motionState.liveSim = _identitySim();
         _motionState.liveDx1280 = 0.0;
         _motionState.liveDy1280 = 0.0;
       }
@@ -4085,6 +4412,20 @@
       _dispInterpolation.lastFramePerf = nowPerf;
       const isLivePlaying = Boolean(appState.isStreaming && !appState.userPausedVideo);
       const lerpBase = isLivePlaying ? (1.0 - Math.exp(-28.0 * (dtMs / 1000.0))) : 1.0;
+      const lSim = _motionState.liveSim || _identitySim();
+      const simCx = 640.0 * scaleX;
+      const simCy = 360.0 * scaleY;
+      const simTx = lSim.tx * scaleX;
+      const simTy = lSim.ty * scaleY;
+      const simScale = Math.hypot(lSim.a, lSim.b) || 1.0;
+      const _xformCanvasPt = (px, py) => {
+        const dx = px - simCx;
+        const dy = py - simCy;
+        return [
+          simCx + lSim.a * dx - lSim.b * dy + simTx,
+          simCy + lSim.b * dx + lSim.a * dy + simTy
+        ];
+      };
       const liveOffX = _motionState.liveDx1280 * scaleX;
       const liveOffY = _motionState.liveDy1280 * scaleY;
       const bMinX = ((_motionState.activeBounds ? _motionState.activeBounds[0] : 0.0)) * scaleX;
@@ -4186,7 +4527,7 @@
       }
       _lastRenderHadDispMotion = anyDispMoved;
 
-      const pathsKey = `${_packetCacheKey}|${appState.hoveredSlotIndex}|${appState.lockedSlotIndex}|${appState.hoveredVehicleIndex}|${Math.round(liveOffX * 4)}|${Math.round(liveOffY * 4)}`;
+      const pathsKey = `${_packetCacheKey}|${appState.hoveredSlotIndex}|${appState.lockedSlotIndex}|${appState.hoveredVehicleIndex}|${Math.round(lSim.a * 1000)}|${Math.round(lSim.b * 1000)}|${Math.round(liveOffX * 4)}|${Math.round(liveOffY * 4)}`;
       const needRebuild = !_cachedCanvasPaths || (_canvasPathsKey !== pathsKey) || anyDispMoved;
 
       if (needRebuild) {
@@ -4205,14 +4546,18 @@
             const disp = _dispInterpolation.slots.get(slot.track_id ?? slot.slot_index);
             const rawPts = (disp && disp.pts) ? disp.pts : (slot.corners || slot.polygon_xy || []).map(p => [p[0] * scaleX, p[1] * scaleY]);
             if (rawPts.length < 3) continue;
-            const p0x = Math.max(bMinX, Math.min(bMaxX, rawPts[0][0] + liveOffX));
-            const p0y = Math.max(bMinY, Math.min(bMaxY, rawPts[0][1] + liveOffY));
-            const p1x = Math.max(bMinX, Math.min(bMaxX, rawPts[1][0] + liveOffX));
-            const p1y = Math.max(bMinY, Math.min(bMaxY, rawPts[1][1] + liveOffY));
-            const p2x = Math.max(bMinX, Math.min(bMaxX, rawPts[2][0] + liveOffX));
-            const p2y = Math.max(bMinY, Math.min(bMaxY, rawPts[2][1] + liveOffY));
-            const p3x = Math.max(bMinX, Math.min(bMaxX, (rawPts.length > 3 ? rawPts[3][0] : rawPts[0][0]) + liveOffX));
-            const p3y = Math.max(bMinY, Math.min(bMaxY, (rawPts.length > 3 ? rawPts[3][1] : rawPts[0][1]) + liveOffY));
+            const tp0 = _xformCanvasPt(rawPts[0][0], rawPts[0][1]);
+            const tp1 = _xformCanvasPt(rawPts[1][0], rawPts[1][1]);
+            const tp2 = _xformCanvasPt(rawPts[2][0], rawPts[2][1]);
+            const tp3 = _xformCanvasPt(rawPts.length > 3 ? rawPts[3][0] : rawPts[0][0], rawPts.length > 3 ? rawPts[3][1] : rawPts[0][1]);
+            const p0x = Math.max(bMinX, Math.min(bMaxX, tp0[0]));
+            const p0y = Math.max(bMinY, Math.min(bMaxY, tp0[1]));
+            const p1x = Math.max(bMinX, Math.min(bMaxX, tp1[0]));
+            const p1y = Math.max(bMinY, Math.min(bMaxY, tp1[1]));
+            const p2x = Math.max(bMinX, Math.min(bMaxX, tp2[0]));
+            const p2y = Math.max(bMinY, Math.min(bMaxY, tp2[1]));
+            const p3x = Math.max(bMinX, Math.min(bMaxX, tp3[0]));
+            const p3y = Math.max(bMinY, Math.min(bMaxY, tp3[1]));
 
             const isHoveredOrLocked = (appState.hoveredSlotIndex === slot.slot_index) || (appState.lockedSlotIndex === slot.slot_index);
             if (isHoveredOrLocked) {
@@ -4262,12 +4607,15 @@
           for (let i = 0; i < carsList.length; i++) {
             const car = carsList[i];
             const disp = _dispInterpolation.cars.get(car.vehicle_index);
-            const x1 = (disp ? disp.x1 : car.bbox_xyxy[0] * scaleX) + liveOffX;
-            const y1 = (disp ? disp.y1 : car.bbox_xyxy[1] * scaleY) + liveOffY;
-            const w = disp ? disp.w : (car.bbox_xyxy[2] - car.bbox_xyxy[0]) * scaleX;
-            const h = disp ? disp.h : (car.bbox_xyxy[3] - car.bbox_xyxy[1]) * scaleY;
-            const cx = (disp ? disp.cx : (car.center_xy ? car.center_xy[0] * scaleX : (car.bbox_xyxy[0] * scaleX + w * 0.5))) + liveOffX;
-            const cy = (disp ? disp.cy : (car.center_xy ? car.center_xy[1] * scaleY : (car.bbox_xyxy[1] * scaleY + h * 0.5))) + liveOffY;
+            const w = (disp ? disp.w : (car.bbox_xyxy[2] - car.bbox_xyxy[0]) * scaleX) * simScale;
+            const h = (disp ? disp.h : (car.bbox_xyxy[3] - car.bbox_xyxy[1]) * scaleY) * simScale;
+            const rawCx = disp ? disp.cx : (car.center_xy ? car.center_xy[0] * scaleX : (car.bbox_xyxy[0] * scaleX + (car.bbox_xyxy[2] - car.bbox_xyxy[0]) * scaleX * 0.5));
+            const rawCy = disp ? disp.cy : (car.center_xy ? car.center_xy[1] * scaleY : (car.bbox_xyxy[1] * scaleY + (car.bbox_xyxy[3] - car.bbox_xyxy[1]) * scaleY * 0.5));
+            const tc = _xformCanvasPt(rawCx, rawCy);
+            const cx = tc[0];
+            const cy = tc[1];
+            const x1 = cx - w * 0.5;
+            const y1 = cy - h * 0.5;
 
             if (appState.hoveredVehicleIndex === car.vehicle_index) {
               hoveredCarObj = { car, x1, y1, w, h };
@@ -4325,14 +4673,18 @@
             const disp = _dispInterpolation.slots.get(slot.track_id ?? slot.slot_index);
             const rawPts = (disp && disp.pts) ? disp.pts : (slot.corners || slot.polygon_xy || []).map(p => [p[0] * scaleX, p[1] * scaleY]);
             if (rawPts.length < 3) continue;
-            const x0p = Math.max(bMinX, Math.min(bMaxX, rawPts[0][0] + liveOffX));
-            const x1p = Math.max(bMinX, Math.min(bMaxX, rawPts[1][0] + liveOffX));
-            const x2p = Math.max(bMinX, Math.min(bMaxX, rawPts[2][0] + liveOffX));
-            const x3p = Math.max(bMinX, Math.min(bMaxX, (rawPts[3] ? rawPts[3][0] : rawPts[0][0]) + liveOffX));
-            const y0p = Math.max(bMinY, Math.min(bMaxY, rawPts[0][1] + liveOffY));
-            const y1p = Math.max(bMinY, Math.min(bMaxY, rawPts[1][1] + liveOffY));
-            const y2p = Math.max(bMinY, Math.min(bMaxY, rawPts[2][1] + liveOffY));
-            const y3p = Math.max(bMinY, Math.min(bMaxY, (rawPts[3] ? rawPts[3][1] : rawPts[0][1]) + liveOffY));
+            const tp0 = _xformCanvasPt(rawPts[0][0], rawPts[0][1]);
+            const tp1 = _xformCanvasPt(rawPts[1][0], rawPts[1][1]);
+            const tp2 = _xformCanvasPt(rawPts[2][0], rawPts[2][1]);
+            const tp3 = _xformCanvasPt(rawPts[3] ? rawPts[3][0] : rawPts[0][0], rawPts[3] ? rawPts[3][1] : rawPts[0][1]);
+            const x0p = Math.max(bMinX, Math.min(bMaxX, tp0[0]));
+            const x1p = Math.max(bMinX, Math.min(bMaxX, tp1[0]));
+            const x2p = Math.max(bMinX, Math.min(bMaxX, tp2[0]));
+            const x3p = Math.max(bMinX, Math.min(bMaxX, tp3[0]));
+            const y0p = Math.max(bMinY, Math.min(bMaxY, tp0[1]));
+            const y1p = Math.max(bMinY, Math.min(bMaxY, tp1[1]));
+            const y2p = Math.max(bMinY, Math.min(bMaxY, tp2[1]));
+            const y3p = Math.max(bMinY, Math.min(bMaxY, tp3[1]));
             const slotVisW = Math.max(x0p, x1p, x2p, x3p) - Math.min(x0p, x1p, x2p, x3p);
             const avgX = (x0p + x1p + x2p + x3p) * 0.25;
             const staggerY = ((slot.slot_index % 3) - 1) * 20;
@@ -4363,8 +4715,11 @@
             const disp = _dispInterpolation.slots.get(slot.track_id ?? slot.slot_index);
             const rawPts = (disp && disp.pts) ? disp.pts : (slot.corners || slot.polygon_xy || []).map(p => [p[0] * scaleX, p[1] * scaleY]);
             if (rawPts.length < 3) continue;
-            const avgX = ((rawPts[0][0] + rawPts[1][0] + rawPts[2][0] + (rawPts[3] ? rawPts[3][0] : rawPts[0][0])) * 0.25) + liveOffX;
-            const avgY = ((rawPts[0][1] + rawPts[1][1] + rawPts[2][1] + (rawPts[3] ? rawPts[3][1] : rawPts[0][1])) * 0.25) + liveOffY;
+            const rawAvgX = (rawPts[0][0] + rawPts[1][0] + rawPts[2][0] + (rawPts[3] ? rawPts[3][0] : rawPts[0][0])) * 0.25;
+            const rawAvgY = (rawPts[0][1] + rawPts[1][1] + rawPts[2][1] + (rawPts[3] ? rawPts[3][1] : rawPts[0][1])) * 0.25;
+            const dAvg = _xformCanvasPt(rawAvgX, rawAvgY);
+            const avgX = dAvg[0];
+            const avgY = dAvg[1];
             ctx.fillStyle = 'rgba(2, 6, 23, 0.82)';
             ctx.fillRect(avgX - 14, avgY - 7, 28, 14);
             ctx.fillStyle = '#6ee7b7';
@@ -4445,8 +4800,13 @@
             if (showSlots && slotsList.length > 0 && cp.matchedVehicleIds && cp.matchedVehicleIds.has(car.vehicle_index)) continue;
             if (cp.hoveredCarObj && cp.hoveredCarObj.car.vehicle_index === car.vehicle_index) continue;
             const disp = _dispInterpolation.cars.get(car.vehicle_index);
-            const x1 = (disp ? disp.x1 : car.bbox_xyxy[0] * scaleX) + liveOffX;
-            const y1 = (disp ? disp.y1 : car.bbox_xyxy[1] * scaleY) + liveOffY;
+            const cw = (disp ? disp.w : (car.bbox_xyxy[2] - car.bbox_xyxy[0]) * scaleX) * simScale;
+            const rawCx = disp ? disp.cx : (car.center_xy ? car.center_xy[0] * scaleX : ((car.bbox_xyxy[0] + car.bbox_xyxy[2]) * 0.5 * scaleX));
+            const rawCy = disp ? disp.cy : (car.center_xy ? car.center_xy[1] * scaleY : ((car.bbox_xyxy[1] + car.bbox_xyxy[3]) * 0.5 * scaleY));
+            const ch = (disp ? disp.h : (car.bbox_xyxy[3] - car.bbox_xyxy[1]) * scaleY) * simScale;
+            const tcL = _xformCanvasPt(rawCx, rawCy);
+            const x1 = tcL[0] - cw * 0.5;
+            const y1 = tcL[1] - ch * 0.5;
             const tag = `Car #${car.vehicle_index} ${(car.confidence * 100).toFixed(0)}%`;
             const tw = tag.length * 7.2 + 10;
             const tagY = Math.max(4, y1 - 20);
@@ -6479,6 +6839,7 @@
         _motionState.hasAnchor = true;
         _motionState.prevDetLuma.set(_motionState.curLuma);
         _motionState.hasPrevDet = true;
+        _motionState.liveSim = _identitySim();
         _motionState.liveDx1280 = 0.0;
         _motionState.liveDy1280 = 0.0;
       }

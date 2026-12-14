@@ -166,7 +166,7 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
         html_src = (ROOT / "1_MO_WEB" / "d_smart_park_web.html").read_text(encoding="utf-8")
 
         self.assertLess(len(html_src.encode("utf-8")), 160000)
-        self.assertIn("dsmart_app.js?v=20261214m", html_src)
+        self.assertIn("dsmart_app.js?v=20261214n", html_src)
         self.assertIn("btnApWebSerial", html_src)
         self.assertIn("aspect-video", html_src)
         self.assertNotIn("max-w-[1031px]", html_src)
@@ -210,6 +210,9 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
         self.assertIn("asyncBusySince", app_js)
         self.assertNotIn("rtSevereMismatch", app_js)
         self.assertIn("_loadWatchdogTimer", app_js)
+        self.assertIn("_estimateAffine64x36", app_js)
+        self.assertIn("_applySimPt", app_js)
+        self.assertIn("liveSim", app_js)
         self.assertNotIn("const curFrame = appState.dynamicVideoDetections?.frame_id || 0;", app_js)
 
         srv_src = (ROOT / "1_MO_WEB" / "d_smart_park_web_server.py").read_text(encoding="utf-8")
