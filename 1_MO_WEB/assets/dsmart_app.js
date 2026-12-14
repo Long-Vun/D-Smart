@@ -591,6 +591,8 @@
       _lastBackendResultMs = 0;
       _lastBackInferLaunchPerf = 0;
       _backendAuthoritativeUntil = 0;
+      _backendTimeoutStreak = 0;
+      _backendCooldownUntil = 0;
       resetTemporalTracking(resetIds);
       appState.dynamicVideoDetections = {
         frame_id: 0,
@@ -1434,6 +1436,23 @@
       const ls = obj.last_scan || { vehicles: 0, free_slots: 0 };
       const occRate = totS > 0 ? +((occ / totS) * 100.0).toFixed(1) : 0.0;
       _updateEsp32RfUiBadge(`RF E01 RX:${_esp32Rf.rxCount} • ${totV}xe/${freeS}trống`, true);
+      if (_esp32Rf.rxCount === 1) {
+        showToast(`📡 Đã nhận gói RF E01 Binary+CRC16 đầu tiên (${totV} xe • ${freeS}/${totS} trống)!`, 'success');
+      }
+      const canUpdateTopKpis = (
+        appState.activeSourceType === 'standby' ||
+        appState.activeSourceType === 'k230_edge_telemetry' ||
+        (appState.activeSourceType === 'k230_stream_and_telemetry' && !(appState.k230Control && appState.k230Control.streamEnabled))
+      );
+      if (canUpdateTopKpis) {
+        _setTextIfChanged('kpiVisibleSlotsCount', String(totS));
+        _setTextIfChanged('kpiVisibleSlotsSub', 'RF E01 Binary+CRC16');
+        _setTextIfChanged('kpiFreeConfirmed', String(freeS));
+        _setTextIfChanged('kpiFreeSub', freeS > 0 ? `${freeS} ô trống` : `Hết chỗ trống (${totS} ô)`);
+        _setTextIfChanged('kpiOccupiedConfirmed', String(occ));
+        _setTextIfChanged('kpiOccupiedSub', `${occ} ô có xe`);
+        _setTextIfChanged('kpiVehiclesCount', String(totV));
+      }
 
       if (isLap) {
         const rep = {
@@ -1574,6 +1593,9 @@
           return;
         } catch (err) {
           if (err && err.name === 'NotFoundError') return;
+          if (err && (err.name === 'NetworkError' || err.name === 'InvalidStateError' || /open|serial|access|denied/i.test(String(err.message || '')))) {
+            showToast('⚠️ Cổng COM đang bị Arduino IDE (Serial Monitor) chiếm giữ — hãy đóng Serial Monitor/Arduino IDE rồi bấm kết nối lại!', 'warning');
+          }
         }
       }
 
@@ -2856,17 +2878,19 @@
           }
           _backendInferInFlight = false;
         }
-        if (_backendInferInFlight || (nowFast - _lastBackInferLaunchPerf) < minInferGapMs) {
-          return;
-        }
-        const backendWarmNow = (_lastBackendResultMs > 0) && ((nowFast - _lastBackendResultMs) < 6500);
-        const inHeadStart = (_lastBackendResultMs === 0) && appState.isStreaming && appState.activeSourceType !== 'uploaded_image' && ((nowFast - _videoLoadedPerfMs) < 4500);
-        if (backendWarmNow || inHeadStart) {
-          if (backendWarmNow) {
-            _backendAuthoritativeUntil = Math.max(_backendAuthoritativeUntil, nowFast + 6500);
+        if (nowFast >= _backendCooldownUntil) {
+          if (_backendInferInFlight || (nowFast - _lastBackInferLaunchPerf) < minInferGapMs) {
+            return;
           }
-          syncFrameWithBackendYoloModel(frameId, timestampMs, sourceEl);
-          return;
+          const backendWarmNow = (_lastBackendResultMs > 0) && ((nowFast - _lastBackendResultMs) < 6500);
+          const inHeadStart = (_lastBackendResultMs === 0) && appState.isStreaming && appState.activeSourceType !== 'uploaded_image' && ((nowFast - _videoLoadedPerfMs) < 4500);
+          if (backendWarmNow || inHeadStart) {
+            if (backendWarmNow) {
+              _backendAuthoritativeUntil = Math.max(_backendAuthoritativeUntil, nowFast + 6500);
+            }
+            syncFrameWithBackendYoloModel(frameId, timestampMs, sourceEl);
+            return;
+          }
         }
       }
 
@@ -3010,6 +3034,8 @@
     let _lastBackInferLaunchPerf = 0;
     let _videoLoadedPerfMs = 0;
     let _backendAuthoritativeUntil = 0;
+    let _backendTimeoutStreak = 0;
+    let _backendCooldownUntil = 0;
     let _inferSyncCanvas = null;
     let _backendUploadOc = null;
     let _backendUploadCtx = null;
@@ -3068,7 +3094,7 @@
     async function syncFrameWithBackendYoloModel(frameId, timestampMs, directSourceEl = null) {
       const offscreenEl = document.getElementById('offscreenAnalysisCanvas');
       let activeToken = appState.user && appState.user.sessionToken;
-      if (_backendInferInFlight || !appState.backendConnected || !activeToken || !offscreenEl) return;
+      if (_backendInferInFlight || !appState.backendConnected || !activeToken || !offscreenEl || performance.now() < _backendCooldownUntil) return;
       if (String(activeToken).startsWith('tok_')) {
         const okUp = await _ensureBackendSessionUpgraded();
         if (!okUp) {
@@ -3090,7 +3116,8 @@
       }
       const inferAc = new AbortController();
       _backendInferAbort = inferAc;
-      const reqTimeoutId = setTimeout(() => { try { inferAc.abort(); } catch (_) { } }, 4500);
+      let reqTimedOut = false;
+      const reqTimeoutId = setTimeout(() => { reqTimedOut = true; try { inferAc.abort(); } catch (_) { } }, 4500);
       try {
         let uploadCanvas = directSourceEl ? null : offscreenEl;
         let jpgBlobPromise = null;
@@ -3231,6 +3258,8 @@
             }
           }
           if (data && data.status === 'ok' && Array.isArray(data.vehicles) && Array.isArray(data.slots)) {
+            _backendTimeoutStreak = 0;
+            _backendCooldownUntil = 0;
             _lastBackendResultMs = performance.now();
             _backendAuthoritativeUntil = _lastBackendResultMs + 6500;
             if (data.scene_guard && typeof data.scene_guard.is_parking_lot === 'boolean') {
@@ -3338,9 +3367,23 @@
               refreshUI(true);
             }
           }
+        } else {
+          _backendAuthoritativeUntil = 0;
+          _lastBackendResultMs = 0;
+          _backendTimeoutStreak += 1;
+          if (_backendTimeoutStreak >= 2) {
+            _backendCooldownUntil = performance.now() + 15000;
+          }
         }
       } catch (err) {
-        if (_backendInferAbort === inferAc && reqSeq === _backendSyncSeq && !(err && err.name === 'AbortError')) {
+        if (reqTimedOut) {
+          _backendAuthoritativeUntil = 0;
+          _lastBackendResultMs = 0;
+          _backendTimeoutStreak += 1;
+          if (_backendTimeoutStreak >= 2) {
+            _backendCooldownUntil = performance.now() + 15000;
+          }
+        } else if (_backendInferAbort === inferAc && reqSeq === _backendSyncSeq && !(err && err.name === 'AbortError')) {
           _backendAuthoritativeUntil = 0;
         }
       } finally {
@@ -5078,6 +5121,8 @@
       _aiWorkerBusy = false;
       _lastBackendSyncFrameKey = '';
       _backendAuthoritativeUntil = 0;
+      _backendTimeoutStreak = 0;
+      _backendCooldownUntil = 0;
 
       if (!opts.keepUsbStream) {
         if (
@@ -5124,6 +5169,8 @@
           upVid.oncanplay = null;
           upVid.onseeked = null;
           upVid.onerror = null;
+          upVid.onstalled = null;
+          upVid.onwaiting = null;
           if (upVid.getAttribute('src')) {
             upVid.removeAttribute('src');
             try { upVid.load(); } catch (_) { }
@@ -5158,6 +5205,9 @@
       if (!upVid) return;
       let lastAnalyzedVideoSec = -999;
       let lastObservedVideoSec = -1;
+      let lastProgressSec = -1;
+      let lastProgressPerf = 0;
+      let stallRecoveryCount = 0;
       let lastDrawnMediaKey = '';
       let lastDrawnDetVer = -1;
       let lastDrawnHoverKey = '';
@@ -5255,6 +5305,28 @@
           lastObservedVideoSec = curSec;
           durSec = upVid.duration || 12;
           fid = Math.round(curSec * 30);
+          if (lastProgressPerf <= 0 || Math.abs(curSec - lastProgressSec) > 0.015) {
+            lastProgressSec = curSec;
+            lastProgressPerf = nowPerf;
+            stallRecoveryCount = 0;
+          } else if (!upVid.paused && !upVid.ended && !appState.userPausedVideo && (nowPerf - lastProgressPerf) >= 1200) {
+            lastProgressPerf = nowPerf;
+            stallRecoveryCount += 1;
+            if (durSec > 0.5 && curSec >= durSec - 0.25) {
+              if (_patrolLap.active && _patrolLap.validFrames >= 2) {
+                completePatrolLap('video_full_lap_complete', { autoStartNext: true });
+              }
+              clearAllOverlayAndTrackingState({ resetTrackIds: false });
+              lastAnalyzedVideoSec = -999;
+              lastObservedVideoSec = 0;
+              try { upVid.currentTime = 0; upVid.play().catch(() => { }); } catch (_) { }
+            } else {
+              try {
+                upVid.currentTime = Math.min(Math.max(0, durSec - 0.08), curSec + 0.15);
+                upVid.play().catch(() => { });
+              } catch (_) { }
+            }
+          }
         }
         const tsMs = curSec * 1000.0;
 
@@ -7414,6 +7486,8 @@
       upVid.oncanplay = null;
       upVid.onseeked = null;
       upVid.onerror = null;
+      upVid.onstalled = null;
+      upVid.onwaiting = null;
       upVid.pause();
 
       const isApv = file.name.toLowerCase().endsWith('.apv');
@@ -7533,6 +7607,18 @@
       upVid.onerror = () => {
         if (appState.activeSourceType !== 'uploaded_video') return;
         fallbackToApvVirtualOrServerDecoder(file);
+      };
+
+      upVid.onstalled = () => {
+        if (appState.activeSourceType === 'uploaded_video' && !appState.userPausedVideo && !upVid.ended) {
+          try { upVid.play().catch(() => { }); } catch (_) { }
+        }
+      };
+
+      upVid.onwaiting = () => {
+        if (appState.activeSourceType === 'uploaded_video' && !appState.userPausedVideo && !upVid.ended) {
+          try { upVid.play().catch(() => { }); } catch (_) { }
+        }
       };
 
       upVid.loop = true;

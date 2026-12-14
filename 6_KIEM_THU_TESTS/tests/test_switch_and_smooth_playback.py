@@ -166,15 +166,19 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
         html_src = (ROOT / "1_MO_WEB" / "d_smart_park_web.html").read_text(encoding="utf-8")
 
         self.assertLess(len(html_src.encode("utf-8")), 160000)
-        self.assertIn("dsmart_app.js?v=20261214d", html_src)
+        self.assertIn("dsmart_app.js?v=20261214e", html_src)
         self.assertIn("aspect-video", html_src)
+        self.assertNotIn("max-w-[1031px]", html_src)
 
         # Must NEVER silently drop backend responses forever during fast motion
         self.assertNotIn("if (rtShift.bestMad > 32.0) {\n              return;\n            }", app_js)
         self.assertNotIn("if (rtShift.bestMad > 32.0) {\r\n              return;\r\n            }", app_js)
 
-        # Must have timeout, watchdog, guarded finally, and X-Infer-Latest
+        # Must have timeout, watchdog, cooldown fallback, guarded finally, and X-Infer-Latest
         self.assertIn("reqTimeoutId", app_js)
+        self.assertIn("reqTimedOut", app_js)
+        self.assertIn("_backendCooldownUntil", app_js)
+        self.assertIn("lastProgressPerf", app_js)
         self.assertIn("nowFast - _lastBackInferLaunchPerf) > 5200", app_js)
         self.assertIn("'X-Infer-Latest'", app_js)
         self.assertIn("if (_backendInferAbort === inferAc) {\n          _backendInferAbort = null;\n          _backendInferInFlight = false;\n        }", app_js.replace("\r\n", "\n"))

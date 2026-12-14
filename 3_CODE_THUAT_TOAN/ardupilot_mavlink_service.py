@@ -133,6 +133,7 @@ def _score_serial_port(device: str, description: str, hwid: str) -> int:
 def list_serial_ports() -> Dict[str, Any]:
     """List serial COM ports (sorted with FC/SiK adapters first) plus built-in mock SITL."""
     ports: List[Dict[str, Any]] = []
+    seen_devs = set()
     if PYSERIAL_AVAILABLE and serial is not None:
         try:
             for p in serial.tools.list_ports.comports():
@@ -141,6 +142,7 @@ def list_serial_ports() -> Dict[str, Any]:
                 hwid = str(getattr(p, "hwid", "") or "")
                 if not dev:
                     continue
+                seen_devs.add(dev.upper())
                 ports.append(
                     {
                         "device": dev,
@@ -150,6 +152,35 @@ def list_serial_ports() -> Dict[str, Any]:
                         "score": _score_serial_port(dev, desc, hwid),
                     }
                 )
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Fallback: read Windows Registry SERIALCOMM when PnP list_ports misses virtual COM adapters
+    if os.name == "nt":
+        try:
+            import winreg  # type: ignore
+
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DEVICEMAP\SERIALCOMM") as reg_key:
+                idx = 0
+                while True:
+                    try:
+                        val_name, dev_val, _ = winreg.EnumValue(reg_key, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    dev_s = str(dev_val or "").strip()
+                    if dev_s and dev_s.upper() not in seen_devs:
+                        seen_devs.add(dev_s.upper())
+                        desc_s = f"Windows Serial ({val_name})"
+                        ports.append(
+                            {
+                                "device": dev_s,
+                                "description": desc_s,
+                                "hwid": str(val_name),
+                                "is_mock": False,
+                                "score": _score_serial_port(dev_s, desc_s, str(val_name)),
+                            }
+                        )
         except Exception:  # noqa: BLE001
             pass
 
@@ -163,11 +194,17 @@ def list_serial_ports() -> Dict[str, Any]:
             "score": -1,
         }
     )
+    is_cloud = bool(
+        os.environ.get("DSMART_CLOUD_MODE", "") == "1"
+        or os.environ.get("RENDER")
+        or os.environ.get("RAILWAY_ENVIRONMENT")
+    )
     return {
         "ports": ports,
         "recommended_bauds": [57600, 115200, 921600, 38400],
         "pymavlink_available": PYMAVLINK_AVAILABLE,
         "pyserial_available": PYSERIAL_AVAILABLE,
+        "cloud_mode": is_cloud,
     }
 
 

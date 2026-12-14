@@ -567,21 +567,44 @@
       if (!sel) return;
       try {
         const resp = await _k230AuthedFetch('/api/ardupilot/ports', { method: 'GET' });
+        if (resp.status === 401) {
+          if (!silent) showToast('Vui lòng đăng nhập lại trước khi quét cổng COM!', 'warning');
+          return;
+        }
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
         const data = await resp.json();
         const prev = sel.value;
         sel.innerHTML = '';
-        (data.ports || []).forEach(p => {
+        const allPorts = data.ports || [];
+        allPorts.forEach(p => {
           const opt = document.createElement('option');
           opt.value = p.device;
           opt.textContent = p.is_mock ? `🧪 ${p.device} — ${p.description}` : `🔌 ${p.device} — ${p.description}`;
           sel.appendChild(opt);
         });
-        if (prev && Array.from(sel.options).some(o => o.value === prev)) {
+        const physPorts = allPorts.filter(p => !p.is_mock);
+        if (physPorts.length > 0 && (!prev || prev === 'MOCK://SITL-DEMO')) {
+          sel.value = physPorts[0].device;
+        } else if (prev && Array.from(sel.options).some(o => o.value === prev)) {
           sel.value = prev;
         }
         apState.portsLoadedOnce = true;
-        if (!silent) showToast(`Đã quét thấy ${(data.ports || []).length - 1} cổng COM vật lý + Mô phỏng SITL.`, 'success');
+
+        const isCloudHost = Boolean(data.cloud_mode) || (
+          location.hostname !== '127.0.0.1' &&
+          location.hostname !== 'localhost' &&
+          !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(location.hostname)
+        );
+        const linkMeta = document.getElementById('apLinkMetaText');
+        if (physPorts.length === 0) {
+          const msg = isCloudHost
+            ? 'Đang mở bản Cloud Render — server Internet không quét được cổng COM cắm trên laptop! Hãy mở Web Local (http://127.0.0.1:8000) để dùng FC/SiK qua COM, hoặc chọn MOCK://SITL-DEMO trên Cloud.'
+            : 'Windows chưa nhận thấy cổng COM vật lý nào — kiểm tra dây USB dữ liệu của FC/SiK, đóng Mission Planner/Arduino IDE, hoặc xem Device Manager (Ports COM & LPT).';
+          if (linkMeta && !apState.connected) linkMeta.textContent = msg;
+          if (!silent) showToast(msg, 'warning');
+        } else if (!silent) {
+          showToast(`Đã quét thấy ${physPorts.length} cổng COM vật lý (${physPorts.map(p => p.device).join(', ')}) + Mô phỏng SITL.`, 'success');
+        }
       } catch (e) {
         if (!silent) showToast('Không quét được cổng COM: ' + e.message, 'error');
       }

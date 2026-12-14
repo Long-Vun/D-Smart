@@ -342,6 +342,162 @@ class DetectionOptimizationTests(unittest.TestCase):
                 self.assertLessEqual(float(inter) / min(a, oa), 0.02)
             hulls.append((h, a))
 
+    def test_k230_indoor_floor_tile_room_and_oversized_car_rejection(self) -> None:
+        from k230_mini_cam_streamer import (
+            _filter_k230_vehicles,
+            _is_valid_k230_slot_quad,
+            _k230_slot_has_border_paint,
+            eval_k230_scene_guard,
+        )
+
+        # 1. Plain indoor beige tile floor -> rejected by scene guard AND slot paint check
+        floor_img = np.full((360, 640, 3), 182, dtype=np.uint8)
+        floor_img[:, :, 2] = 194
+        floor_img[:, :, 0] = 168
+        g_floor = eval_k230_scene_guard(floor_img)
+        self.assertFalse(g_floor["is_parking_lot"], f"Floor should be rejected: {g_floor}")
+        fake_tile_poly = [[220.0, 220.0], [285.0, 220.0], [285.0, 315.0], [220.0, 315.0]]
+        self.assertFalse(_k230_slot_has_border_paint(floor_img, fake_tile_poly))
+
+        # Skewed V-trapezoid tile quad rejected by stricter 4-corner quad check
+        skew_poly = [[220.0, 220.0], [275.0, 200.0], [275.0, 300.0], [220.0, 320.0]]
+        self.assertFalse(_is_valid_k230_slot_quad(skew_poly, 640, 360))
+
+        # 2. Horizontal indoor lab/room (light smooth upper wall, darker bottom floor/furniture, no trees)
+        room_img = np.full((360, 640, 3), 178, dtype=np.uint8)
+        room_img[175:360, :] = (52, 54, 58)
+        room_img[140:260, 280:360] = (90, 95, 102)
+        g_room = eval_k230_scene_guard(room_img)
+        self.assertFalse(g_room["is_parking_lot"], f"Indoor room should be rejected: {g_room}")
+
+        # 3. Real parking lot frame with white painted lines, dark asphalt, and parked cars -> accepted
+        lot_img = np.full((360, 640, 3), 78, dtype=np.uint8)
+        lot_img[0:48, :] = (35, 130, 42)
+        for bx in (100, 180, 260, 340, 420):
+            cv2.rectangle(lot_img, (bx, 120), (bx + 68, 250), (242, 242, 242), 3)
+        for cx0, col in ((108, (60, 80, 175)), (188, (185, 190, 200)), (268, (50, 95, 165)), (348, (140, 150, 165))):
+            cv2.rectangle(lot_img, (cx0, 132), (cx0 + 52, 238), col, -1)
+            cv2.rectangle(lot_img, (cx0 + 6, 152), (cx0 + 46, 182), (32, 34, 38), -1)
+        g_lot = eval_k230_scene_guard(lot_img)
+        self.assertTrue(g_lot["is_parking_lot"], f"Real lot rejected: {g_lot}")
+        self.assertTrue(_k230_slot_has_border_paint(lot_img, [[180.0, 120.0], [248.0, 120.0], [248.0, 250.0], [180.0, 250.0]]))
+
+        # 4. Indoor desk/box/laptop false-positive cars rejected when slots == [] while real overhead cars remain
+        indoor_cars = [
+            {"vehicle_id": 1, "class_name": "car", "confidence": 0.72, "bbox": [335.0, 135.0, 485.0, 265.0]},
+            {"vehicle_id": 2, "class_name": "car", "confidence": 0.63, "bbox": [0.0, 165.0, 130.0, 295.0]},
+        ]
+        self.assertEqual(_filter_k230_vehicles(indoor_cars, [], 640, 360), [])
+
+        real_uav_cars = [
+            {"vehicle_id": 1, "class_name": "car", "confidence": 0.66, "bbox": [190.0, 130.0, 246.0, 235.0]},
+        ]
+        self.assertEqual(len(_filter_k230_vehicles(real_uav_cars, [], 640, 360)), 1)
+
+    def test_k230_micropython_ssl_socket_stream_io_compatibility(self) -> None:
+        from unittest.mock import patch
+        import k230_mini_cam_streamer as ks
+
+        class _FakeMicroPythonSSLSocket:
+            """Mimics CanMV MicroPython SSLSocket: only write/read/readline/close (no send/recv/settimeout)."""
+            def __init__(self, rx_bytes: bytes = b"") -> None:
+                self._rx = bytearray(rx_bytes)
+                self.tx = bytearray()
+                self.closed = False
+
+            def write(self, data):
+                chunk = bytes(data)
+                take = max(1, len(chunk) // 2)
+                self.tx.extend(chunk[:take])
+                return take
+
+            def read(self, n=-1):
+                if n is None or n < 0:
+                    out = bytes(self._rx)
+                    self._rx.clear()
+                    return out
+                out = bytes(self._rx[:n])
+                del self._rx[:n]
+                return out
+
+            def readline(self):
+                idx = self._rx.find(b"\n")
+                if idx < 0:
+                    out = bytes(self._rx)
+                    self._rx.clear()
+                    return out
+                out = bytes(self._rx[: idx + 1])
+                del self._rx[: idx + 1]
+                return out
+
+            def close(self):
+                self.closed = True
+
+        # 1. _socket_send_all writes complete payload via .write() without .send()
+        s_tx = _FakeMicroPythonSSLSocket()
+        payload = b"HELLO_K230_CLOUD_WSS_PAYLOAD"
+        ks._socket_send_all(s_tx, payload)
+        self.assertEqual(bytes(s_tx.tx), payload)
+
+        # 2. _http_recv_json parses both Content-Length and chunked JSON via .readline()/.read()
+        body_cl = b'{"status":"ok","control":{"stream_enabled":true}}'
+        raw_cl = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+            + str(len(body_cl)).encode("ascii")
+            + b"\r\n\r\n"
+            + body_cl
+        )
+        parsed_cl = ks._http_recv_json(_FakeMicroPythonSSLSocket(raw_cl))
+        self.assertTrue(parsed_cl["control"]["stream_enabled"])
+
+        body_ck = b'{"status":"ok","chunked":true}'
+        raw_ck = (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + format(len(body_ck), "x").encode("ascii")
+            + b"\r\n"
+            + body_ck
+            + b"\r\n0\r\n\r\n"
+        )
+        parsed_ck = ks._http_recv_json(_FakeMicroPythonSSLSocket(raw_ck))
+        self.assertTrue(parsed_ck["chunked"])
+
+        # 3. _K230CloudH264WsPusher connects, enforces IDR-only start/gap recovery, and drains server WS frames cleanly
+        ctrl_json = b'{"control":{"stream_enabled":true}}'
+        srv_ws_frame = bytes([0x81, len(ctrl_json)]) + ctrl_json
+        fake_ws_sock = _FakeMicroPythonSSLSocket(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" + srv_ws_frame
+        )
+        with patch.object(ks, "_open_k230_tcp_socket", return_value=fake_ws_sock):
+            pusher = ks._K230CloudH264WsPusher("https://d-smart-1.onrender.com", device_key="TestKey123")
+            # Initial mid-GOP P-frame must be skipped cleanly while waiting for IDR
+            self.assertTrue(pusher.send_h264_frame(b"\x00\x00\x00\x01\x41\x9a\x22"))
+            self.assertEqual(pusher.frames_pushed, 0)
+            # IDR keyframe opens connection & clears wait_idr
+            self.assertTrue(pusher.send_h264_frame(b"\x00\x00\x00\x01\x65\x88\x84"))
+            self.assertEqual(pusher.frames_pushed, 1)
+            # Subsequent P-frame pushes normally
+            self.assertTrue(pusher.send_h264_frame(b"\x00\x00\x00\x01\x41\x9a\x33"))
+            self.assertEqual(pusher.frames_pushed, 2)
+            # Dropped PTS gap resets wait_idr and skips P-frames until next IDR arrives
+            self.assertTrue(pusher.send_h264_frame(b"\x00\x00\x00\x01\x41\x9a\x44", dropped_gap=True))
+            self.assertEqual(pusher.frames_pushed, 2)
+            for _ in range(18):
+                self.assertTrue(pusher.send_h264_frame(b"\x00\x00\x00\x01\x65\x88\x84"))
+            self.assertEqual(pusher.frames_pushed, 20)
+            self.assertIn(b"GET /ws/k230/ingest_h264?key=TestKey123 HTTP/1.1", bytes(fake_ws_sock.tx))
+
+            # Drain incoming 2-byte WS control frame without blocking
+            import types
+            class _FakePoll:
+                def register(self, *_a):
+                    pass
+                def poll(self, _timeout=0):
+                    return [(fake_ws_sock, 1)]
+            fake_sel = types.SimpleNamespace(poll=lambda: _FakePoll(), POLLIN=1)
+            with patch.dict(sys.modules, {"select": fake_sel}):
+                pusher._drain_ws_incoming()
+            self.assertEqual(len(fake_ws_sock._rx), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
