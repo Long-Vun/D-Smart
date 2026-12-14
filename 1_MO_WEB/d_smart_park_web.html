@@ -780,7 +780,7 @@
                 <path stroke-linecap="round" stroke-linejoin="round"
                   d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
               </svg>
-              <span class="truncate">Điều khiển UAV (ArduPilot)</span>
+              <span class="truncate">Trạm Bay UAV GCS</span>
             </span>
             <span id="apSidebarBadge"
               class="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-600 font-mono-code text-[11px] font-bold shrink-0">OFF</span>
@@ -1982,111 +1982,80 @@
         </section>
 
         <!-- =========================================================
-         TAB 5: ĐIỀU KHIỂN UAV ARDUPILOT (MAVLINK COM + BẢN ĐỒ GPS)
+         TAB 5: TRẠM BAY UAV GCS (TÍCH HỢP UAV_GCS + WEB SERIAL)
          ========================================================= -->
-        <section id="tabPanel_ardupilot" class="hidden flex flex-col gap-3.5">
-
-          <!-- 1. Thanh Kết nối Cổng COM / MAVLink -->
-          <div id="apPatrolReportBanner" class="glass-card rounded-2xl px-4 py-2.5 border border-emerald-200 bg-emerald-50/60 flex flex-wrap items-center justify-between gap-2">
+        <section id="tabPanel_ardupilot" class="hidden flex flex-col gap-3">
+          <div id="apPatrolReportBanner" class="glass-card rounded-2xl px-4 py-2 border border-emerald-200 bg-emerald-50/70 flex flex-wrap items-center justify-between gap-2">
             <span id="apPatrolReportText" class="text-xs font-mono-code font-semibold text-emerald-900">
-              🛫 Tự động chốt báo cáo tổng hợp toàn bãi (Tổng xe • Lấp đầy • Còn trống) ngay khi UAV hoàn thành 1 vòng AUTO / RTL.
+              🛫 Tự động chốt báo cáo tổng hợp toàn bãi ngay khi UAV hoàn thành 1 vòng AUTO / RTL.
             </span>
-            <button type="button" onclick="switchTab('history')"
-              class="px-2.5 py-1 rounded-lg bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-[11px] font-bold transition cursor-pointer">
-              Xem lịch sử báo cáo
-            </button>
+            <button type="button" onclick="switchTab('history')" class="px-2.5 py-1 rounded-lg bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-300 text-[11px] font-bold transition cursor-pointer">Xem lịch sử báo cáo</button>
           </div>
 
+          <!-- 1. Header GCS, Vehicle Profile, Observer-Only & Kết nối FC -->
           <div class="glass-card rounded-3xl p-4 flex flex-col gap-3">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex items-center gap-2.5 flex-wrap">
-                <h2 class="text-sm sm:text-base font-extrabold text-slate-900">
-                  🛰 Trạm Mặt Đất ArduPilot MAVLink (COM / Telemetry)
-                </h2>
-                <span id="apConnBadge"
-                  class="px-2.5 py-0.5 rounded-full text-[11px] font-mono-code font-bold bg-slate-100 text-slate-700 border border-slate-300">
-                  DISCONNECTED
-                </span>
+              <div class="flex items-center gap-2 flex-wrap">
+                <h2 class="text-sm sm:text-base font-extrabold text-slate-900">🛸 Trạm Mặt Đất UAV GCS (MAVLink2 / QGC)</h2>
+                <span id="apConnBadge" class="px-2.5 py-0.5 rounded-full text-[11px] font-mono-code font-bold bg-slate-100 text-slate-700 border border-slate-300">DISCONNECTED</span>
+                <label class="flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-amber-300 bg-amber-50 text-[11px] font-bold text-amber-900 cursor-pointer" title="Khóa toàn bộ lệnh gửi xuống FC, chỉ nhận telemetry">
+                  <input id="chkApObserverOnly" type="checkbox" class="accent-amber-600 w-3.5 h-3.5" />
+                  <span>👁 Chỉ giám sát</span>
+                </label>
               </div>
-              <span id="apLinkMetaText" class="text-[11px] font-mono-code text-slate-600">
-                Chọn cổng COM (SiK 433/915MHz / Pixhawk USB) hoặc MOCK://SITL-DEMO để kết nối.
-              </span>
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <input id="apVehicleNameInput" type="text" value="D-SMART UAV-01" maxlength="40" class="w-36 liquid-glass-input rounded-lg px-2 py-1 text-xs font-mono-code font-bold text-slate-900" title="Tên phương tiện UAV" />
+                <select id="apVehicleTypeSelect" class="liquid-glass-input rounded-lg px-2 py-1 text-xs font-semibold text-slate-900 bg-white" title="Biểu tượng UAV trên bản đồ">
+                  <option value="Quadcopter">Quadcopter</option>
+                  <option value="Fixed-Wing">Fixed-Wing</option>
+                  <option value="VTOL">VTOL</option>
+                </select>
+                <span id="apLinkMetaText" class="text-[11px] font-mono-code text-slate-600">Chọn cổng COM, 🌐 USB Trình duyệt hoặc 🧪 SITL để kết nối.</span>
+              </div>
             </div>
 
             <div class="grid grid-cols-1 md:grid-cols-12 gap-2 items-end">
               <div class="md:col-span-4">
                 <label class="block text-[11px] font-bold text-slate-700 mb-1">Cổng COM / Thiết bị MAVLink</label>
                 <div class="flex items-center gap-1.5">
-                  <select id="apComPortSelect"
-                    class="flex-1 min-w-0 liquid-glass-input rounded-xl px-2.5 py-2 text-xs font-mono-code text-slate-900 bg-white">
+                  <select id="apComPortSelect" class="flex-1 min-w-0 liquid-glass-input rounded-xl px-2.5 py-2 text-xs font-mono-code text-slate-900 bg-white">
                     <option value="MOCK://SITL-DEMO">MOCK://SITL-DEMO — Mô phỏng ArduPilot SITL</option>
                   </select>
-                  <button id="btnApScanPorts" type="button"
-                    class="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-300 text-xs font-semibold text-slate-800 whitespace-nowrap shrink-0 transition">
-                    🔄 Quét COM
-                  </button>
+                  <button id="btnApScanPorts" type="button" class="px-2.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-300 text-xs font-semibold text-slate-800 whitespace-nowrap shrink-0 transition">🔄 Quét COM</button>
                 </div>
               </div>
-
               <div class="md:col-span-2">
                 <label class="block text-[11px] font-bold text-slate-700 mb-1">Baudrate</label>
-                <select id="apBaudSelect"
-                  class="w-full liquid-glass-input rounded-xl px-2.5 py-2 text-xs font-mono-code text-slate-900 bg-white">
+                <select id="apBaudSelect" class="w-full liquid-glass-input rounded-xl px-2.5 py-2 text-xs font-mono-code text-slate-900 bg-white">
                   <option value="57600" selected>57600 (SiK Telemetry)</option>
                   <option value="115200">115200 (Pixhawk USB)</option>
                   <option value="921600">921600 (High Speed)</option>
                   <option value="38400">38400</option>
                 </select>
               </div>
-
               <div class="md:col-span-3">
                 <label class="block text-[11px] font-bold text-slate-700 mb-1">Hoặc nhập tay (COM / UDP / TCP)</label>
-                <input id="apCustomPortInput" type="text"
-                  placeholder="VD: COM5 hoặc udp:127.0.0.1:14550"
-                  class="w-full liquid-glass-input rounded-xl px-3 py-2 text-xs font-mono-code text-slate-900" />
+                <input id="apCustomPortInput" type="text" placeholder="VD: COM5 hoặc udp:127.0.0.1:14550" class="w-full liquid-glass-input rounded-xl px-3 py-2 text-xs font-mono-code text-slate-900" />
               </div>
-
               <div class="md:col-span-3 flex flex-wrap items-center gap-1.5">
-                <button id="btnApConnect" type="button"
-                  class="flex-1 px-3 py-2 rounded-xl liquid-glass-btn text-white text-xs font-bold whitespace-nowrap shadow-sm transition">
-                  🔌 Kết nối FC
-                </button>
-                <button id="btnApDisconnect" type="button"
-                  class="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-300 text-xs font-semibold whitespace-nowrap transition">
-                  Ngắt
-                </button>
-                <button id="btnApWebSerial" type="button"
-                  title="Kết nối trực tiếp FC / SiK Telemetry cắm trên laptop bằng Chrome Web Serial (chạy được cả trên Cloud Render)"
-                  class="px-2.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-300 text-xs font-semibold whitespace-nowrap transition">
-                  🌐 USB Trình duyệt
-                </button>
-                <button id="btnApQuickMock" type="button"
-                  title="Khởi chạy nhanh bộ mô phỏng bay ArduPilot SITL để kiểm thử mà không cần cắm FC"
-                  class="px-2.5 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-300 text-xs font-semibold whitespace-nowrap transition">
-                  🧪 SITL
-                </button>
+                <button id="btnApConnect" type="button" class="flex-1 px-3 py-2 rounded-xl liquid-glass-btn text-white text-xs font-bold whitespace-nowrap shadow-sm transition">🔌 Kết nối FC</button>
+                <button id="btnApDisconnect" type="button" class="px-2.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-300 text-xs font-semibold whitespace-nowrap transition">Ngắt</button>
+                <button id="btnApWebSerial" type="button" title="Kết nối FC / SiK USB bằng Chrome Web Serial (chạy được trên Cloud Render)" class="px-2.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-300 text-xs font-semibold whitespace-nowrap transition">🌐 USB Trình duyệt</button>
+                <button id="btnApQuickMock" type="button" title="Khởi chạy nhanh ArduPilot SITL mô phỏng" class="px-2.5 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-300 text-xs font-semibold whitespace-nowrap transition">🧪 SITL</button>
               </div>
             </div>
           </div>
 
           <!-- 2. Dải 6 Thẻ Telemetry Thời Gian Thực -->
           <div class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2.5">
-            <!-- Card 1: Armed & Flight Mode -->
             <div class="glass-card rounded-2xl p-3 flex flex-col justify-between gap-1">
               <div class="flex items-center justify-between gap-1">
                 <span class="text-xs font-bold text-slate-500 uppercase">Trạng thái FC</span>
-                <span id="apArmedBadge"
-                  class="px-2 py-0.5 rounded-full text-[11px] font-mono-code font-extrabold bg-slate-200 text-slate-700">
-                  DISARMED
-                </span>
+                <span id="apArmedBadge" class="px-2 py-0.5 rounded-full text-[11px] font-mono-code font-extrabold bg-slate-200 text-slate-700">DISARMED</span>
               </div>
-              <div id="apFlightModeText" class="text-lg font-extrabold font-mono-code text-slate-900 truncate">
-                UNKNOWN
-              </div>
+              <div id="apFlightModeText" class="text-lg font-extrabold font-mono-code text-slate-900 truncate">UNKNOWN</div>
               <div id="apModeSubText" class="text-[11px] text-slate-500 truncate">MAVLink Heartbeat: --</div>
             </div>
-
-            <!-- Card 2: Altitude & Climb -->
             <div class="glass-card rounded-2xl p-3 flex flex-col justify-between gap-1">
               <span class="text-xs font-bold text-slate-500 uppercase">Độ cao (REL)</span>
               <div class="flex items-baseline gap-1.5">
@@ -2096,8 +2065,6 @@
               </div>
               <div id="apAltMslText" class="text-[11px] font-mono-code text-slate-500">MSL: 0.0 m</div>
             </div>
-
-            <!-- Card 3: Speed, Heading, Throttle -->
             <div class="glass-card rounded-2xl p-3 flex flex-col justify-between gap-1">
               <span class="text-xs font-bold text-slate-500 uppercase">Tốc độ &amp; Hướng</span>
               <div class="flex items-baseline gap-1.5">
@@ -2107,8 +2074,6 @@
               </div>
               <div id="apThrottleText" class="text-[11px] font-mono-code text-slate-500">Ga (Throttle): 0%</div>
             </div>
-
-            <!-- Card 4: Battery -->
             <div class="glass-card rounded-2xl p-3 flex flex-col justify-between gap-1">
               <span class="text-xs font-bold text-slate-500 uppercase">Pin UAV</span>
               <div class="flex items-baseline gap-1.5">
@@ -2117,8 +2082,6 @@
               </div>
               <div id="apBatteryAmpText" class="text-[11px] font-mono-code text-slate-500">Dòng: 0.0 A</div>
             </div>
-
-            <!-- Card 5: GPS & Coordinates -->
             <div class="glass-card rounded-2xl p-3 flex flex-col justify-between gap-1">
               <div class="flex items-center justify-between gap-1">
                 <span class="text-xs font-bold text-slate-500 uppercase">GPS GNSS</span>
@@ -2130,290 +2093,184 @@
               </div>
               <div id="apCoordsText" class="text-[11px] font-mono-code text-slate-600 truncate">0.000000, 0.000000</div>
             </div>
-
-            <!-- Card 6: Attitude Artificial Horizon -->
-            <div class="glass-card rounded-2xl p-3 flex items-center gap-2.5">
-              <svg viewBox="0 0 60 60" class="w-12 h-12 rounded-xl border border-slate-300 shrink-0 bg-sky-200 overflow-hidden">
-                <defs>
-                  <clipPath id="apAttClip">
-                    <rect x="0" y="0" width="60" height="60" rx="8" />
-                  </clipPath>
-                </defs>
-                <g clip-path="url(#apAttClip)">
-                  <g id="apHorizonGroup" transform="translate(30,30) rotate(0)">
-                    <rect x="-60" y="-60" width="120" height="60" fill="#38bdf8" />
-                    <rect x="-60" y="0" width="120" height="60" fill="#b45309" opacity="0.82" />
-                    <line x1="-50" y1="0" x2="50" y2="0" stroke="#ffffff" stroke-width="1.6" />
-                  </g>
-                  <path d="M16 30 L26 30 L30 34 L34 30 L44 30" fill="none" stroke="#facc15" stroke-width="2" stroke-linecap="round" />
-                  <circle cx="30" cy="30" r="1.8" fill="#facc15" />
-                </g>
-              </svg>
-              <div class="min-w-0 flex-1">
-                <div class="text-[11px] font-bold text-slate-500 uppercase">Thái độ bay</div>
-                <div id="apAttitudeText" class="text-[11px] font-mono-code font-bold text-slate-800 leading-snug mt-0.5">
-                  R: 0.0°<br />P: 0.0° • Y: 0°
-                </div>
+            <div class="glass-card rounded-2xl p-3 flex flex-col justify-between gap-1">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-xs font-bold text-slate-500 uppercase">RC &amp; Mission</span>
+                <span id="apRcRssiText" class="text-[11px] font-mono-code font-bold text-indigo-700">RSSI: --</span>
               </div>
+              <div class="flex items-baseline gap-2">
+                <span id="apMissionSeqText" class="text-base font-extrabold font-mono-code text-slate-900">WP Seq: 0</span>
+                <span id="apHomeDistText" class="ml-auto text-[11px] font-mono-code text-slate-600">Home: --m</span>
+              </div>
+              <div id="apMissionHomeText" class="text-[11px] font-mono-code text-slate-500 truncate">HOME: Chưa có GPS/file</div>
             </div>
           </div>
 
-          <!-- 3. Lưới Vận hành Chính: Bản đồ GPS (8 cột) & Điều khiển Bay + Nhật ký FC (4 cột) -->
+          <!-- 3. Lưới Vận hành Chính: Bản đồ + Mission QGC (8 cột) & HUD La bàn + Điều khiển (4 cột) -->
           <div class="grid grid-cols-1 lg:grid-cols-12 gap-3.5">
-
-            <!-- Left 8 Cols: Interactive GPS Map & Waypoint Mission -->
             <div class="lg:col-span-8 glass-card rounded-3xl p-4 flex flex-col gap-3">
-              <!-- Map Toolbar -->
-              <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center justify-between gap-1.5">
                 <div class="flex flex-wrap items-center gap-1.5">
-                  <button id="btnApMapModeView" type="button"
-                    class="px-2.5 py-1 rounded-xl bg-blue-600 text-white text-xs font-bold transition whitespace-nowrap">
-                    🧭 Xem bản đồ
-                  </button>
-                  <button id="btnApMapModeGoto" type="button"
-                    class="px-2.5 py-1 rounded-xl bg-white hover:bg-sky-50 text-slate-700 border border-slate-300 text-xs font-semibold transition whitespace-nowrap">
-                    📍 Chạm để Bay tới (GUIDED)
-                  </button>
-                  <button id="btnApMapModeMission" type="button"
-                    class="px-2.5 py-1 rounded-xl bg-white hover:bg-emerald-50 text-slate-700 border border-slate-300 text-xs font-semibold transition whitespace-nowrap">
-                    🚩 Thêm Waypoint
-                  </button>
+                  <button id="btnApMapModeView" type="button" class="px-2.5 py-1 rounded-xl bg-blue-600 text-white text-xs font-bold transition whitespace-nowrap">🧭 Xem bản đồ</button>
+                  <button id="btnApMapModeGoto" type="button" class="px-2.5 py-1 rounded-xl bg-white hover:bg-sky-50 text-slate-700 border border-slate-300 text-xs font-semibold transition whitespace-nowrap">📍 Bay tới (GUIDED)</button>
+                  <button id="btnApMapModeMission" type="button" class="px-2.5 py-1 rounded-xl bg-white hover:bg-emerald-50 text-slate-700 border border-slate-300 text-xs font-semibold transition whitespace-nowrap">🚩 Thêm Waypoint</button>
+                  <button id="btnApTogglePip" type="button" class="px-2.5 py-1 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-300 text-xs font-semibold transition whitespace-nowrap">🎥 PiP Camera K230</button>
                 </div>
-
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <button id="btnApMapLayerHybrid" type="button"
-                    class="px-2.5 py-1 rounded-xl bg-slate-900 text-white text-[11px] font-semibold transition whitespace-nowrap">
-                    🛰 GG Vệ tinh + Đường
-                  </button>
-                  <button id="btnApMapLayerRoad" type="button"
-                    class="px-2.5 py-1 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-[11px] font-semibold transition whitespace-nowrap">
-                    🗺 GG Đường phố
-                  </button>
-                  <button id="btnApMapLayerSat" type="button"
-                    class="px-2.5 py-1 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-[11px] font-semibold transition whitespace-nowrap">
-                    📷 GG Vệ tinh thuần
-                  </button>
-                  <button id="btnApMapLayerTerrain" type="button"
-                    class="px-2.5 py-1 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-[11px] font-semibold transition whitespace-nowrap">
-                    ⛰ GG Địa hình
-                  </button>
+                <div class="flex flex-wrap items-center gap-1">
+                  <button id="btnApMapLayerHybrid" type="button" class="px-2 py-1 rounded-xl bg-slate-900 text-white text-[11px] font-semibold transition">🛰 Vệ tinh+Đường</button>
+                  <button id="btnApMapLayerRoad" type="button" class="px-2 py-1 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-[11px] font-semibold transition">🗺 Đường phố</button>
+                  <button id="btnApMapLayerSat" type="button" class="px-2 py-1 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-[11px] font-semibold transition">📷 Vệ tinh</button>
+                  <button id="btnApMapLayerTerrain" type="button" class="px-2 py-1 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-[11px] font-semibold transition">⛰ Địa hình</button>
                   <label class="flex items-center gap-1 px-2 py-1 rounded-xl bg-slate-50 border border-slate-200 text-[11px] font-semibold text-slate-700 cursor-pointer">
-                    <input id="chkApFollowUav" type="checkbox" checked class="accent-blue-600 w-3.5 h-3.5" />
-                    Theo dõi UAV
+                    <input id="chkApFollowUav" type="checkbox" checked class="accent-blue-600 w-3.5 h-3.5" />Theo dõi UAV
                   </label>
-                  <button id="btnApCenterUav" type="button"
-                    class="px-2 py-1 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-[11px] font-semibold text-slate-700 transition">
-                    🎯 Tâm UAV
-                  </button>
-                  <button id="btnApClearPath" type="button"
-                    class="px-2 py-1 rounded-xl bg-white hover:bg-rose-50 border border-slate-300 text-[11px] font-semibold text-slate-700 transition">
-                    🧹 Xóa vệt bay
-                  </button>
+                  <button id="btnApCenterUav" type="button" class="px-2 py-1 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-[11px] font-semibold text-slate-700 transition">🎯 Tâm</button>
+                  <button id="btnApClearPath" type="button" class="px-2 py-1 rounded-xl bg-white hover:bg-rose-50 border border-slate-300 text-[11px] font-semibold text-slate-700 transition">🧹 Xóa vệt</button>
                 </div>
               </div>
 
-              <!-- Google Maps Search & Quick Jump Bar -->
               <div class="flex flex-wrap items-center gap-1.5">
-                <input id="apMapSearchInput" type="text"
-                  placeholder="Tìm địa điểm (VD: Sân vận động Mỹ Đình) hoặc dán tọa độ 21.0285, 105.8542..."
-                  class="flex-1 min-w-[220px] liquid-glass-input rounded-xl px-3 py-1.5 text-xs font-mono-code text-slate-900" />
-                <button id="btnApMapSearch" type="button"
-                  class="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold whitespace-nowrap transition">
-                  🔍 Tìm vị trí
-                </button>
-                <button id="btnApMyLocation" type="button"
-                  class="px-2.5 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-xs font-semibold text-slate-700 whitespace-nowrap transition">
-                  📍 Vị trí của tôi
-                </button>
-                <button id="btnApSetHomeHere" type="button"
-                  class="px-2.5 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-300 text-xs font-semibold text-amber-800 whitespace-nowrap transition"
-                  title="Đặt điểm Home / tọa độ Mock SITL tại tâm bản đồ hiện tại">
-                  🏠 Đặt Home ở đây
-                </button>
-                <button id="btnApOpenExternalGmaps" type="button"
-                  class="px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-xs font-semibold text-emerald-800 whitespace-nowrap transition">
-                  🗺 Mở Google Maps ↗
-                </button>
+                <input id="apMapSearchInput" type="text" placeholder="Tìm địa điểm (VD: Sân vận động Mỹ Đình) hoặc dán tọa độ 21.0285, 105.8542..." class="flex-1 min-w-[200px] liquid-glass-input rounded-xl px-3 py-1.5 text-xs font-mono-code text-slate-900" />
+                <button id="btnApMapSearch" type="button" class="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold whitespace-nowrap transition">🔍 Tìm vị trí</button>
+                <button id="btnApMyLocation" type="button" class="px-2.5 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-xs font-semibold text-slate-700 whitespace-nowrap transition">📍 Vị trí tôi</button>
+                <button id="btnApSetHomeHere" type="button" class="px-2.5 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-300 text-xs font-semibold text-amber-800 whitespace-nowrap transition">🏠 Đặt Home ở đây</button>
+                <button id="btnApOpenExternalGmaps" type="button" class="px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 text-xs font-semibold text-emerald-800 whitespace-nowrap transition">🗺 Google Maps ↗</button>
               </div>
 
-              <!-- Map Canvas / Leaflet Viewport -->
-              <div id="apMapContainer"
-                class="h-[430px] w-full rounded-2xl border border-slate-200 overflow-hidden bg-slate-100 relative">
-                <canvas id="apOfflineMapCanvas" width="880" height="430"
-                  class="hidden w-full h-full block"></canvas>
+              <!-- Map Viewport + PiP Video K230 -->
+              <div id="apMapContainer" class="h-[440px] w-full rounded-2xl border border-slate-200 overflow-hidden bg-slate-100 relative">
+                <canvas id="apOfflineMapCanvas" width="880" height="440" class="hidden w-full h-full block"></canvas>
+                <div id="apPipOverlay" class="hidden absolute bottom-3 right-3 z-[900] w-72 h-44 rounded-2xl overflow-hidden border-2 border-white shadow-2xl bg-slate-950 flex flex-col">
+                  <div class="flex items-center justify-between px-2.5 py-1 bg-slate-900/90 text-white text-[11px] font-mono-code">
+                    <span>🎥 Camera K230 Live</span>
+                    <div class="flex items-center gap-1">
+                      <button id="btnApPipToDashboard" type="button" class="px-1.5 py-0.5 rounded bg-sky-600 hover:bg-sky-500 text-[10px] font-bold">⇄ Đổi màn chính</button>
+                      <button id="btnApClosePip" type="button" class="px-1.5 py-0.5 rounded bg-slate-700 hover:bg-rose-600 text-[10px] font-bold">✕</button>
+                    </div>
+                  </div>
+                  <canvas id="apPipVideoCanvas" width="320" height="180" class="w-full flex-1 bg-black block"></canvas>
+                </div>
               </div>
               <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono-code text-slate-600 px-1">
-                <span id="apMapCursorCoords">Con trỏ: --, --</span>
+                <span id="apMapCursorCoords">Con trỏ: --, -- • Mẹo: Chuột phải lên bản đồ để Bay tới / Hạ cánh / Đặt Home • Kéo thả marker WP để chỉnh vị trí</span>
                 <span id="apMapZoomInfo">Zoom: 18 • Google Maps (VN)</span>
               </div>
 
-              <!-- Pending GUIDED Go-To Confirm Strip -->
-              <div id="apGotoConfirmBar"
-                class="hidden rounded-2xl border border-sky-300 bg-sky-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
-                <div class="text-xs text-slate-800">
-                  <strong class="text-sky-800">Điểm đến GUIDED:</strong>
-                  <span id="apGotoCoordsText" class="font-mono-code font-bold ml-1">--</span>
-                </div>
+              <div id="apGotoConfirmBar" class="hidden rounded-2xl border border-sky-300 bg-sky-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div class="text-xs text-slate-800"><strong class="text-sky-800">Điểm đến GUIDED:</strong><span id="apGotoCoordsText" class="font-mono-code font-bold ml-1">--</span></div>
                 <div class="flex flex-wrap items-center gap-2">
-                  <label class="text-xs font-semibold text-slate-700 flex items-center gap-1">
-                    Độ cao (m):
-                    <input id="apGotoAltInput" type="number" min="1" max="120" step="1" value="15"
-                      class="w-16 liquid-glass-input rounded-lg px-2 py-1 text-xs font-mono-code text-slate-900" />
-                  </label>
-                  <button id="btnApConfirmGoto" type="button"
-                    class="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition whitespace-nowrap">
-                    🚀 Bay tới điểm này
-                  </button>
-                  <button id="btnApCancelGoto" type="button"
-                    class="px-2.5 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-xs font-semibold transition">
-                    Hủy
-                  </button>
+                  <label class="text-xs font-semibold text-slate-700 flex items-center gap-1">Độ cao (m):<input id="apGotoAltInput" type="number" min="1" max="120" step="1" value="15" class="w-16 liquid-glass-input rounded-lg px-2 py-1 text-xs font-mono-code text-slate-900" /></label>
+                  <button id="btnApConfirmGoto" type="button" class="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition">🚀 Bay tới điểm này</button>
+                  <button id="btnApCancelGoto" type="button" class="px-2.5 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-xs font-semibold transition">Hủy</button>
                 </div>
               </div>
 
-              <!-- Waypoint Mission Planner Table -->
-              <div class="rounded-2xl border border-slate-200 bg-white/80 p-3 flex flex-col gap-2">
+              <!-- Quản lý Mission chuẩn QGroundControl WPL 110 + 2 Slot nhanh -->
+              <div class="rounded-2xl border border-slate-200 bg-white/85 p-3 flex flex-col gap-2">
                 <div class="flex flex-wrap items-center justify-between gap-2">
-                  <div class="flex items-center gap-2">
-                    <h3 class="text-xs font-extrabold text-slate-800 uppercase">Lộ trình Mission Waypoints</h3>
-                    <span id="apMissionCountBadge"
-                      class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-mono-code text-[11px] font-bold">
-                      0 điểm
-                    </span>
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <h3 class="text-xs font-extrabold text-slate-800 uppercase">Quản lý Mission QGC WPL 110</h3>
+                    <span id="apMissionCountBadge" class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-mono-code text-[11px] font-bold">0 mục</span>
+                    <span id="apMissionStatusText" class="text-[11px] font-mono-code text-emerald-700 font-semibold"></span>
                   </div>
-                  <div class="flex flex-wrap items-center gap-2">
-                    <label class="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 cursor-pointer">
-                      <input id="chkApMissionAutoRtl" type="checkbox" checked class="accent-emerald-600 w-3.5 h-3.5" />
-                      Tự động RTL khi xong
-                    </label>
-                    <button id="btnApUploadMission" type="button"
-                      class="px-2.5 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition whitespace-nowrap">
-                      📤 Nạp lên FC
-                    </button>
-                    <button id="btnApStartAutoMission" type="button"
-                      class="px-2.5 py-1 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition whitespace-nowrap">
-                      ▶ Chạy AUTO
-                    </button>
-                    <button id="btnApClearMission" type="button"
-                      class="px-2.5 py-1 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-semibold transition whitespace-nowrap">
-                      🗑 Xóa hết
-                    </button>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <button id="btnApSlotLoad1" type="button" class="px-2 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-bold transition">⚡ Mission 1</button>
+                    <button id="btnApSlotLoad2" type="button" class="px-2 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-bold transition">⚡ Mission 2</button>
+                    <button id="btnApSlotSave1" type="button" class="px-2 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-[11px] font-semibold transition" title="Lưu lộ trình hiện tại vào Mission Slot 1">💾 Lưu S1</button>
+                    <button id="btnApSlotSave2" type="button" class="px-2 py-1 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-[11px] font-semibold transition" title="Lưu lộ trình hiện tại vào Mission Slot 2">💾 Lưu S2</button>
+                    <input id="apWplFileInput" type="file" accept=".waypoints,.txt" class="hidden" />
+                    <button id="btnApImportWpl" type="button" class="px-2 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-[11px] font-semibold transition">📂 Nạp File</button>
+                    <button id="btnApExportWpl" type="button" class="px-2 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-[11px] font-semibold transition">💾 Lưu File</button>
+                    <button id="btnApDownloadMission" type="button" class="px-2 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 text-[11px] font-semibold transition">📥 Đọc từ FC</button>
                   </div>
                 </div>
-                <div class="max-h-36 overflow-y-auto custom-scrollbar">
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100">
+                  <div class="flex flex-wrap items-center gap-3">
+                    <label class="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 cursor-pointer"><input id="chkApMissionVerify" type="checkbox" checked class="accent-emerald-600 w-3.5 h-3.5" />Kiểm chứng đọc lại FC (<=0.5m)</label>
+                    <label class="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 cursor-pointer"><input id="chkApMissionAutoRtl" type="checkbox" checked class="accent-emerald-600 w-3.5 h-3.5" />Tự động RTL khi xong</label>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <button id="btnApUploadMission" type="button" class="px-2.5 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition">📤 Nạp &amp; Kiểm chứng FC</button>
+                    <button id="btnApStartAutoMission" type="button" class="px-2.5 py-1 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition">▶ Chạy AUTO</button>
+                    <button id="btnApClearMission" type="button" class="px-2.5 py-1 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-semibold transition">🗑 Xóa hết</button>
+                  </div>
+                </div>
+                <div class="max-h-44 overflow-y-auto custom-scrollbar">
                   <table class="w-full text-left border-collapse text-xs font-mono-code">
                     <thead class="text-slate-500 border-b border-slate-200">
-                      <tr>
-                        <th class="py-1.5 px-2">#</th>
-                        <th class="py-1.5 px-2">Latitude</th>
-                        <th class="py-1.5 px-2">Longitude</th>
-                        <th class="py-1.5 px-2">Độ cao (m)</th>
-                        <th class="py-1.5 px-2 text-right">Xóa</th>
-                      </tr>
+                      <tr><th class="py-1.5 px-2">STT</th><th class="py-1.5 px-2">Lệnh</th><th class="py-1.5 px-2">Lat</th><th class="py-1.5 px-2">Lon</th><th class="py-1.5 px-2">Alt (m)</th><th class="py-1.5 px-2 text-right">Xóa</th></tr>
                     </thead>
                     <tbody id="apMissionTableBody" class="divide-y divide-slate-100 text-slate-700">
-                      <tr>
-                        <td colspan="5" class="py-3 text-center text-slate-400 font-sans">
-                          Chọn "🚩 Thêm Waypoint" rồi nhấn lên bản đồ để lập lộ trình bay tự động.
-                        </td>
-                      </tr>
+                      <tr><td colspan="6" class="py-3 text-center text-slate-400 font-sans">Chấm điểm trên bản đồ, nạp file .waypoints hoặc bấm ⚡ Mission 1 / Mission 2.</td></tr>
                     </tbody>
                   </table>
                 </div>
               </div>
             </div>
 
-            <!-- Right 4 Cols: Flight Controls & FC Status Log -->
+            <!-- Right 4 Cols: HUD La bàn, Lệnh an toàn, ARM Trượt & Log FC -->
             <div class="lg:col-span-4 flex flex-col gap-3">
-              <div id="apViewerReadonlyBanner"
-                class="hidden rounded-2xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
-                <strong>Chế độ Viewer:</strong> Bạn đang xem telemetry &amp; bản đồ trực tiếp. Chỉ tài khoản <b>Admin</b> mới được phép gửi lệnh ARM / điều khiển bay.
+              <div id="apObserverBanner" class="hidden rounded-2xl border border-amber-400 bg-amber-100/90 px-3.5 py-2.5 text-xs font-semibold text-amber-950">
+                👁 <strong>CHẾ ĐỘ CHỈ GIÁM SÁT:</strong> Đang khóa toàn bộ lệnh ARM, Takeoff, Mode &amp; Mission tới Flight Controller.
+              </div>
+              <div id="apViewerReadonlyBanner" class="hidden rounded-2xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                <strong>Chế độ Viewer:</strong> Chỉ tài khoản <b>Admin</b> mới được gửi lệnh điều khiển UAV.
+              </div>
+
+              <!-- Artificial Horizon + Compass HUD (ported from CustomCompassWidget) -->
+              <div class="glass-card rounded-3xl p-3.5 flex items-center gap-3.5">
+                <canvas id="apCompassCanvas" width="156" height="156" class="rounded-full shadow-md shrink-0 bg-slate-900"></canvas>
+                <div class="min-w-0 flex-1 flex flex-col gap-1">
+                  <span class="text-[11px] font-bold text-slate-500 uppercase">La bàn &amp; Đường chân trời</span>
+                  <div id="apAttitudeText" class="text-xs font-mono-code font-bold text-slate-800 leading-relaxed">Roll: 0.0°<br />Pitch: 0.0°<br />Yaw: 0°</div>
+                  <span class="text-[10px] text-slate-500">Chuẩn đồng hồ UAV_GCS</span>
+                </div>
               </div>
 
               <!-- Emergency Actions -->
-              <div class="glass-card rounded-3xl p-4 flex flex-col gap-2.5">
+              <div class="glass-card rounded-3xl p-3.5 flex flex-col gap-2">
                 <h3 class="text-xs font-extrabold text-slate-800 uppercase">Lệnh An toàn &amp; Khẩn cấp</h3>
                 <div class="grid grid-cols-2 gap-2">
-                  <button id="btnApRtl" type="button"
-                    class="px-3 py-2.5 rounded-2xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-extrabold shadow-sm transition">
-                    🏠 RTL (Về Home)
-                  </button>
-                  <button id="btnApLand" type="button"
-                    class="px-3 py-2.5 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold shadow-sm transition">
-                    ⬇ LAND (Hạ cánh)
-                  </button>
+                  <button id="btnApRtl" type="button" class="px-3 py-2.5 rounded-2xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-extrabold shadow-sm transition">🏠 RTL (Về Home)</button>
+                  <button id="btnApLand" type="button" class="px-3 py-2.5 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold shadow-sm transition">⬇ LAND (Hạ cánh)</button>
                 </div>
               </div>
 
-              <!-- ARM / DISARM & Takeoff -->
-              <div class="glass-card rounded-3xl p-4 flex flex-col gap-3">
+              <!-- ARM Slide-to-Confirm & Takeoff -->
+              <div class="glass-card rounded-3xl p-3.5 flex flex-col gap-2.5">
                 <h3 class="text-xs font-extrabold text-slate-800 uppercase">Động cơ &amp; Cất cánh</h3>
-                <label
-                  class="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2 text-[11px] font-semibold text-rose-900 cursor-pointer">
-                  <input id="chkApSafetyUnlock" type="checkbox" class="mt-0.5 accent-rose-600 w-4 h-4 shrink-0" />
-                  <span>Tôi đã kiểm tra cánh quạt, pin và không gian an toàn — Mở khóa lệnh ARM / Takeoff.</span>
-                </label>
-                <div class="grid grid-cols-2 gap-2">
-                  <button id="btnApArm" type="button"
-                    class="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition">
-                    ⚡ ARM Động cơ
-                  </button>
-                  <button id="btnApDisarm" type="button"
-                    class="px-3 py-2 rounded-xl bg-slate-700 hover:bg-slate-800 text-white text-xs font-bold transition">
-                    ⏹ DISARM
-                  </button>
-                </div>
-                <div class="flex items-center gap-2 pt-1 border-t border-slate-200">
+                <button id="btnApOpenArmSlider" type="button" class="w-full px-3 py-2.5 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold shadow-sm transition">🔒 ARM / DISARM (Kéo thanh trượt xác nhận)</button>
+                <div class="flex items-center gap-2 pt-1.5 border-t border-slate-200">
                   <label class="text-xs font-semibold text-slate-700 whitespace-nowrap">Độ cao (m):</label>
-                  <input id="apTakeoffAltInput" type="number" min="1" max="120" step="1" value="10"
-                    class="w-20 liquid-glass-input rounded-xl px-2.5 py-1.5 text-xs font-mono-code text-slate-900" />
-                  <button id="btnApTakeoff" type="button"
-                    class="flex-1 px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition whitespace-nowrap">
-                    🛫 Cất cánh (Takeoff)
-                  </button>
+                  <input id="apTakeoffAltInput" type="number" min="1" max="120" step="1" value="10" class="w-20 liquid-glass-input rounded-xl px-2.5 py-1.5 text-xs font-mono-code text-slate-900" />
+                  <button id="btnApTakeoff" type="button" class="flex-1 px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition whitespace-nowrap">🛫 Cất cánh (Takeoff)</button>
                 </div>
               </div>
 
-              <!-- Flight Modes Grid -->
-              <div class="glass-card rounded-3xl p-4 flex flex-col gap-2.5">
+              <!-- Flight Modes Grid (9 modes) -->
+              <div class="glass-card rounded-3xl p-3.5 flex flex-col gap-2">
                 <h3 class="text-xs font-extrabold text-slate-800 uppercase">Chế độ bay (Flight Modes)</h3>
                 <div id="apModesGrid" class="grid grid-cols-3 gap-1.5">
-                  <button type="button" data-ap-mode="STABILIZE"
-                    class="ap-mode-btn px-2 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">
-                    STABILIZE
-                  </button>
-                  <button type="button" data-ap-mode="ALT_HOLD"
-                    class="ap-mode-btn px-2 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">
-                    ALT_HOLD
-                  </button>
-                  <button type="button" data-ap-mode="LOITER"
-                    class="ap-mode-btn px-2 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">
-                    LOITER
-                  </button>
-                  <button type="button" data-ap-mode="GUIDED"
-                    class="ap-mode-btn px-2 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">
-                    GUIDED
-                  </button>
-                  <button type="button" data-ap-mode="AUTO"
-                    class="ap-mode-btn px-2 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">
-                    AUTO
-                  </button>
-                  <button type="button" data-ap-mode="BRAKE"
-                    class="ap-mode-btn px-2 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">
-                    BRAKE
-                  </button>
+                  <button type="button" data-ap-mode="STABILIZE" class="ap-mode-btn px-2 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">STABILIZE</button>
+                  <button type="button" data-ap-mode="ALT_HOLD" class="ap-mode-btn px-2 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">ALT_HOLD</button>
+                  <button type="button" data-ap-mode="LOITER" class="ap-mode-btn px-2 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">LOITER</button>
+                  <button type="button" data-ap-mode="POSHOLD" class="ap-mode-btn px-2 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">POSHOLD</button>
+                  <button type="button" data-ap-mode="GUIDED" class="ap-mode-btn px-2 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">GUIDED</button>
+                  <button type="button" data-ap-mode="AUTO" class="ap-mode-btn px-2 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">AUTO</button>
+                  <button type="button" data-ap-mode="RTL" class="ap-mode-btn px-2 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">RTL</button>
+                  <button type="button" data-ap-mode="LAND" class="ap-mode-btn px-2 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">LAND</button>
+                  <button type="button" data-ap-mode="BRAKE" class="ap-mode-btn px-2 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition">BRAKE</button>
                 </div>
               </div>
 
               <!-- FC STATUSTEXT Log -->
-              <div class="glass-card rounded-3xl p-4 flex flex-col gap-2 flex-1 min-h-[180px]">
+              <div class="glass-card rounded-3xl p-3.5 flex flex-col gap-2 flex-1 min-h-[170px]">
                 <div class="flex items-center justify-between">
-                  <h3 class="text-xs font-extrabold text-slate-800 uppercase">Nhật ký Flight Controller (STATUSTEXT)</h3>
+                  <h3 class="text-xs font-extrabold text-slate-800 uppercase">Nhật ký Flight Controller</h3>
                   <span class="text-[11px] font-mono-code text-slate-500">MAVLink2</span>
                 </div>
-                <div id="apStatusLogBox"
-                  class="flex-1 max-h-48 overflow-y-auto custom-scrollbar rounded-xl bg-slate-900 text-slate-100 p-2.5 text-[11px] font-mono-code leading-relaxed">
-                  [SYSTEM] Sẵn sàng kết nối ArduPilot qua cổng COM hoặc MOCK://SITL-DEMO.
+                <div id="apStatusLogBox" class="flex-1 max-h-44 overflow-y-auto custom-scrollbar rounded-xl bg-slate-900 text-slate-100 p-2.5 text-[11px] font-mono-code leading-relaxed">
+                  [SYSTEM] Sẵn sàng kết nối UAV GCS qua COM, 🌐 USB Trình duyệt hoặc MOCK://SITL-DEMO.
                 </div>
               </div>
             </div>
@@ -2482,7 +2339,7 @@
   <script src="/assets/dsmart_samples.js?v=20261214f"></script>
   <script src="/assets/dsmart_fpv_engine.js?v=20261214f"></script>
   <script src="/assets/dsmart_app.js?v=20261214f"></script>
-  <script src="/assets/dsmart_ardupilot.js?v=20261214f"></script>
+  <script src="/assets/dsmart_ardupilot.js?v=20261214g"></script>
 </body>
 
 </html>

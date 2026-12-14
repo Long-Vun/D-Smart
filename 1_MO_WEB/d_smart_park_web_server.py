@@ -82,6 +82,15 @@ from web_integration_service import (
     validate_safe_source_path,
 )
 from ardupilot_mavlink_service import ArduPilotMavlinkService, list_serial_ports
+from uav_gcs_mission import (
+    MISSION_SLOT_DIR,
+    format_qgc_waypoints_text,
+    make_home_item,
+    normalize_mission_structure,
+    parse_qgc_waypoints,
+    parse_qgc_waypoints_text,
+    save_qgc_waypoints,
+)
 from esp32_rf_serial_service import Esp32RfSerialService
 from patrol_lap_aggregator import PatrolLapManager
 
@@ -905,11 +914,50 @@ class ArduPilotWaypointItem(BaseModel):
     lat: float
     lon: float
     alt: float = 15.0
+    cmd: Optional[int] = None
+    frame: Optional[int] = None
+    p1: float = 0.0
+    p2: float = 0.0
+    p3: float = 0.0
+    p4: float = 0.0
+    autocontinue: int = 1
+    current: int = 0
 
 
 class ArduPilotMissionUploadRequest(BaseModel):
     waypoints: List[ArduPilotWaypointItem]
     auto_rtl: bool = True
+    home: Optional[Dict[str, Any]] = None
+    verify_readback: bool = False
+
+
+class ArduPilotObserverRequest(BaseModel):
+    observer_only: bool
+
+
+class ArduPilotVehicleRequest(BaseModel):
+    vehicle_name: Optional[str] = None
+    vehicle_type: Optional[str] = None
+
+
+class ArduPilotLandAtRequest(BaseModel):
+    lat: float
+    lon: float
+
+
+class ArduPilotWplParseRequest(BaseModel):
+    wpl_text: str
+
+
+class ArduPilotWplExportRequest(BaseModel):
+    home: Optional[Dict[str, Any]] = None
+    waypoints: List[ArduPilotWaypointItem] = []
+
+
+class ArduPilotMissionSlotSaveRequest(BaseModel):
+    wpl_text: Optional[str] = None
+    home: Optional[Dict[str, Any]] = None
+    waypoints: Optional[List[ArduPilotWaypointItem]] = None
 
 
 class PatrolStartRequest(BaseModel):
@@ -3145,10 +3193,9 @@ def create_web_app(
     ) -> Dict[str, Any]:
         try:
             check_permission(user, "control_system")
+            return ap_service.set_mode(req.mode)
         except PermissionError as e:
             raise HTTPException(status_code=403, detail=str(e))
-        try:
-            return ap_service.set_mode(req.mode)
         except (ValueError, RuntimeError) as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -3159,10 +3206,9 @@ def create_web_app(
     ) -> Dict[str, Any]:
         try:
             check_permission(user, "control_system")
+            return ap_service.arm_disarm(arm=req.arm, force=req.force, confirm=req.confirm)
         except PermissionError as e:
             raise HTTPException(status_code=403, detail=str(e))
-        try:
-            return ap_service.arm_disarm(arm=req.arm, force=req.force, confirm=req.confirm)
         except (ValueError, RuntimeError) as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -3173,10 +3219,9 @@ def create_web_app(
     ) -> Dict[str, Any]:
         try:
             check_permission(user, "control_system")
+            return ap_service.takeoff(altitude_m=req.altitude_m, confirm=req.confirm)
         except PermissionError as e:
             raise HTTPException(status_code=403, detail=str(e))
-        try:
-            return ap_service.takeoff(altitude_m=req.altitude_m, confirm=req.confirm)
         except (ValueError, RuntimeError) as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -3187,10 +3232,9 @@ def create_web_app(
     ) -> Dict[str, Any]:
         try:
             check_permission(user, "control_system")
+            return ap_service.goto(lat=req.lat, lon=req.lon, altitude_m=req.altitude_m)
         except PermissionError as e:
             raise HTTPException(status_code=403, detail=str(e))
-        try:
-            return ap_service.goto(lat=req.lat, lon=req.lon, altitude_m=req.altitude_m)
         except (ValueError, RuntimeError) as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -3201,10 +3245,9 @@ def create_web_app(
     ) -> Dict[str, Any]:
         try:
             check_permission(user, "control_system")
+            return ap_service.set_home(lat=req.lat, lon=req.lon, alt_m=req.alt_m)
         except PermissionError as e:
             raise HTTPException(status_code=403, detail=str(e))
-        try:
-            return ap_service.set_home(lat=req.lat, lon=req.lon, alt_m=req.alt_m)
         except (ValueError, RuntimeError) as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -3215,11 +3258,18 @@ def create_web_app(
     ) -> Dict[str, Any]:
         try:
             check_permission(user, "control_system")
+            wps = [
+                w.model_dump(exclude_none=True) if hasattr(w, "model_dump") else w.dict(exclude_none=True)
+                for w in req.waypoints
+            ]
+            return ap_service.upload_mission(
+                waypoints=wps,
+                auto_rtl=req.auto_rtl,
+                home_item=req.home,
+                verify_readback=req.verify_readback,
+            )
         except PermissionError as e:
             raise HTTPException(status_code=403, detail=str(e))
-        try:
-            wps = [{"lat": w.lat, "lon": w.lon, "alt": w.alt} for w in req.waypoints]
-            return ap_service.upload_mission(waypoints=wps, auto_rtl=req.auto_rtl)
         except (ValueError, RuntimeError) as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -3227,10 +3277,9 @@ def create_web_app(
     def api_ardupilot_mission_clear(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
         try:
             check_permission(user, "control_system")
+            return ap_service.clear_mission()
         except PermissionError as e:
             raise HTTPException(status_code=403, detail=str(e))
-        try:
-            return ap_service.clear_mission()
         except (ValueError, RuntimeError) as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -3241,6 +3290,187 @@ def create_web_app(
         except PermissionError as e:
             raise HTTPException(status_code=403, detail=str(e))
         return ap_service.clear_path()
+
+    def _resolve_mission_slot_read_path(slot_id: int) -> Path:
+        primary = MISSION_SLOT_DIR / f"mission_{slot_id}.waypoints"
+        if primary.exists():
+            return primary
+        fallback = ROOT / "UAV_GCS" / "mission_slots" / f"mission_{slot_id}.waypoints"
+        return fallback if fallback.exists() else primary
+
+    @app.post("/api/ardupilot/observer")
+    def api_ardupilot_observer(
+        req: ArduPilotObserverRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        try:
+            check_permission(user, "control_system")
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        return ap_service.set_observer_only(req.observer_only)
+
+    @app.post("/api/ardupilot/vehicle")
+    def api_ardupilot_vehicle(
+        req: ArduPilotVehicleRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        try:
+            check_permission(user, "control_system")
+            return ap_service.set_vehicle_profile(req.vehicle_name, req.vehicle_type)
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/ardupilot/land_at")
+    def api_ardupilot_land_at(
+        req: ArduPilotLandAtRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        try:
+            check_permission(user, "control_system")
+            return ap_service.land_at(lat=req.lat, lon=req.lon)
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except (ValueError, RuntimeError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.get("/api/ardupilot/mission/download")
+    def api_ardupilot_mission_download(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+        try:
+            check_permission(user, "control_system")
+            all_items = ap_service.download_mission(internal=False)
+            home_item = dict(all_items[0]) if all_items else make_home_item(0.0, 0.0, 0.0)
+            wps = [dict(it) for it in all_items[1:]] if len(all_items) > 1 else []
+            wpl_text = format_qgc_waypoints_text(home_item, wps)
+            return {
+                "status": "ok",
+                "home": home_item,
+                "waypoints": wps,
+                "wpl_text": wpl_text,
+                "state": ap_service.get_state(),
+            }
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except (ValueError, RuntimeError, TimeoutError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/ardupilot/mission/parse_wpl")
+    def api_ardupilot_mission_parse_wpl(
+        req: ArduPilotWplParseRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        check_permission(user, "view_stream")
+        try:
+            home_item, wps = parse_qgc_waypoints_text(req.wpl_text)
+            return {"status": "ok", "home": home_item, "waypoints": wps}
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/ardupilot/mission/export_wpl")
+    def api_ardupilot_mission_export_wpl(
+        req: ArduPilotWplExportRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        check_permission(user, "view_stream")
+        raw_wps = [
+            w.model_dump(exclude_none=True) if hasattr(w, "model_dump") else w.dict(exclude_none=True)
+            for w in req.waypoints
+        ]
+        wps = normalize_mission_structure(raw_wps)
+        ap_st = ap_service.get_state()
+        home_item = req.home if isinstance(req.home, dict) else make_home_item(
+            float(ap_st.get("home_lat") or 0.0),
+            float(ap_st.get("home_lon") or 0.0),
+            float(ap_st.get("home_alt_m") or 0.0),
+        )
+        wpl_text = format_qgc_waypoints_text(home_item, wps)
+        return {"status": "ok", "wpl_text": wpl_text}
+
+    @app.get("/api/ardupilot/mission/slots")
+    def api_ardupilot_mission_slots(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+        check_permission(user, "view_stream")
+        slots = []
+        for slot_id in (1, 2):
+            p = _resolve_mission_slot_read_path(slot_id)
+            exists = p.exists()
+            count = 0
+            valid = False
+            if exists:
+                try:
+                    _, items = parse_qgc_waypoints(p)
+                    count = len(items)
+                    valid = True
+                except Exception:  # noqa: BLE001
+                    valid = False
+            slots.append({"slot_id": slot_id, "exists": exists, "valid": valid, "count": count})
+        return {"status": "ok", "slots": slots}
+
+    @app.get("/api/ardupilot/mission/slots/{slot_id}")
+    def api_ardupilot_mission_slot_get(
+        slot_id: int,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        check_permission(user, "view_stream")
+        if slot_id not in (1, 2):
+            raise HTTPException(status_code=404, detail="Chỉ hỗ trợ Mission slot 1 hoặc 2.")
+        p = _resolve_mission_slot_read_path(slot_id)
+        if not p.exists():
+            raise HTTPException(status_code=404, detail=f"Mission {slot_id} chưa được gán file.")
+        try:
+            wpl_text = p.read_text(encoding="utf-8-sig")
+            home_item, wps = parse_qgc_waypoints_text(wpl_text)
+            return {
+                "status": "ok",
+                "slot_id": slot_id,
+                "home": home_item,
+                "waypoints": wps,
+                "wpl_text": wpl_text,
+            }
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/ardupilot/mission/slots/{slot_id}")
+    def api_ardupilot_mission_slot_save(
+        slot_id: int,
+        req: ArduPilotMissionSlotSaveRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        try:
+            check_permission(user, "control_system")
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        if slot_id not in (1, 2):
+            raise HTTPException(status_code=404, detail="Chỉ hỗ trợ Mission slot 1 hoặc 2.")
+        try:
+            if req.wpl_text is not None:
+                home_item, wps = parse_qgc_waypoints_text(req.wpl_text)
+            elif req.waypoints is not None and len(req.waypoints) > 0:
+                raw_wps = [
+                    w.model_dump(exclude_none=True) if hasattr(w, "model_dump") else w.dict(exclude_none=True)
+                    for w in req.waypoints
+                ]
+                wps = normalize_mission_structure(raw_wps)
+                ap_st = ap_service.get_state()
+                home_item = req.home if isinstance(req.home, dict) else make_home_item(
+                    float(ap_st.get("home_lat") or 0.0),
+                    float(ap_st.get("home_lon") or 0.0),
+                    float(ap_st.get("home_alt_m") or 0.0),
+                )
+            else:
+                raise ValueError("Cần cung cấp nội dung wpl_text hoặc danh sách waypoints để lưu slot.")
+            MISSION_SLOT_DIR.mkdir(parents=True, exist_ok=True)
+            target_path = MISSION_SLOT_DIR / f"mission_{slot_id}.waypoints"
+            save_qgc_waypoints(target_path, home_item, wps)
+            return {
+                "status": "ok",
+                "slot_id": slot_id,
+                "count": len(wps),
+                "home": home_item,
+                "waypoints": wps,
+            }
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
 
     @app.websocket("/ws/ardupilot/telemetry")
     async def ws_ardupilot_telemetry(websocket: WebSocket, token: Optional[str] = None) -> None:

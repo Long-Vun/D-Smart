@@ -37,3 +37,4 @@ tmp/
 gmodel_dump_dir/
 render.yaml
 docker-compose.yml
+UAV_GCS/

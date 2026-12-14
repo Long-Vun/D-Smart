@@ -1,16 +1,30 @@
     // =========================================================================
-    // 17. ARDUPILOT MAVLINK TELEMETRY, INTERACTIVE GPS MAP & FLIGHT CONTROL
+    // 17. TRẠM BAY UAV GCS (TÍCH HỢP UAV_GCS + WEB SERIAL + PATROL REPORT)
     // =========================================================================
+    const MAV_CMD = {
+      WAYPOINT: 16,
+      RTL: 20,
+      LAND: 21,
+      TAKEOFF: 22,
+      SPLINE_WAYPOINT: 82,
+    };
+
+    const LAST_POS_STORAGE_KEY = 'dsmart_gcs_last_pos_v1';
+
     const apState = {
       connected: false,
       is_mock: false,
       link_alive: false,
       armed: false,
+      observer_only: false,
+      vehicle_name: 'D-SMART UAV-01',
+      vehicle_type: 'Quadcopter',
       flight_mode: 'UNKNOWN',
       lat: 0.0,
       lon: 0.0,
       home_lat: 0.0,
       home_lon: 0.0,
+      home_alt_m: 0.0,
       alt_rel_m: 0.0,
       alt_msl_m: 0.0,
       heading_deg: 0.0,
@@ -23,10 +37,15 @@
       battery_v: 0.0,
       battery_a: 0.0,
       battery_pct: -1,
+      rc_rssi: 255,
       gps_fix_type: 0,
       gps_fix_label: 'No GPS',
       satellites: 0,
       eph_hdop: 99.9,
+      mission_current_seq: 0,
+      mission_status: '',
+      mission_verified: false,
+      mission_home_item: null,
       flight_path: [],
       mission_waypoints: [],
       status_log: [],
@@ -34,12 +53,17 @@
       mapLayer: 'hybrid', // 'hybrid' | 'road' | 'sat' | 'terrain'
       followUav: true,
       pendingGoto: null,
+      draftHomeItem: { seq: 0, current: 1, frame: 0, cmd: 16, p1: 0, p2: 0, p3: 0, p4: 0, lat: 0, lon: 0, alt: 0, autocontinue: 1 },
       draftWaypoints: [],
+      pipVisible: false,
+      pipTimer: null,
       ws: null,
       wsRetryMs: 1200,
       pollTimer: null,
       portsLoadedOnce: false,
       _lastSeenMissionCompletedCount: null,
+      _lastHudSig: '',
+      _lastLogSig: '',
     };
     window._dsmartApState = apState;
 
@@ -201,6 +225,7 @@
       searchMarker: null,
       uavMarker: null,
       homeMarker: null,
+      lastPosMarker: null,
       pathPolyline: null,
       missionPolyline: null,
       missionMarkers: [],
@@ -224,15 +249,363 @@
       }
     }
 
-    function _apDroneSvgHtml(headingDeg, armed) {
-      const hdg = Number.isFinite(Number(headingDeg)) ? Number(headingDeg) : 0;
-      const fill = armed ? '#ef4444' : '#2563eb';
-      return `<svg width="36" height="36" viewBox="0 0 36 36" class="ap-drone-icon-svg" style="transform: rotate(${hdg.toFixed(1)}deg);">
-        <circle cx="18" cy="18" r="15" fill="rgba(255,255,255,0.28)" stroke="${fill}" stroke-width="1.5"/>
-        <polygon points="18,4 27,28 18,22 9,28" fill="${fill}" stroke="#ffffff" stroke-width="1.6" stroke-linejoin="round"/>
-      </svg>`;
+    function _apIsValidCoord(lat, lon) {
+      const la = Number(lat), lo = Number(lon);
+      return Number.isFinite(la) && Number.isFinite(lo) && Math.abs(la) <= 90 && Math.abs(lo) <= 180 && (Math.abs(la) > 1e-4 || Math.abs(lo) > 1e-4);
     }
 
+    function _apHaversineM(lat1, lon1, lat2, lon2) {
+      const r = 6371000.0;
+      const p1 = (lat1 * Math.PI) / 180.0;
+      const p2 = (lat2 * Math.PI) / 180.0;
+      const dp = ((lat2 - lat1) * Math.PI) / 180.0;
+      const dl = ((lon2 - lon1) * Math.PI) / 180.0;
+      const a = Math.sin(dp * 0.5) ** 2 + Math.cos(p1) * Math.cos(p2) * (Math.sin(dl * 0.5) ** 2);
+      return 2.0 * r * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0.0, 1.0 - a)));
+    }
+
+    function _apLoadSavedPos() {
+      try {
+        const raw = localStorage.getItem(LAST_POS_STORAGE_KEY);
+        if (!raw) return null;
+        const d = JSON.parse(raw);
+        if (d && _apIsValidCoord(d.lat, d.lon)) return { lat: Number(d.lat), lon: Number(d.lon) };
+      } catch (_) { }
+      return null;
+    }
+
+    function _apSaveLastPos(lat, lon) {
+      if (!_apIsValidCoord(lat, lon)) return;
+      try {
+        localStorage.setItem(LAST_POS_STORAGE_KEY, JSON.stringify({ lat: Number(lat.toFixed(6)), lon: Number(lon.toFixed(6)) }));
+      } catch (_) { }
+    }
+
+    function _apDroneSvgHtml(headingDeg, vehicleType, armed) {
+      const hdg = Number.isFinite(Number(headingDeg)) ? Number(headingDeg) : 0;
+      const armColor = armed ? '#ff5252' : '#38bdf8';
+      const svgQuad = `<svg viewBox="0 0 100 100" width="40" height="40" xmlns="http://www.w3.org/2000/svg"><line x1="20" y1="20" x2="80" y2="80" stroke="white" stroke-width="6"/><line x1="20" y1="80" x2="80" y2="20" stroke="white" stroke-width="6"/><circle cx="20" cy="20" r="12" fill="${armColor}" stroke="white" stroke-width="2"/><circle cx="80" cy="20" r="12" fill="${armColor}" stroke="white" stroke-width="2"/><circle cx="20" cy="80" r="12" fill="#90a4ae" stroke="white" stroke-width="2"/><circle cx="80" cy="80" r="12" fill="#90a4ae" stroke="white" stroke-width="2"/><polygon points="50,18 58,34 42,34" fill="#ffeb3b"/></svg>`;
+      const svgPlane = `<svg viewBox="0 0 100 100" width="40" height="40" xmlns="http://www.w3.org/2000/svg"><path d="M50 10 L55 35 L95 45 L95 55 L55 55 L55 75 L70 85 L70 95 L50 90 L30 95 L30 85 L45 75 L45 55 L5 55 L5 45 L45 35 Z" fill="#00e676" stroke="white" stroke-width="2"/></svg>`;
+      const svgVtol = `<svg viewBox="0 0 100 100" width="40" height="40" xmlns="http://www.w3.org/2000/svg"><path d="M50 10 L55 35 L95 45 L95 55 L55 55 L55 75 L70 85 L70 95 L50 90 L30 95 L30 85 L45 75 L45 55 L5 55 L5 45 L45 35 Z" fill="#00e676" stroke="white" stroke-width="2"/><circle cx="30" cy="50" r="10" fill="${armColor}" stroke="white" stroke-width="2"/><circle cx="70" cy="50" r="10" fill="${armColor}" stroke="white" stroke-width="2"/><circle cx="30" cy="80" r="8" fill="#90a4ae" stroke="white" stroke-width="2"/><circle cx="70" cy="80" r="8" fill="#90a4ae" stroke="white" stroke-width="2"/></svg>`;
+      let chosen = svgQuad;
+      if (vehicleType === 'Fixed-Wing') chosen = svgPlane;
+      else if (vehicleType === 'VTOL') chosen = svgVtol;
+      return `<div style="transform: rotate(${hdg.toFixed(1)}deg); width:40px; height:40px; filter: drop-shadow(0 2px 4px rgba(0,0,0,0.45));">${chosen}</div>`;
+    }
+
+    // -------------------------------------------------------------------------
+    // Artificial Horizon & Compass HUD (Canvas port of CustomCompassWidget)
+    // -------------------------------------------------------------------------
+    function apDrawCompassHud(rollDeg, pitchDeg, headingDeg, force = false) {
+      const cv = document.getElementById('apCompassCanvas');
+      if (!cv) return;
+      const r = Number.isFinite(Number(rollDeg)) ? Number(rollDeg) : 0;
+      const p = Number.isFinite(Number(pitchDeg)) ? Number(pitchDeg) : 0;
+      const h = ((Number.isFinite(Number(headingDeg)) ? Number(headingDeg) : 0) % 360 + 360) % 360;
+      const sig = `${r.toFixed(1)}|${p.toFixed(1)}|${h.toFixed(1)}`;
+      if (!force && sig === apState._lastHudSig) return;
+      apState._lastHudSig = sig;
+
+      const ctx = cv.getContext('2d');
+      if (!ctx) return;
+      const w = cv.width, ht = cv.height;
+      const side = Math.min(w, ht);
+      const scale = side / 200.0;
+      const cx = w / 2.0, cy = ht / 2.0;
+      const outerR = side / 2.0 - 3.0 * scale;
+      const faceR = outerR * 0.74;
+
+      ctx.clearRect(0, 0, w, ht);
+
+      // Outer bezel
+      ctx.beginPath();
+      ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
+      ctx.fillStyle = '#25282b';
+      ctx.fill();
+      ctx.lineWidth = Math.max(2.0, 4.0 * scale);
+      ctx.strokeStyle = '#101214';
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, outerR - 5.0 * scale, 0, Math.PI * 2);
+      ctx.lineWidth = Math.max(1.0, 1.5 * scale);
+      ctx.strokeStyle = '#55595d';
+      ctx.stroke();
+
+      // Clipped artificial horizon
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, faceR, 0, Math.PI * 2);
+      ctx.clip();
+
+      ctx.translate(cx, cy);
+      ctx.rotate((-r * Math.PI) / 180.0);
+      const pxPerDeg = faceR / 31.0;
+      const horY = Math.max(-faceR * 1.4, Math.min(faceR * 1.4, p * pxPerDeg));
+
+      ctx.fillStyle = '#3f97dc';
+      ctx.fillRect(-faceR * 3, -faceR * 3, faceR * 6, faceR * 3 + horY);
+      ctx.fillStyle = '#78613f';
+      ctx.fillRect(-faceR * 3, horY, faceR * 6, faceR * 3);
+
+      ctx.beginPath();
+      ctx.moveTo(-faceR * 1.5, horY);
+      ctx.lineTo(faceR * 1.5, horY);
+      ctx.lineWidth = Math.max(2.0, 3.0 * scale);
+      ctx.strokeStyle = '#8f1017';
+      ctx.stroke();
+
+      ctx.font = `bold ${Math.max(8, Math.round(10 * scale))}px Arial, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#ffffff';
+      [-10, -5, 5, 10].forEach(pm => {
+        const yy = horY - pm * pxPerDeg;
+        const hw = faceR * (Math.abs(pm) === 10 ? 0.31 : 0.18);
+        ctx.beginPath();
+        ctx.moveTo(-hw, yy);
+        ctx.lineTo(hw, yy);
+        ctx.lineWidth = Math.max(1.2, 2.0 * scale);
+        ctx.stroke();
+        if (Math.abs(pm) === 10) {
+          ctx.fillText(String(pm), -hw - 12 * scale, yy);
+          ctx.fillText(String(pm), hw + 12 * scale, yy);
+        }
+      });
+      ctx.restore();
+
+      // Inner ring border
+      ctx.beginPath();
+      ctx.arc(cx, cy, faceR, 0, Math.PI * 2);
+      ctx.lineWidth = Math.max(2.0, 3.0 * scale);
+      ctx.strokeStyle = '#090a0b';
+      ctx.stroke();
+
+      // Compass rotating 10-degree ticks & N/E/S/W
+      const tickOuter = outerR - 8.5 * scale;
+      const cardinals = { 0: 'N', 90: 'E', 180: 'S', 270: 'W' };
+      ctx.font = `bold ${Math.max(9, Math.round(14 * scale))}px Arial, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (let deg = 0; deg < 360; deg += 10) {
+        const isCard = Object.prototype.hasOwnProperty.call(cardinals, deg);
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(((deg - h) * Math.PI) / 180.0);
+        const tickLen = (isCard ? 12.0 : 6.5) * scale;
+        ctx.beginPath();
+        ctx.moveTo(0, -tickOuter);
+        ctx.lineTo(0, -tickOuter + tickLen);
+        ctx.lineWidth = Math.max(1.0, (isCard ? 2.4 : 1.5) * scale);
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+        if (isCard) {
+          ctx.fillStyle = deg === 0 ? '#facc15' : '#ffffff';
+          ctx.fillText(cardinals[deg], 0, -tickOuter + 20 * scale);
+        }
+        ctx.restore();
+      }
+
+      // Fixed red top heading pointer
+      const ptrY = cy - faceR + 2.0 * scale;
+      ctx.beginPath();
+      ctx.moveTo(cx, ptrY);
+      ctx.lineTo(cx - 6.5 * scale, ptrY + 18.0 * scale);
+      ctx.lineTo(cx + 6.5 * scale, ptrY + 18.0 * scale);
+      ctx.closePath();
+      ctx.fillStyle = '#ed1c24';
+      ctx.fill();
+      ctx.lineWidth = Math.max(1.0, 1.3 * scale);
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+
+      // Fixed aircraft wing reference
+      ctx.beginPath();
+      ctx.moveTo(cx - 38 * scale, cy);
+      ctx.lineTo(cx - 12 * scale, cy);
+      ctx.lineTo(cx, cy + 5 * scale);
+      ctx.lineTo(cx + 12 * scale, cy);
+      ctx.lineTo(cx + 38 * scale, cy);
+      ctx.lineWidth = Math.max(2.0, 3.0 * scale);
+      ctx.strokeStyle = '#861018';
+      ctx.stroke();
+
+      // Own-aircraft icon arrow
+      const ay = cy + faceR * 0.49;
+      ctx.beginPath();
+      ctx.moveTo(cx, ay - 12 * scale);
+      ctx.lineTo(cx - 8 * scale, ay + 9 * scale);
+      ctx.lineTo(cx, ay + 5 * scale);
+      ctx.lineTo(cx + 8 * scale, ay + 9 * scale);
+      ctx.closePath();
+      ctx.fillStyle = '#1976b9';
+      ctx.fill();
+      ctx.lineWidth = Math.max(1.0, 1.1 * scale);
+      ctx.strokeStyle = '#d7e9f7';
+      ctx.stroke();
+    }
+
+    // -------------------------------------------------------------------------
+    // Dynamic Right-Click Context Menu & Slide-to-Confirm ARM Modal
+    // -------------------------------------------------------------------------
+    function _apHideContextMenu() {
+      const m = document.getElementById('apMapContextMenu');
+      if (m) m.remove();
+    }
+
+    function _apShowMapContextMenu(clientX, clientY, lat, lon) {
+      _apHideContextMenu();
+      const menu = document.createElement('div');
+      menu.id = 'apMapContextMenu';
+      menu.style.position = 'fixed';
+      menu.style.left = `${Math.min(window.innerWidth - 230, Math.max(8, clientX))}px`;
+      menu.style.top = `${Math.min(window.innerHeight - 190, Math.max(8, clientY))}px`;
+      menu.style.zIndex = '9999';
+      menu.className = 'w-56 rounded-2xl bg-slate-900/95 text-white border border-slate-700 shadow-2xl p-1.5 flex flex-col gap-1 text-xs font-sans';
+      menu.innerHTML = `
+        <div class="px-2.5 py-1 text-[10px] font-mono-code text-sky-300 border-b border-slate-700/80">${lat.toFixed(6)}, ${lon.toFixed(6)}</div>
+        <button type="button" data-ctx="goto" class="text-left px-2.5 py-1.5 rounded-xl hover:bg-sky-600 font-semibold transition">🚀 Bay tới đây (GUIDED)</button>
+        <button type="button" data-ctx="land_at" class="text-left px-2.5 py-1.5 rounded-xl hover:bg-rose-600 font-semibold transition">🛬 Hạ cánh tại đây (LAND)</button>
+        <button type="button" data-ctx="wp" class="text-left px-2.5 py-1.5 rounded-xl hover:bg-emerald-600 font-semibold transition">🚩 Thêm Waypoint tại đây</button>
+        <button type="button" data-ctx="home" class="text-left px-2.5 py-1.5 rounded-xl hover:bg-amber-600 font-semibold transition">🏠 Đặt HOME tại đây</button>
+      `;
+      menu.querySelectorAll('[data-ctx]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const act = btn.getAttribute('data-ctx');
+          _apHideContextMenu();
+          if (act === 'wp') {
+            if (!requireAdminControl('thêm Waypoint')) return;
+            _apAddDraftWaypoint(lat, lon);
+            return;
+          }
+          if (!_apCheckObserverGuard()) return;
+          if (act === 'goto') {
+            _apSetPendingGoto(lat, lon);
+          } else if (act === 'land_at') {
+            const res = await apApiPost('/api/ardupilot/land_at', { lat, lon }, 'hạ cánh tại tọa độ đã chọn');
+            if (res) showToast(`🛬 UAV đang hạ cánh tại (${lat.toFixed(5)}, ${lon.toFixed(5)})`, 'success');
+          } else if (act === 'home') {
+            const res = await apApiPost('/api/ardupilot/set_home', { lat, lon }, 'đặt HOME mới');
+            if (res) showToast(`🏠 Đã đặt HOME tại (${lat.toFixed(5)}, ${lon.toFixed(5)})`, 'success');
+          }
+        });
+      });
+      document.body.appendChild(menu);
+    }
+
+    function _apOpenArmSlideModal() {
+      if (!requireAdminControl('ARM / DISARM động cơ UAV')) return;
+      if (!_apCheckObserverGuard()) return;
+      const old = document.getElementById('apArmSlideModal');
+      if (old) old.remove();
+
+      const modal = document.createElement('div');
+      modal.id = 'apArmSlideModal';
+      modal.className = 'fixed inset-0 z-[9999] bg-slate-950/65 flex items-center justify-center p-4';
+      const defaultAct = apState.armed ? 'DISARM' : 'ARM';
+      modal.innerHTML = `
+        <div class="w-full max-w-md rounded-3xl bg-slate-900 text-white border border-slate-700 shadow-2xl p-5 flex flex-col gap-3.5">
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-extrabold">🔒 Xác nhận ARM / DISARM (Slide-to-Confirm)</h3>
+            <button type="button" id="btnCloseArmModal" class="w-7 h-7 rounded-full bg-slate-800 hover:bg-slate-700 text-xs font-bold">✕</button>
+          </div>
+          <label class="text-xs font-semibold text-slate-300 flex flex-col gap-1.5">
+            Chọn lệnh điều khiển động cơ:
+            <select id="apArmSlideSelect" class="rounded-xl bg-slate-800 border border-slate-600 px-3 py-2 text-xs font-mono-code font-bold text-white">
+              <option value="ARM" ${defaultAct === 'ARM' ? 'selected' : ''}>ARM (Kích hoạt động cơ)</option>
+              <option value="DISARM" ${defaultAct === 'DISARM' ? 'selected' : ''}>DISARM (Ngắt động cơ)</option>
+            </select>
+          </label>
+          <div id="apArmSlideHint" class="text-center text-xs font-bold text-amber-400">
+            Kéo hết sang phải (100%) để xác nhận lệnh ${defaultAct}
+          </div>
+          <div class="rounded-2xl bg-slate-800 border border-slate-700 p-3">
+            <input id="apArmSlideRange" type="range" min="0" max="100" value="0" class="w-full accent-amber-500 cursor-pointer h-6" />
+          </div>
+          <div class="flex justify-end">
+            <button type="button" id="btnCancelArmModal" class="px-4 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold">Hủy</button>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(modal);
+
+      const sel = document.getElementById('apArmSlideSelect');
+      const hint = document.getElementById('apArmSlideHint');
+      const rng = document.getElementById('apArmSlideRange');
+      const updateHint = () => {
+        const act = sel.value;
+        hint.textContent = `Kéo hết sang phải (100%) để xác nhận lệnh ${act}`;
+        hint.className = act === 'DISARM' ? 'text-center text-xs font-bold text-rose-400' : 'text-center text-xs font-bold text-amber-400';
+      };
+      sel.addEventListener('change', () => { rng.value = '0'; updateHint(); });
+      const closeModal = () => modal.remove();
+      document.getElementById('btnCloseArmModal').addEventListener('click', closeModal);
+      document.getElementById('btnCancelArmModal').addEventListener('click', closeModal);
+      const releaseFn = async () => {
+        if (Number(rng.value) >= 100) {
+          const act = sel.value;
+          closeModal();
+          const res = await apApiPost('/api/ardupilot/arm', { arm: act === 'ARM', force: false, confirm: true }, `${act} động cơ UAV`);
+          if (res) showToast(`Đã gửi lệnh ${act} động cơ!`, act === 'ARM' ? 'success' : 'info');
+        } else {
+          rng.value = '0';
+        }
+      };
+      rng.addEventListener('mouseup', releaseFn);
+      rng.addEventListener('touchend', releaseFn);
+      rng.addEventListener('change', () => { if (Number(rng.value) >= 100) releaseFn(); });
+    }
+
+    function _apCheckObserverGuard() {
+      if (apState.observer_only) {
+        showToast('👁 CHỈ GIÁM SÁT đang BẬT — đã khóa mọi lệnh gửi xuống Flight Controller!', 'warning');
+        return false;
+      }
+      return true;
+    }
+
+    function _apSetPendingGoto(lat, lon) {
+      if (!requireAdminControl('chọn điểm bay tới GUIDED')) return;
+      if (!_apCheckObserverGuard()) return;
+      apState.pendingGoto = { lat, lon };
+      if (apMapCtx.map) {
+        if (apMapCtx.gotoMarker) {
+          apMapCtx.gotoMarker.setLatLng([lat, lon]);
+        } else {
+          apMapCtx.gotoMarker = L.circleMarker([lat, lon], {
+            radius: 8, color: '#0284c7', fillColor: '#38bdf8', fillOpacity: 0.85, weight: 2
+          }).addTo(apMapCtx.map);
+        }
+      }
+      const bar = document.getElementById('apGotoConfirmBar');
+      const txt = document.getElementById('apGotoCoordsText');
+      if (txt) txt.textContent = `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
+      if (bar) bar.classList.remove('hidden');
+    }
+
+    function _apAddDraftWaypoint(lat, lon) {
+      const altInput = document.getElementById('apGotoAltInput');
+      const defaultAlt = Math.max(1, Math.min(120, Number((altInput && altInput.value) || 15)));
+      const cmd = apState.draftWaypoints.length === 0 ? MAV_CMD.TAKEOFF : MAV_CMD.WAYPOINT;
+      apState.draftWaypoints.push({
+        seq: apState.draftWaypoints.length + 1,
+        current: 0,
+        frame: 3,
+        cmd,
+        p1: 0, p2: 0, p3: 0, p4: 0,
+        lat: Number(lat.toFixed(7)),
+        lon: Number(lon.toFixed(7)),
+        alt: defaultAlt,
+        autocontinue: 1,
+      });
+      apRenderMissionTable();
+      apUpdateMapObjects();
+    }
+
+    // -------------------------------------------------------------------------
+    // Map Initialization & Updates
+    // -------------------------------------------------------------------------
     function apInitMapIfNeeded() {
       const container = document.getElementById('apMapContainer');
       const fallbackCanvas = document.getElementById('apOfflineMapCanvas');
@@ -246,7 +619,8 @@
       if (fallbackCanvas) fallbackCanvas.classList.add('hidden');
       if (apMapCtx.map) return;
 
-      const defaultCenter = [21.028511, 105.854167];
+      const savedPos = _apLoadSavedPos();
+      const defaultCenter = savedPos ? [savedPos.lat, savedPos.lon] : [21.028511, 105.854167];
       const map = L.map(container, {
         center: defaultCenter,
         zoom: 18,
@@ -277,42 +651,41 @@
       apMapCtx.map = map;
       apMapCtx.layers = layers;
 
+      if (savedPos) {
+        apMapCtx.lastPosMarker = L.circleMarker([savedPos.lat, savedPos.lon], {
+          color: '#00bcd4', fillColor: '#00bcd4', fillOpacity: 0.85, radius: 8, weight: 2
+        }).bindTooltip('<b>VỊ TRÍ DRONE LẦN TRƯỚC</b>', { permanent: true, direction: 'right' }).addTo(map);
+      }
+
       apMapCtx.pathPolyline = L.polyline([], { color: '#38bdf8', weight: 3, opacity: 0.9 }).addTo(map);
-      apMapCtx.missionPolyline = L.polyline([], { color: '#10b981', weight: 2.5, dashArray: '6, 5', opacity: 0.9 }).addTo(map);
+      apMapCtx.missionPolyline = L.polyline([], { color: '#ffeb3b', weight: 3.5, dashArray: '8, 8', opacity: 0.95 }).addTo(map);
 
       map.on('mousemove', (ev) => {
         const el = document.getElementById('apMapCursorCoords');
-        if (el) el.textContent = `Con trỏ: ${ev.latlng.lat.toFixed(6)}, ${ev.latlng.lng.toFixed(6)}`;
+        if (el) el.textContent = `Con trỏ: ${ev.latlng.lat.toFixed(6)}, ${ev.latlng.lng.toFixed(6)} • Chuột phải để mở lệnh bay`;
       });
       map.on('zoomend', () => {
         const el = document.getElementById('apMapZoomInfo');
         if (el) el.textContent = `Zoom: ${map.getZoom()} • Google Maps (VN)`;
       });
-
+      map.on('contextmenu', (ev) => {
+        if (ev.originalEvent) ev.originalEvent.preventDefault();
+        _apShowMapContextMenu(
+          ev.originalEvent ? ev.originalEvent.clientX : 200,
+          ev.originalEvent ? ev.originalEvent.clientY : 200,
+          Number(ev.latlng.lat.toFixed(7)),
+          Number(ev.latlng.lng.toFixed(7))
+        );
+      });
       map.on('click', (ev) => {
+        _apHideContextMenu();
         const lat = Number(ev.latlng.lat.toFixed(7));
         const lon = Number(ev.latlng.lng.toFixed(7));
         if (apState.mapMode === 'goto') {
-          if (!requireAdminControl('chọn điểm bay tới GUIDED')) return;
-          apState.pendingGoto = { lat, lon };
-          if (apMapCtx.gotoMarker) {
-            apMapCtx.gotoMarker.setLatLng([lat, lon]);
-          } else {
-            apMapCtx.gotoMarker = L.circleMarker([lat, lon], {
-              radius: 8, color: '#0284c7', fillColor: '#38bdf8', fillOpacity: 0.85, weight: 2
-            }).addTo(map);
-          }
-          const bar = document.getElementById('apGotoConfirmBar');
-          const txt = document.getElementById('apGotoCoordsText');
-          if (txt) txt.textContent = `${lat.toFixed(6)}, ${lon.toFixed(6)}`;
-          if (bar) bar.classList.remove('hidden');
+          _apSetPendingGoto(lat, lon);
         } else if (apState.mapMode === 'mission') {
           if (!requireAdminControl('thêm Waypoint Mission')) return;
-          const altInput = document.getElementById('apGotoAltInput');
-          const defaultAlt = Math.max(1, Math.min(120, Number((altInput && altInput.value) || 15)));
-          apState.draftWaypoints.push({ lat, lon, alt: defaultAlt });
-          apRenderMissionTable();
-          apUpdateMapObjects();
+          _apAddDraftWaypoint(lat, lon);
         }
       });
     }
@@ -327,12 +700,8 @@
       ctx.fillRect(0, 0, w, h);
       ctx.strokeStyle = 'rgba(148, 163, 184, 0.2)';
       ctx.lineWidth = 1;
-      for (let x = 0; x < w; x += 40) {
-        ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
-      }
-      for (let y = 0; y < h; y += 40) {
-        ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
-      }
+      for (let x = 0; x < w; x += 40) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
+      for (let y = 0; y < h; y += 40) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
       const refLat = apState.home_lat || apState.lat || 21.028511;
       const refLon = apState.home_lon || apState.lon || 105.854167;
       const proj = (la, lo) => {
@@ -350,7 +719,7 @@
         });
         ctx.stroke();
       }
-      if (apState.lat || apState.lon) {
+      if (_apIsValidCoord(apState.lat, apState.lon)) {
         const [ux, uy] = proj(apState.lat, apState.lon);
         ctx.save();
         ctx.translate(ux, uy);
@@ -372,15 +741,20 @@
         return;
       }
       const map = apMapCtx.map;
-      const hasFix = Math.abs(apState.lat) > 0.0001 || Math.abs(apState.lon) > 0.0001;
+      const hasFix = _apIsValidCoord(apState.lat, apState.lon);
 
       if (hasFix) {
+        if (apMapCtx.lastPosMarker) {
+          map.removeLayer(apMapCtx.lastPosMarker);
+          apMapCtx.lastPosMarker = null;
+        }
+        _apSaveLastPos(apState.lat, apState.lon);
         const ll = [apState.lat, apState.lon];
         const icon = L.divIcon({
           className: 'ap-drone-marker-wrap',
-          html: _apDroneSvgHtml(apState.heading_deg, apState.armed),
-          iconSize: [36, 36],
-          iconAnchor: [18, 18],
+          html: _apDroneSvgHtml(apState.heading_deg, apState.vehicle_type, apState.armed),
+          iconSize: [40, 40],
+          iconAnchor: [20, 20],
         });
         if (!apMapCtx.uavMarker) {
           apMapCtx.uavMarker = L.marker(ll, { icon, zIndexOffset: 500 }).addTo(map);
@@ -394,12 +768,12 @@
         }
       }
 
-      if (Math.abs(apState.home_lat) > 0.0001 || Math.abs(apState.home_lon) > 0.0001) {
+      if (_apIsValidCoord(apState.home_lat, apState.home_lon)) {
         const hll = [apState.home_lat, apState.home_lon];
         if (!apMapCtx.homeMarker) {
           apMapCtx.homeMarker = L.circleMarker(hll, {
-            radius: 7, color: '#ffffff', fillColor: '#f59e0b', fillOpacity: 0.95, weight: 2
-          }).bindTooltip('HOME', { direction: 'top' }).addTo(map);
+            radius: 8, color: '#ffffff', fillColor: '#ef4444', fillOpacity: 0.98, weight: 2
+          }).bindTooltip('<b>HOME FC</b>', { permanent: true, direction: 'right' }).addTo(map);
         } else {
           apMapCtx.homeMarker.setLatLng(hll);
         }
@@ -409,21 +783,76 @@
         apMapCtx.pathPolyline.setLatLngs(Array.isArray(apState.flight_path) ? apState.flight_path : []);
       }
 
-      // Render Mission Markers & Polyline
+      // Color-coded draggable QGC Mission Markers
       apMapCtx.missionMarkers.forEach(m => map.removeLayer(m));
       apMapCtx.missionMarkers = [];
       const wps = apState.draftWaypoints.length ? apState.draftWaypoints : (apState.mission_waypoints || []);
       const wpCoords = [];
       wps.forEach((wp, idx) => {
-        const pt = [Number(wp.lat), Number(wp.lon)];
+        const la = Number(wp.lat), lo = Number(wp.lon);
+        if (!_apIsValidCoord(la, lo)) return;
+        const pt = [la, lo];
         wpCoords.push(pt);
-        const mk = L.circleMarker(pt, {
-          radius: 7, color: '#065f46', fillColor: '#10b981', fillOpacity: 0.9, weight: 2
-        }).bindTooltip(`WP #${idx + 1} (${Number(wp.alt || 15).toFixed(0)}m)`, { permanent: true, direction: 'right' }).addTo(map);
+        const cmd = Number(wp.cmd || MAV_CMD.WAYPOINT);
+        const seqNum = idx + 1;
+        const mColor = cmd === MAV_CMD.TAKEOFF ? '#ffb300'
+          : (cmd === MAV_CMD.LAND ? '#ef5350'
+            : (cmd === MAV_CMD.SPLINE_WAYPOINT ? '#8e24aa'
+              : (cmd === MAV_CMD.RTL ? '#fb8c00' : '#42a5f5')));
+        const mText = cmd === MAV_CMD.TAKEOFF ? 'T'
+          : (cmd === MAV_CMD.LAND ? 'L'
+            : (cmd === MAV_CMD.SPLINE_WAYPOINT ? `S${seqNum}`
+              : (cmd === MAV_CMD.RTL ? 'R' : String(seqNum))));
+        const cName = cmd === MAV_CMD.TAKEOFF ? 'TAKEOFF'
+          : (cmd === MAV_CMD.LAND ? 'LAND'
+            : (cmd === MAV_CMD.SPLINE_WAYPOINT ? `SPLINE ${seqNum}`
+              : (cmd === MAV_CMD.RTL ? 'RTL' : `WP ${seqNum}`)));
+
+        const mIcon = L.divIcon({
+          className: 'ap-wp-badge-icon',
+          html: `<div style="background:${mColor};color:#fff;border:2px solid #fff;border-radius:14px;min-width:24px;height:24px;line-height:20px;text-align:center;font-weight:bold;font-size:11px;box-shadow:0 1px 5px rgba(0,0,0,0.6);padding:0 4px;">${mText}</div>`,
+          iconSize: [28, 28],
+          iconAnchor: [14, 14],
+        });
+        const mk = L.marker(pt, { draggable: true, icon: mIcon })
+          .bindTooltip(`<b>${cName}</b><br>Alt: ${Number(wp.alt || 15).toFixed(1)}m`, { permanent: false, direction: 'right' })
+          .addTo(map);
+        mk.on('drag', (ev) => {
+          const pIdx = wpCoords.length ? apMapCtx.missionMarkers.indexOf(mk) : idx;
+          if (pIdx >= 0 && apMapCtx.missionPolyline) {
+            const cur = apMapCtx.missionPolyline.getLatLngs();
+            cur[pIdx] = ev.target.getLatLng();
+            apMapCtx.missionPolyline.setLatLngs(cur);
+          }
+        });
+        mk.on('dragend', (ev) => {
+          const pos = ev.target.getLatLng();
+          if (apState.draftWaypoints[idx]) {
+            apState.draftWaypoints[idx].lat = Number(pos.lat.toFixed(7));
+            apState.draftWaypoints[idx].lon = Number(pos.lng.toFixed(7));
+            apRenderMissionTable();
+            apUpdateMapObjects();
+          }
+        });
         apMapCtx.missionMarkers.push(mk);
       });
       if (apMapCtx.missionPolyline) {
         apMapCtx.missionPolyline.setLatLngs(wpCoords);
+      }
+    }
+
+    function _apFitMissionBounds(wps, home) {
+      if (!apMapCtx.map) return;
+      const pts = [];
+      (wps || []).forEach(w => {
+        if (_apIsValidCoord(w.lat, w.lon)) pts.push([Number(w.lat), Number(w.lon)]);
+      });
+      if (home && _apIsValidCoord(home.lat, home.lon)) pts.push([Number(home.lat), Number(home.lon)]);
+      if (pts.length > 0) {
+        apState.followUav = false;
+        const chk = document.getElementById('chkApFollowUav');
+        if (chk) chk.checked = false;
+        apMapCtx.map.fitBounds(pts, { padding: [36, 36], maxZoom: 19 });
       }
     }
 
@@ -438,15 +867,11 @@
       modes.forEach(([id, key, activeCls]) => {
         const btn = document.getElementById(id);
         if (!btn) return;
-        if (key === mode) {
-          btn.className = `px-2.5 py-1 rounded-xl ${activeCls} text-xs font-bold transition whitespace-nowrap`;
-        } else {
-          btn.className = 'px-2.5 py-1 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-semibold transition whitespace-nowrap';
-        }
+        btn.className = key === mode
+          ? `px-2.5 py-1 rounded-xl ${activeCls} text-xs font-bold transition whitespace-nowrap`
+          : 'px-2.5 py-1 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-semibold transition whitespace-nowrap';
       });
-      if (mapEl) {
-        mapEl.style.cursor = mode === 'view' ? '' : 'crosshair';
-      }
+      if (mapEl) mapEl.style.cursor = mode === 'view' ? '' : 'crosshair';
     }
 
     function apSetMapLayer(layerKey) {
@@ -461,8 +886,8 @@
       Object.entries(btnMap).forEach(([k, btn]) => {
         if (!btn) return;
         btn.className = k === validKey
-          ? 'px-2.5 py-1 rounded-xl bg-slate-900 text-white text-[11px] font-semibold transition whitespace-nowrap'
-          : 'px-2.5 py-1 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-[11px] font-semibold transition whitespace-nowrap';
+          ? 'px-2 py-1 rounded-xl bg-slate-900 text-white text-[11px] font-semibold transition'
+          : 'px-2 py-1 rounded-xl bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-[11px] font-semibold transition';
       });
       if (!apMapCtx.map || !apMapCtx.layers) return;
       Object.entries(apMapCtx.layers).forEach(([k, layer]) => {
@@ -501,8 +926,7 @@
       }
       const coordMatch = q.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*$/);
       if (coordMatch) {
-        const lat = Number(coordMatch[1]);
-        const lon = Number(coordMatch[2]);
+        const lat = Number(coordMatch[1]), lon = Number(coordMatch[2]);
         if (Number.isFinite(lat) && Number.isFinite(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
           _apJumpMapTo(lat, lon, `${lat.toFixed(6)}, ${lon.toFixed(6)}`);
           showToast(`Đã chuyển bản đồ tới ${lat.toFixed(5)}, ${lon.toFixed(5)}`, 'success');
@@ -519,8 +943,7 @@
           return;
         }
         const hit = list[0];
-        const lat = Number(hit.lat);
-        const lon = Number(hit.lon);
+        const lat = Number(hit.lat), lon = Number(hit.lon);
         _apJumpMapTo(lat, lon, String(hit.display_name || q).split(',')[0]);
         showToast(`Đã tìm thấy: ${String(hit.display_name || q).slice(0, 70)}`, 'success');
       } catch (e) {
@@ -528,36 +951,82 @@
       }
     }
 
+    // -------------------------------------------------------------------------
+    // QGC WPL Mission Table (with TAKEOFF promotion)
+    // -------------------------------------------------------------------------
+    function _apPromoteTakeoff(selectedIdx) {
+      const items = apState.draftWaypoints.map(w => ({ ...w }));
+      if (selectedIdx < 0 || selectedIdx >= items.length) return;
+      const sel = items.splice(selectedIdx, 1)[0];
+      items.forEach(it => {
+        if (Number(it.cmd) === MAV_CMD.TAKEOFF) {
+          it.cmd = MAV_CMD.WAYPOINT;
+          if (!it.alt || it.alt <= 0) it.alt = 15;
+        }
+      });
+      sel.cmd = MAV_CMD.TAKEOFF;
+      if (!sel.alt || sel.alt <= 0) sel.alt = 15;
+      items.unshift(sel);
+      items.forEach((it, i) => { it.seq = i + 1; });
+      apState.draftWaypoints = items;
+    }
+
     function apRenderMissionTable() {
       const tbody = document.getElementById('apMissionTableBody');
       const badge = document.getElementById('apMissionCountBadge');
       const wps = apState.draftWaypoints;
-      if (badge) badge.textContent = `${wps.length} điểm`;
+      if (badge) badge.textContent = `${wps.length} mục`;
       if (!tbody) return;
       if (!wps.length) {
-        tbody.innerHTML = '<tr><td colspan="5" class="py-3 text-center text-slate-400 font-sans">Chọn "🚩 Thêm Waypoint" rồi nhấn lên bản đồ để lập lộ trình bay tự động.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" class="py-3 text-center text-slate-400 font-sans">Chấm điểm trên bản đồ, nạp file .waypoints hoặc bấm ⚡ Mission 1 / Mission 2.</td></tr>';
         return;
       }
-      tbody.innerHTML = wps.map((wp, idx) => `
+      tbody.innerHTML = wps.map((wp, idx) => {
+        const cmd = Number(wp.cmd || MAV_CMD.WAYPOINT);
+        return `
         <tr>
-          <td class="py-1.5 px-2 font-bold text-emerald-700">#${idx + 1}</td>
-          <td class="py-1.5 px-2">${Number(wp.lat).toFixed(6)}</td>
-          <td class="py-1.5 px-2">${Number(wp.lon).toFixed(6)}</td>
-          <td class="py-1.5 px-2">
-            <input type="number" min="1" max="120" step="1" value="${Number(wp.alt || 15)}" data-wp-alt-idx="${idx}"
-              class="w-16 rounded border border-slate-300 px-1.5 py-0.5 text-xs font-mono-code bg-white" />
+          <td class="py-1 px-2 font-bold text-emerald-700">#${idx + 1}</td>
+          <td class="py-1 px-2">
+            <select data-wp-cmd-idx="${idx}" class="rounded border border-slate-300 px-1 py-0.5 text-[11px] font-mono-code bg-white">
+              <option value="22" ${cmd === 22 ? 'selected' : ''}>TAKEOFF</option>
+              <option value="16" ${cmd === 16 ? 'selected' : ''}>WAYPOINT</option>
+              <option value="82" ${cmd === 82 ? 'selected' : ''}>SPLINE</option>
+              <option value="21" ${cmd === 21 ? 'selected' : ''}>LAND</option>
+              <option value="20" ${cmd === 20 ? 'selected' : ''}>RTL</option>
+            </select>
           </td>
-          <td class="py-1.5 px-2 text-right">
+          <td class="py-1 px-2">${Number(wp.lat || 0).toFixed(6)}</td>
+          <td class="py-1 px-2">${Number(wp.lon || 0).toFixed(6)}</td>
+          <td class="py-1 px-2">
+            <input type="number" min="0" max="120" step="1" value="${Number(wp.alt ?? 15)}" data-wp-alt-idx="${idx}"
+              class="w-14 rounded border border-slate-300 px-1.5 py-0.5 text-xs font-mono-code bg-white" />
+          </td>
+          <td class="py-1 px-2 text-right">
             <button type="button" data-wp-del-idx="${idx}" class="text-rose-600 hover:underline font-sans font-semibold">Xóa</button>
           </td>
-        </tr>
-      `).join('');
+        </tr>`;
+      }).join('');
 
+      tbody.querySelectorAll('[data-wp-cmd-idx]').forEach(sel => {
+        sel.addEventListener('change', () => {
+          const i = Number(sel.getAttribute('data-wp-cmd-idx'));
+          const newCmd = Number(sel.value);
+          if (!apState.draftWaypoints[i]) return;
+          if (newCmd === MAV_CMD.TAKEOFF) {
+            _apPromoteTakeoff(i);
+            showToast('Đã chuyển mục đã chọn lên STT #1 làm TAKEOFF (giữ nguyên tọa độ).', 'info');
+          } else {
+            apState.draftWaypoints[i].cmd = newCmd;
+          }
+          apRenderMissionTable();
+          apUpdateMapObjects();
+        });
+      });
       tbody.querySelectorAll('[data-wp-alt-idx]').forEach(inp => {
         inp.addEventListener('change', () => {
           const i = Number(inp.getAttribute('data-wp-alt-idx'));
           if (apState.draftWaypoints[i]) {
-            apState.draftWaypoints[i].alt = Math.max(1, Math.min(120, Number(inp.value) || 15));
+            apState.draftWaypoints[i].alt = Math.max(0, Math.min(120, Number(inp.value) || 0));
             apUpdateMapObjects();
           }
         });
@@ -566,9 +1035,38 @@
         btn.addEventListener('click', () => {
           const i = Number(btn.getAttribute('data-wp-del-idx'));
           apState.draftWaypoints.splice(i, 1);
+          apState.draftWaypoints.forEach((it, idx) => { it.seq = idx + 1; });
           apRenderMissionTable();
           apUpdateMapObjects();
         });
+      });
+    }
+
+    // -------------------------------------------------------------------------
+    // Apply Telemetry & Observer-Only Enforcement
+    // -------------------------------------------------------------------------
+    function _apApplyObserverUI(obs) {
+      const banner = document.getElementById('apObserverBanner');
+      if (banner) banner.classList.toggle('hidden', !obs);
+      const chk = document.getElementById('chkApObserverOnly');
+      if (chk && chk.checked !== obs) chk.checked = obs;
+      const lockIds = [
+        'btnApRtl', 'btnApLand', 'btnApOpenArmSlider', 'btnApTakeoff',
+        'btnApUploadMission', 'btnApStartAutoMission', 'btnApClearMission',
+        'btnApSetHomeHere', 'btnApConfirmGoto',
+      ];
+      lockIds.forEach(id => {
+        const el = document.getElementById(id);
+        if (el) {
+          el.disabled = obs;
+          el.classList.toggle('opacity-45', obs);
+          el.classList.toggle('cursor-not-allowed', obs);
+          el.title = obs ? 'Đã khóa bởi chế độ Chỉ giám sát' : '';
+        }
+      });
+      document.querySelectorAll('.ap-mode-btn').forEach(btn => {
+        btn.disabled = obs;
+        btn.classList.toggle('opacity-45', obs);
       });
     }
 
@@ -586,20 +1084,38 @@
         }
       }
       if (Array.isArray(st.mission_waypoints) && st.mission_waypoints.length && apState.draftWaypoints.length === 0) {
-        apState.draftWaypoints = st.mission_waypoints.map(w => ({ ...w }));
+        apState.draftWaypoints = st.mission_waypoints.map(w => ({ cmd: 16, ...w }));
         apRenderMissionTable();
+      }
+      if (st.mission_home_item && typeof st.mission_home_item === 'object') {
+        apState.draftHomeItem = { ...st.mission_home_item };
       }
 
       const isAdmin = Boolean(appState.user && String(appState.user.role || '').toLowerCase() === 'admin');
       const roBanner = document.getElementById('apViewerReadonlyBanner');
       if (roBanner) roBanner.classList.toggle('hidden', isAdmin);
 
-      // Update Sidebar Badge & Header Connection Badge
+      _apApplyObserverUI(Boolean(apState.observer_only));
+
+      // Sync vehicle inputs if user isn't typing
+      const vNameEl = document.getElementById('apVehicleNameInput');
+      if (vNameEl && document.activeElement !== vNameEl && st.vehicle_name) {
+        vNameEl.value = st.vehicle_name;
+      }
+      const vTypeEl = document.getElementById('apVehicleTypeSelect');
+      if (vTypeEl && document.activeElement !== vTypeEl && st.vehicle_type) {
+        vTypeEl.value = st.vehicle_type;
+      }
+
+      // Badges
       const sbBadge = document.getElementById('apSidebarBadge');
       const connBadge = document.getElementById('apConnBadge');
       const linkMeta = document.getElementById('apLinkMetaText');
       if (sbBadge) {
-        if (!apState.connected) {
+        if (apState.observer_only && apState.connected) {
+          sbBadge.textContent = 'OBS';
+          sbBadge.className = 'px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 text-amber-800 font-mono-code text-[11px] font-bold shrink-0';
+        } else if (!apState.connected) {
           sbBadge.textContent = 'OFF';
           sbBadge.className = 'px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-600 font-mono-code text-[11px] font-bold shrink-0';
         } else if (apState.is_mock) {
@@ -613,7 +1129,10 @@
         }
       }
       if (connBadge) {
-        if (!apState.connected) {
+        if (apState.observer_only) {
+          connBadge.textContent = apState.connected ? `👁 CHỈ GIÁM SÁT • ${apState.port}` : '👁 CHỈ GIÁM SÁT • OFFLINE';
+          connBadge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-mono-code font-bold bg-amber-100 text-amber-900 border border-amber-300';
+        } else if (!apState.connected) {
           connBadge.textContent = 'DISCONNECTED';
           connBadge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-mono-code font-bold bg-slate-100 text-slate-700 border border-slate-300';
         } else {
@@ -627,9 +1146,9 @@
         if (!apState.connected) {
           linkMeta.textContent = apState.last_error
             ? `Lỗi: ${apState.last_error}`
-            : 'Chọn cổng COM (SiK 433/915MHz / Pixhawk USB) hoặc MOCK://SITL-DEMO để kết nối.';
+            : 'Chọn cổng COM, 🌐 USB Trình duyệt hoặc 🧪 SITL để kết nối.';
         } else {
-          linkMeta.textContent = `MAVLink sys=${apState.target_system || 1} • GPS ${apState.gps_fix_label} (${apState.satellites} sats) • Home: ${(apState.home_lat || 0).toFixed(5)}, ${(apState.home_lon || 0).toFixed(5)}`;
+          linkMeta.textContent = `MAVLink sys=${apState.target_system || 1} • ${apState.gps_fix_label} (${apState.satellites} sats) • Home: ${(apState.home_lat || 0).toFixed(5)}, ${(apState.home_lon || 0).toFixed(5)}`;
         }
       }
 
@@ -659,53 +1178,65 @@
         const fixT = Number(apState.gps_fix_type || 0);
         gpsFixEl.className = fixT >= 3
           ? 'text-[11px] font-mono-code font-bold text-emerald-700'
-          : (fixT === 2
-            ? 'text-[11px] font-mono-code font-bold text-amber-600'
-            : 'text-[11px] font-mono-code font-bold text-rose-600');
+          : (fixT === 2 ? 'text-[11px] font-mono-code font-bold text-amber-600' : 'text-[11px] font-mono-code font-bold text-rose-600');
       }
       setTxt('apGpsSatsText', `${Number(apState.satellites || 0)} Sats`);
       setTxt('apGpsHdopText', `HDOP: ${Number(apState.eph_hdop || 99.9).toFixed(2)}`);
       setTxt('apCoordsText', `${Number(apState.lat || 0).toFixed(6)}, ${Number(apState.lon || 0).toFixed(6)}`);
 
+      const rssi = Number(apState.rc_rssi);
+      setTxt('apRcRssiText', (rssi >= 0 && rssi < 255) ? `RSSI: ${rssi}` : 'RSSI: --');
+      setTxt('apMissionSeqText', `WP Seq: ${Number(apState.mission_current_seq || 0)}`);
+      if (_apIsValidCoord(apState.lat, apState.lon) && _apIsValidCoord(apState.home_lat, apState.home_lon)) {
+        const dHome = _apHaversineM(apState.home_lat, apState.home_lon, apState.lat, apState.lon);
+        setTxt('apHomeDistText', `Home: ${dHome.toFixed(0)}m`);
+      } else {
+        setTxt('apHomeDistText', 'Home: --m');
+      }
+      const hLat = Number((apState.draftHomeItem && apState.draftHomeItem.lat) || apState.home_lat || 0);
+      const hLon = Number((apState.draftHomeItem && apState.draftHomeItem.lon) || apState.home_lon || 0);
+      setTxt('apMissionHomeText', _apIsValidCoord(hLat, hLon) ? `HOME: ${hLat.toFixed(5)}, ${hLon.toFixed(5)}` : 'HOME: Chưa có GPS/file');
+      if (st.mission_status) setTxt('apMissionStatusText', st.mission_status);
+
       const attText = document.getElementById('apAttitudeText');
       if (attText) {
-        attText.innerHTML = `R: ${Number(apState.roll_deg || 0).toFixed(1)}°<br/>P: ${Number(apState.pitch_deg || 0).toFixed(1)}° • Y: ${Math.round(Number(apState.yaw_deg || 0))}°`;
+        attText.innerHTML = `Roll: ${Number(apState.roll_deg || 0).toFixed(1)}°<br/>Pitch: ${Number(apState.pitch_deg || 0).toFixed(1)}°<br/>Yaw: ${Math.round(Number(apState.yaw_deg || 0))}°`;
       }
-      const horizon = document.getElementById('apHorizonGroup');
-      if (horizon) {
-        const pitchPx = Math.max(-22, Math.min(22, Number(apState.pitch_deg || 0) * 0.7));
-        const rollDeg = Number(apState.roll_deg || 0);
-        horizon.setAttribute('transform', `translate(30, ${(30 + pitchPx).toFixed(1)}) rotate(${(-rollDeg).toFixed(1)})`);
-      }
+      apDrawCompassHud(apState.roll_deg, apState.pitch_deg, apState.heading_deg || apState.yaw_deg);
 
       // Highlight Active Mode Button
       document.querySelectorAll('.ap-mode-btn').forEach(btn => {
         const m = btn.getAttribute('data-ap-mode');
-        if (m === apState.flight_mode) {
-          btn.className = 'ap-mode-btn px-2 py-2 rounded-xl border border-blue-600 bg-blue-600 text-white text-[11px] font-mono-code font-bold shadow-sm transition';
-        } else {
-          btn.className = 'ap-mode-btn px-2 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition';
-        }
+        btn.className = m === apState.flight_mode
+          ? 'ap-mode-btn px-2 py-1.5 rounded-xl border border-blue-600 bg-blue-600 text-white text-[11px] font-mono-code font-bold shadow-sm transition'
+          : 'ap-mode-btn px-2 py-1.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-mono-code font-bold text-slate-700 transition';
+        btn.disabled = Boolean(apState.observer_only);
+        btn.classList.toggle('opacity-45', Boolean(apState.observer_only));
       });
 
       // FC Status Log
       const logBox = document.getElementById('apStatusLogBox');
       if (logBox && Array.isArray(apState.status_log) && apState.status_log.length) {
-        logBox.innerHTML = apState.status_log.slice(-25).map(item =>
-          `<div><span class="text-sky-400">[${_apFormatTime(item.ts)}]</span> ${_apEscHtml(item.text)}</div>`
-        ).join('');
-        logBox.scrollTop = logBox.scrollHeight;
+        const lastLog = apState.status_log[apState.status_log.length - 1];
+        const lSig = `${apState.status_log.length}|${lastLog.ts}|${lastLog.text}`;
+        if (lSig !== apState._lastLogSig) {
+          apState._lastLogSig = lSig;
+          logBox.innerHTML = apState.status_log.slice(-30).map(item => {
+            const sev = Number(item.severity ?? 6);
+            const cls = sev <= 3 ? 'text-rose-400' : (sev === 4 ? 'text-amber-300' : 'text-slate-100');
+            return `<div class="${cls}"><span class="text-sky-400">[${_apFormatTime(item.ts)}]</span> ${_apEscHtml(item.text)}</div>`;
+          }).join('');
+          logBox.scrollTop = logBox.scrollHeight;
+        }
       }
 
-      // Sync real ArduPilot telemetry into Dashboard UAV HUD/OSD
+      // Sync Telemetry to Dashboard UAV HUD/OSD
       if (apState.connected) {
         appState.uavState.altitudeM = Number(apState.alt_rel_m || 0);
         appState.uavState.pitchDeg = Number(apState.pitch_deg || 0);
         appState.uavState.rollDeg = Number(apState.roll_deg || 0);
         appState.uavState.yawDeg = Number(apState.yaw_deg || 0);
-        if (Number(apState.battery_v || 0) > 1.0) {
-          appState.uavState.batteryV = Number(apState.battery_v);
-        }
+        if (Number(apState.battery_v || 0) > 1.0) appState.uavState.batteryV = Number(apState.battery_v);
         updateUavTelemetryUI();
       }
 
@@ -714,6 +1245,9 @@
       }
     }
 
+    // -------------------------------------------------------------------------
+    // Ports, API Requests & Telemetry WebSocket
+    // -------------------------------------------------------------------------
     async function apScanSerialPorts(silent = false) {
       const sel = document.getElementById('apComPortSelect');
       if (!sel) return;
@@ -767,9 +1301,9 @@
         if (physPorts.length === 0) {
           const msg = isCloudHost
             ? (hasBrowserWebSerial
-              ? 'Bản Cloud Render sẵn sàng kết nối FC/SiK trên laptop qua nút "🌐 USB Trình duyệt" (Chrome Web Serial), hoặc chọn MOCK://SITL-DEMO.'
-              : 'Đang mở bản Cloud Render — trình duyệt hiện tại không hỗ trợ Web Serial. Hãy dùng Chrome/Edge hoặc mở Web Local (http://127.0.0.1:8000).')
-            : 'Windows chưa nhận thấy cổng COM vật lý nào — kiểm tra dây USB dữ liệu của FC/SiK, đóng Mission Planner/Arduino IDE, hoặc xem Device Manager (Ports COM & LPT).';
+              ? 'Bản Cloud Render sẵn sàng kết nối FC/SiK trên laptop qua nút "🌐 USB Trình duyệt" (Chrome Web Serial), hoặc 🧪 SITL.'
+              : 'Đang mở bản Cloud Render — dùng Chrome/Edge để bật Web Serial, hoặc mở Web Local.')
+            : 'Windows chưa nhận thấy cổng COM vật lý nào — kiểm tra dây USB của FC/SiK hoặc đóng Mission Planner.';
           if (linkMeta && !apState.connected) linkMeta.textContent = msg;
           if (!silent) showToast(msg, isCloudHost && hasBrowserWebSerial ? 'info' : 'warning');
         } else if (!silent) {
@@ -780,23 +1314,92 @@
       }
     }
 
-    async function apApiPost(path, body = {}, actionLabel = 'gửi lệnh ArduPilot') {
+    async function apApiPost(path, body = {}, actionLabel = 'gửi lệnh UAV GCS') {
       if (!requireAdminControl(actionLabel)) return null;
       try {
-        const resp = await _k230AuthedFetch(path, {
-          method: 'POST',
-          body: JSON.stringify(body),
-        });
+        const resp = await _k230AuthedFetch(path, { method: 'POST', body: JSON.stringify(body) });
         const data = await resp.json().catch(() => ({}));
-        if (!resp.ok) {
-          throw new Error(data.detail || `HTTP ${resp.status}`);
-        }
+        if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
         if (data.ardupilot) apApplyTelemetryState(data.ardupilot);
         if (data.state) apApplyTelemetryState(data.state);
         return data;
       } catch (e) {
         showToast(`Lỗi ${actionLabel}: ${e.message}`, 'error');
         return null;
+      }
+    }
+
+    async function apLoadMissionSlot(slotId) {
+      try {
+        const resp = await _k230AuthedFetch(`/api/ardupilot/mission/slots/${slotId}`, { method: 'GET' });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+        apState.draftHomeItem = data.home || apState.draftHomeItem;
+        apState.draftWaypoints = Array.isArray(data.waypoints) ? data.waypoints : [];
+        apRenderMissionTable();
+        apUpdateMapObjects();
+        _apFitMissionBounds(apState.draftWaypoints, apState.draftHomeItem);
+        const stEl = document.getElementById('apMissionStatusText');
+        if (stEl) stEl.textContent = `⚡ Đã nạp Mission Slot ${slotId} (${apState.draftWaypoints.length} mục)`;
+        showToast(`⚡ Đã chuyển sang Mission ${slotId} (${apState.draftWaypoints.length} mục)!`, 'success');
+      } catch (e) {
+        showToast(`Không nạp được Mission ${slotId}: ${e.message}`, 'error');
+      }
+    }
+
+    async function apSaveMissionSlot(slotId) {
+      if (!requireAdminControl(`lưu Mission vào Slot ${slotId}`)) return;
+      if (!apState.draftWaypoints.length) {
+        showToast('Chưa có Waypoint để lưu vào Slot!', 'warning');
+        return;
+      }
+      const res = await apApiPost(
+        `/api/ardupilot/mission/slots/${slotId}`,
+        { home: apState.draftHomeItem, waypoints: apState.draftWaypoints },
+        `lưu Mission Slot ${slotId}`
+      );
+      if (res) {
+        showToast(`💾 Đã lưu lộ trình (${res.count} mục) vào Mission ${slotId}!`, 'success');
+      }
+    }
+
+    function _apTogglePip(forceVal = null) {
+      const box = document.getElementById('apPipOverlay');
+      const btn = document.getElementById('btnApTogglePip');
+      apState.pipVisible = forceVal === null ? !apState.pipVisible : Boolean(forceVal);
+      if (box) box.classList.toggle('hidden', !apState.pipVisible);
+      if (btn) {
+        btn.className = apState.pipVisible
+          ? 'px-2.5 py-1 rounded-xl bg-indigo-600 text-white text-xs font-bold transition whitespace-nowrap'
+          : 'px-2.5 py-1 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-300 text-xs font-semibold transition whitespace-nowrap';
+      }
+      if (apState.pipTimer) {
+        clearInterval(apState.pipTimer);
+        apState.pipTimer = null;
+      }
+      if (apState.pipVisible) {
+        const copyFrame = () => {
+          if (!apState.pipVisible || appState.activeTab !== 'ardupilot') return;
+          const out = document.getElementById('apPipVideoCanvas');
+          if (!out) return;
+          const ctx = out.getContext('2d');
+          if (!ctx) return;
+          const srcCanvas = document.getElementById('fpvCanvas');
+          const mjpegImg = document.getElementById('k230MjpegImg');
+          if (mjpegImg && !mjpegImg.classList.contains('hidden') && mjpegImg.naturalWidth > 0) {
+            ctx.drawImage(mjpegImg, 0, 0, out.width, out.height);
+          } else if (srcCanvas && srcCanvas.width > 0) {
+            ctx.drawImage(srcCanvas, 0, 0, out.width, out.height);
+          } else {
+            ctx.fillStyle = '#090d16';
+            ctx.fillRect(0, 0, out.width, out.height);
+            ctx.fillStyle = '#94a3b8';
+            ctx.font = '12px JetBrains Mono, monospace';
+            ctx.fillText('VIDEO STREAM OFFLINE (Bật Camera/Video ở Bàn Giám sát)', 16, out.height / 2);
+          }
+        };
+        copyFrame();
+        apState.pipTimer = setInterval(copyFrame, 100);
       }
     }
 
@@ -854,6 +1457,7 @@
 
     function apOnTabActivated() {
       apInitMapIfNeeded();
+      apDrawCompassHud(apState.roll_deg, apState.pitch_deg, apState.heading_deg || apState.yaw_deg, true);
       setTimeout(() => {
         if (apMapCtx.map) {
           apMapCtx.map.invalidateSize();
@@ -876,6 +1480,13 @@
         const el = document.getElementById(id);
         if (el) el.addEventListener('click', fn);
       };
+
+      apDrawCompassHud(0, 0, 0, true);
+      document.addEventListener('click', (ev) => {
+        const menu = document.getElementById('apMapContextMenu');
+        if (menu && !menu.contains(ev.target)) _apHideContextMenu();
+      });
+
       bind('btnApScanPorts', () => apScanSerialPorts(false));
       bind('btnApWebSerial', () => apConnectWebSerial());
       bind('btnApConnect', async () => {
@@ -890,7 +1501,7 @@
         const res = await apApiPost('/api/ardupilot/connect', { port, baud }, `kết nối ArduPilot (${port})`);
         if (res) {
           apStartTelemetryStream();
-          showToast(`Đã kết nối ArduPilot (${port})!`, 'success');
+          showToast(`Đã kết nối UAV GCS (${port})!`, 'success');
         }
       });
       bind('btnApQuickMock', async () => {
@@ -907,9 +1518,42 @@
         if (res) showToast('Đã ngắt kết nối ArduPilot.', 'info');
       });
 
+      // Observer-only & Vehicle Profile
+      const chkObs = document.getElementById('chkApObserverOnly');
+      if (chkObs) {
+        chkObs.addEventListener('change', async () => {
+          if (!requireAdminControl('bật/tắt chế độ Chỉ giám sát')) {
+            chkObs.checked = Boolean(apState.observer_only);
+            return;
+          }
+          const res = await apApiPost('/api/ardupilot/observer', { observer_only: Boolean(chkObs.checked) }, 'đổi chế độ Chỉ giám sát');
+          if (!res) chkObs.checked = Boolean(apState.observer_only);
+        });
+      }
+      const vNameEl = document.getElementById('apVehicleNameInput');
+      if (vNameEl) {
+        const pushName = async () => {
+          await apApiPost('/api/ardupilot/vehicle', { vehicle_name: vNameEl.value.trim() }, 'cập nhật tên UAV');
+        };
+        vNameEl.addEventListener('blur', pushName);
+        vNameEl.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); vNameEl.blur(); } });
+      }
+      const vTypeEl = document.getElementById('apVehicleTypeSelect');
+      if (vTypeEl) {
+        vTypeEl.addEventListener('change', async () => {
+          await apApiPost('/api/ardupilot/vehicle', { vehicle_type: vTypeEl.value }, 'đổi biểu tượng UAV');
+          apUpdateMapObjects();
+        });
+      }
+
       bind('btnApMapModeView', () => apSetMapMode('view'));
       bind('btnApMapModeGoto', () => apSetMapMode('goto'));
       bind('btnApMapModeMission', () => apSetMapMode('mission'));
+      bind('btnApTogglePip', () => _apTogglePip());
+      bind('btnApClosePip', () => _apTogglePip(false));
+      bind('btnApPipToDashboard', () => {
+        if (typeof switchTab === 'function') switchTab('dashboard');
+      });
       bind('btnApMapLayerHybrid', () => apSetMapLayer('hybrid'));
       bind('btnApMapLayerRoad', () => apSetMapLayer('road'));
       bind('btnApMapLayerSat', () => apSetMapLayer('sat'));
@@ -918,10 +1562,7 @@
       const searchInp = document.getElementById('apMapSearchInput');
       if (searchInp) {
         searchInp.addEventListener('keydown', (ev) => {
-          if (ev.key === 'Enter') {
-            ev.preventDefault();
-            apSearchMapLocation();
-          }
+          if (ev.key === 'Enter') { ev.preventDefault(); apSearchMapLocation(); }
         });
       }
       bind('btnApMyLocation', () => {
@@ -930,88 +1571,57 @@
           return;
         }
         if (!window.isSecureContext) {
-          showToast('Định vị GPS trình duyệt bị khóa trên HTTP LAN — hãy mở qua http://127.0.0.1:8000 hoặc HTTPS.', 'error');
+          showToast('Định vị GPS trình duyệt bị khóa trên HTTP LAN — hãy dùng http://127.0.0.1:8000 hoặc HTTPS.', 'error');
           return;
         }
         const applyBrowserPos = async (pos) => {
-          const lat = pos.coords.latitude;
-          const lon = pos.coords.longitude;
+          const lat = pos.coords.latitude, lon = pos.coords.longitude;
           _apJumpMapTo(lat, lon, 'Vị trí của tôi');
-          if (apState.connected && apState.is_mock && !apState.armed && isAdminRole()) {
+          if (apState.connected && apState.is_mock && !apState.armed && !apState.observer_only && isAdminRole()) {
             const synced = await apApiPost('/api/ardupilot/set_home', { lat, lon }, 'đồng bộ Home MOCK SITL');
-            if (synced) {
-              showToast('Đã đưa bản đồ và Home MOCK SITL về vị trí hiện tại của bạn.', 'success');
-              return;
-            }
+            if (synced) { showToast('Đã đưa bản đồ và Home MOCK SITL về vị trí hiện tại.', 'success'); return; }
           }
           showToast('Đã đưa bản đồ về vị trí hiện tại của bạn.', 'success');
         };
-        navigator.geolocation.getCurrentPosition(
-          applyBrowserPos,
-          () => {
-            navigator.geolocation.getCurrentPosition(
-              applyBrowserPos,
-              (err2) => {
-                showToast(`Không lấy được vị trí trình duyệt (${err2.message}). Hãy kiểm tra quyền Location hoặc dùng Tìm vị trí.`, 'error');
-              },
-              { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 }
-            );
-          },
-          { enableHighAccuracy: true, timeout: 6000, maximumAge: 15000 }
-        );
+        navigator.geolocation.getCurrentPosition(applyBrowserPos, () => {
+          navigator.geolocation.getCurrentPosition(applyBrowserPos, (err2) => {
+            showToast(`Không lấy được vị trí trình duyệt (${err2.message}).`, 'error');
+          }, { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 });
+        }, { enableHighAccuracy: true, timeout: 6000, maximumAge: 15000 });
       });
       bind('btnApSetHomeHere', async () => {
-        let targetLat = Number(apState.lat || 21.028511);
-        let targetLon = Number(apState.lon || 105.854167);
+        if (!_apCheckObserverGuard()) return;
+        let targetLat = Number(apState.lat || 21.028511), targetLon = Number(apState.lon || 105.854167);
         if (apMapCtx.searchMarker && typeof apMapCtx.searchMarker.getLatLng === 'function') {
           const ll = apMapCtx.searchMarker.getLatLng();
-          targetLat = ll.lat;
-          targetLon = ll.lng;
+          targetLat = ll.lat; targetLon = ll.lng;
         } else if (apMapCtx.map) {
           const c = apMapCtx.map.getCenter();
-          targetLat = c.lat;
-          targetLon = c.lng;
+          targetLat = c.lat; targetLon = c.lng;
         }
-        const res = await apApiPost(
-          '/api/ardupilot/set_home',
-          { lat: targetLat, lon: targetLon },
-          'đặt Home tại tâm bản đồ'
-        );
-        if (res) {
-          showToast(`Đã đặt Home tại ${targetLat.toFixed(5)}, ${targetLon.toFixed(5)}!`, 'success');
-        }
+        const res = await apApiPost('/api/ardupilot/set_home', { lat: targetLat, lon: targetLon }, 'đặt Home tại tâm bản đồ');
+        if (res) showToast(`Đã đặt Home tại ${targetLat.toFixed(5)}, ${targetLon.toFixed(5)}!`, 'success');
       });
       bind('btnApOpenExternalGmaps', () => {
-        const hasUav = Math.abs(apState.lat) > 0.0001 || Math.abs(apState.lon) > 0.0001;
+        const hasUav = _apIsValidCoord(apState.lat, apState.lon);
         const c = apMapCtx.map ? apMapCtx.map.getCenter() : { lat: 21.028511, lng: 105.854167 };
-        const lat = hasUav ? apState.lat : c.lat;
-        const lon = hasUav ? apState.lon : c.lng;
+        const lat = hasUav ? apState.lat : c.lat, lon = hasUav ? apState.lon : c.lng;
         window.open(`https://www.google.com/maps?q=${Number(lat).toFixed(6)},${Number(lon).toFixed(6)}`, '_blank', 'noopener');
       });
 
       const chkFollow = document.getElementById('chkApFollowUav');
-      if (chkFollow) {
-        chkFollow.addEventListener('change', () => {
-          apState.followUav = Boolean(chkFollow.checked);
-        });
-      }
+      if (chkFollow) chkFollow.addEventListener('change', () => { apState.followUav = Boolean(chkFollow.checked); });
       bind('btnApCenterUav', () => {
-        if (apMapCtx.map && (Math.abs(apState.lat) > 0.0001 || Math.abs(apState.lon) > 0.0001)) {
+        if (apMapCtx.map && _apIsValidCoord(apState.lat, apState.lon)) {
           apMapCtx.map.setView([apState.lat, apState.lon], Math.max(17, apMapCtx.map.getZoom()));
         }
       });
-      bind('btnApClearPath', async () => {
-        await apApiPost('/api/ardupilot/clear_path', {}, 'xóa vệt bay');
-      });
+      bind('btnApClearPath', async () => { await apApiPost('/api/ardupilot/clear_path', {}, 'xóa vệt bay'); });
 
       bind('btnApConfirmGoto', async () => {
-        if (!apState.pendingGoto) return;
+        if (!apState.pendingGoto || !_apCheckObserverGuard()) return;
         const alt = Math.max(1, Math.min(120, Number(document.getElementById('apGotoAltInput')?.value || 15)));
-        const res = await apApiPost(
-          '/api/ardupilot/goto',
-          { lat: apState.pendingGoto.lat, lon: apState.pendingGoto.lon, altitude_m: alt },
-          'bay tới điểm GUIDED'
-        );
+        const res = await apApiPost('/api/ardupilot/goto', { lat: apState.pendingGoto.lat, lon: apState.pendingGoto.lon, altitude_m: alt }, 'bay tới điểm GUIDED');
         if (res) {
           showToast(`UAV đang bay tới (${apState.pendingGoto.lat.toFixed(5)}, ${apState.pendingGoto.lon.toFixed(5)}) @ ${alt}m`, 'success');
           document.getElementById('apGotoConfirmBar')?.classList.add('hidden');
@@ -1020,44 +1630,121 @@
       bind('btnApCancelGoto', () => {
         apState.pendingGoto = null;
         document.getElementById('apGotoConfirmBar')?.classList.add('hidden');
-        if (apMapCtx.gotoMarker && apMapCtx.map) {
-          apMapCtx.map.removeLayer(apMapCtx.gotoMarker);
-          apMapCtx.gotoMarker = null;
+        if (apMapCtx.gotoMarker && apMapCtx.map) { apMapCtx.map.removeLayer(apMapCtx.gotoMarker); apMapCtx.gotoMarker = null; }
+      });
+
+      // QGC Mission Slots, Import/Export, Download FC & Verified Upload
+      bind('btnApSlotLoad1', () => apLoadMissionSlot(1));
+      bind('btnApSlotLoad2', () => apLoadMissionSlot(2));
+      bind('btnApSlotSave1', () => apSaveMissionSlot(1));
+      bind('btnApSlotSave2', () => apSaveMissionSlot(2));
+      bind('btnApImportWpl', () => document.getElementById('apWplFileInput')?.click());
+      const wplInp = document.getElementById('apWplFileInput');
+      if (wplInp) {
+        wplInp.addEventListener('change', async () => {
+          const f = wplInp.files && wplInp.files[0];
+          wplInp.value = '';
+          if (!f) return;
+          try {
+            const txt = await f.text();
+            const resp = await _k230AuthedFetch('/api/ardupilot/mission/parse_wpl', {
+              method: 'POST',
+              body: JSON.stringify({ wpl_text: txt }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+            apState.draftHomeItem = data.home || apState.draftHomeItem;
+            apState.draftWaypoints = Array.isArray(data.waypoints) ? data.waypoints : [];
+            apRenderMissionTable();
+            apUpdateMapObjects();
+            _apFitMissionBounds(apState.draftWaypoints, apState.draftHomeItem);
+            showToast(`📂 Đã nạp ${apState.draftWaypoints.length} mục QGC từ ${f.name}!`, 'success');
+          } catch (e) {
+            showToast(`Lỗi đọc file .waypoints: ${e.message}`, 'error');
+          }
+        });
+      }
+      bind('btnApExportWpl', async () => {
+        if (!apState.draftWaypoints.length) {
+          showToast('Chưa có Waypoint để xuất file .waypoints!', 'warning');
+          return;
+        }
+        try {
+          const resp = await _k230AuthedFetch('/api/ardupilot/mission/export_wpl', {
+            method: 'POST',
+            body: JSON.stringify({ home: apState.draftHomeItem, waypoints: apState.draftWaypoints }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+          const blob = new Blob([data.wpl_text], { type: 'text/plain;charset=utf-8' });
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = `dsmart_mission_${Date.now()}.waypoints`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+          showToast('💾 Đã xuất file QGC .waypoints!', 'success');
+        } catch (e) {
+          showToast(`Lỗi xuất file .waypoints: ${e.message}`, 'error');
+        }
+      });
+      bind('btnApDownloadMission', async () => {
+        if (!requireAdminControl('đọc Mission từ FC')) return;
+        try {
+          const resp = await _k230AuthedFetch('/api/ardupilot/mission/download', { method: 'GET' });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+          if (data.state) apApplyTelemetryState(data.state);
+          apState.draftHomeItem = data.home || apState.draftHomeItem;
+          apState.draftWaypoints = Array.isArray(data.waypoints) ? data.waypoints : [];
+          apRenderMissionTable();
+          apUpdateMapObjects();
+          _apFitMissionBounds(apState.draftWaypoints, apState.draftHomeItem);
+          showToast(`📥 Đã đọc ${apState.draftWaypoints.length} mục Mission từ FC!`, 'success');
+        } catch (e) {
+          showToast(`Lỗi đọc Mission từ FC: ${e.message}`, 'error');
         }
       });
 
       bind('btnApUploadMission', async () => {
+        if (!_apCheckObserverGuard()) return;
         if (!apState.draftWaypoints.length) {
           showToast('Chưa có Waypoint nào để nạp lên FC!', 'error');
           return;
         }
         const autoRtl = Boolean(document.getElementById('chkApMissionAutoRtl')?.checked);
+        const verifyReadback = Boolean(document.getElementById('chkApMissionVerify')?.checked);
         const res = await apApiPost(
           '/api/ardupilot/mission/upload',
-          { waypoints: apState.draftWaypoints, auto_rtl: autoRtl },
+          { home: apState.draftHomeItem, waypoints: apState.draftWaypoints, auto_rtl: autoRtl, verify_readback: verifyReadback },
           'nạp Mission lên FC'
         );
-        if (res) showToast(`Đã nạp ${apState.draftWaypoints.length} Waypoint lên FC thành công!`, 'success');
+        if (res) {
+          showToast(res.verified ? '✅ Đã nạp & đọc lại kiểm chứng Mission thành công!' : `Đã nạp ${res.count} mục Mission lên FC!`, 'success');
+        }
       });
       bind('btnApStartAutoMission', async () => {
+        if (!_apCheckObserverGuard()) return;
         if (apState.draftWaypoints.length > 0) {
           const uploadedWps = Array.isArray(apState.mission_waypoints) ? apState.mission_waypoints : [];
           const needUpload = uploadedWps.length !== apState.draftWaypoints.length
             || apState.draftWaypoints.some((wp, idx) => {
               const up = uploadedWps[idx];
-              return !up || Math.abs(up.lat - wp.lat) > 1e-6 || Math.abs(up.lon - wp.lon) > 1e-6 || Math.abs((up.alt || 15) - (wp.alt || 15)) > 0.1;
+              return !up || Math.abs(up.lat - wp.lat) > 1e-6 || Math.abs(up.lon - wp.lon) > 1e-6 || Math.abs((up.alt ?? 15) - (wp.alt ?? 15)) > 0.1 || Number(up.cmd || 16) !== Number(wp.cmd || 16);
             });
           if (needUpload) {
             const autoRtl = Boolean(document.getElementById('chkApMissionAutoRtl')?.checked);
+            const verifyReadback = Boolean(document.getElementById('chkApMissionVerify')?.checked);
             const upRes = await apApiPost(
               '/api/ardupilot/mission/upload',
-              { waypoints: apState.draftWaypoints, auto_rtl: autoRtl },
+              { home: apState.draftHomeItem, waypoints: apState.draftWaypoints, auto_rtl: autoRtl, verify_readback: verifyReadback },
               'tự động nạp Mission trước khi chạy AUTO'
             );
             if (!upRes) return;
           }
         } else if (apState.is_mock && (!Array.isArray(apState.mission_waypoints) || !apState.mission_waypoints.length)) {
-          showToast('Chưa có Waypoint nào — hãy chọn "Thêm Waypoint" và chấm điểm trên bản đồ trước!', 'error');
+          showToast('Chưa có Waypoint nào — hãy chấm điểm hoặc chọn Mission 1/2 trước!', 'error');
           return;
         }
         const res = await apApiPost('/api/ardupilot/mode', { mode: 'AUTO' }, 'kích hoạt chế độ AUTO');
@@ -1069,6 +1756,7 @@
         }
       });
       bind('btnApClearMission', async () => {
+        if (!_apCheckObserverGuard()) return;
         apState.draftWaypoints = [];
         apRenderMissionTable();
         apUpdateMapObjects();
@@ -1078,32 +1766,18 @@
       });
 
       bind('btnApRtl', async () => {
+        if (!_apCheckObserverGuard()) return;
         const res = await apApiPost('/api/ardupilot/mode', { mode: 'RTL' }, 'chuyển chế độ RTL về Home');
         if (res) showToast('Đã gửi lệnh RTL (Return To Launch)!', 'success');
       });
       bind('btnApLand', async () => {
+        if (!_apCheckObserverGuard()) return;
         const res = await apApiPost('/api/ardupilot/mode', { mode: 'LAND' }, 'hạ cánh khẩn cấp LAND');
         if (res) showToast('Đã gửi lệnh LAND (Hạ cánh tại chỗ)!', 'success');
       });
-      bind('btnApArm', async () => {
-        const safetyOk = Boolean(document.getElementById('chkApSafetyUnlock')?.checked);
-        if (!safetyOk) {
-          showToast('Hãy tích chọn ô xác nhận an toàn trước khi ARM động cơ!', 'error');
-          return;
-        }
-        const res = await apApiPost('/api/ardupilot/arm', { arm: true, force: false, confirm: true }, 'ARM động cơ UAV');
-        if (res) showToast('Đã gửi lệnh ARM động cơ!', 'success');
-      });
-      bind('btnApDisarm', async () => {
-        const res = await apApiPost('/api/ardupilot/arm', { arm: false, force: false, confirm: true }, 'DISARM động cơ UAV');
-        if (res) showToast('Đã gửi lệnh DISARM động cơ.', 'info');
-      });
+      bind('btnApOpenArmSlider', () => _apOpenArmSlideModal());
       bind('btnApTakeoff', async () => {
-        const safetyOk = Boolean(document.getElementById('chkApSafetyUnlock')?.checked);
-        if (!safetyOk) {
-          showToast('Hãy tích chọn ô xác nhận an toàn trước khi Takeoff!', 'error');
-          return;
-        }
+        if (!_apCheckObserverGuard()) return;
         const alt = Math.max(1, Math.min(120, Number(document.getElementById('apTakeoffAltInput')?.value || 10)));
         const res = await apApiPost('/api/ardupilot/takeoff', { altitude_m: alt, confirm: true }, `cất cánh Takeoff ${alt}m`);
         if (res) showToast(`Đã gửi lệnh Takeoff lên ${alt}m (GUIDED)!`, 'success');
@@ -1111,6 +1785,7 @@
 
       document.querySelectorAll('.ap-mode-btn').forEach(btn => {
         btn.addEventListener('click', async () => {
+          if (!_apCheckObserverGuard()) return;
           const mode = btn.getAttribute('data-ap-mode');
           if (!mode) return;
           const res = await apApiPost('/api/ardupilot/mode', { mode }, `chuyển Flight Mode -> ${mode}`);
@@ -1118,7 +1793,6 @@
         });
       });
 
-      // Start background telemetry listener once authenticated
       setTimeout(() => {
         if (appState.user && appState.user.authenticated) {
           apStartTelemetryStream();
@@ -1131,4 +1805,3 @@
     } else {
       apInitController();
     }
-  

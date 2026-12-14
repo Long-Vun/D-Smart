@@ -492,6 +492,204 @@ class TestArduPilotIntegration(unittest.TestCase):
                 self.assertAlmostEqual(tel_resp["battery_v"], 16.4, places=1)
                 self.assertAlmostEqual(tel_resp["alt_rel_m"], 4.2, places=1)
 
+    def test_uav_gcs_mission_wpl_and_verification_helpers(self):
+        from uav_gcs_mission import (
+            MAV_CMD_NAV_LAND,
+            MAV_CMD_NAV_SPLINE_WAYPOINT,
+            MAV_CMD_NAV_TAKEOFF,
+            MAV_CMD_NAV_WAYPOINT,
+            format_qgc_waypoints_text,
+            make_home_item,
+            make_waypoint_item,
+            parse_qgc_waypoints_text,
+            prepare_mission_upload,
+            select_takeoff_item,
+            verify_uploaded_mission,
+        )
+
+        home = make_home_item(20.9834973, 105.7977673, 14.5)
+        items = [
+            make_waypoint_item(20.9835, 105.7978, 15.0, 1, MAV_CMD_NAV_WAYPOINT),
+            make_waypoint_item(20.9836, 105.7979, 18.0, 2, MAV_CMD_NAV_SPLINE_WAYPOINT),
+            make_waypoint_item(20.9837, 105.7980, 0.0, 3, MAV_CMD_NAV_LAND),
+        ]
+        promoted = select_takeoff_item(items, 1)
+        self.assertEqual(promoted[0]["cmd"], MAV_CMD_NAV_TAKEOFF)
+        self.assertAlmostEqual(promoted[0]["lat"], 20.9836, places=4)
+        self.assertEqual([it["seq"] for it in promoted], [1, 2, 3])
+
+        wpl = format_qgc_waypoints_text(home, promoted)
+        parsed_home, parsed_items = parse_qgc_waypoints_text(wpl)
+        self.assertAlmostEqual(parsed_home["lat"], 20.9834973, places=6)
+        self.assertEqual(len(parsed_items), 3)
+        self.assertEqual(parsed_items[0]["cmd"], MAV_CMD_NAV_TAKEOFF)
+
+        prepared = prepare_mission_upload(parsed_home, parsed_items, require_takeoff=True)
+        self.assertEqual(len(prepared), 4)
+        # Equivalent frame 3 vs 6 passes readback verification
+        actual = [dict(x) for x in prepared]
+        actual[1]["frame"] = 6
+        verify_uploaded_mission(prepared, actual)
+
+        # Coordinate shift > 0.5m raises ValueError
+        bad = [dict(x) for x in actual]
+        bad[2]["lat"] = bad[2]["lat"] + 0.001
+        with self.assertRaises(ValueError):
+            verify_uploaded_mission(prepared, bad)
+
+    def test_uav_gcs_observer_slots_land_at_and_verified_readback(self):
+        from fastapi.testclient import TestClient
+
+        with TestClient(self.app) as client:
+            v_tok = client.post("/api/auth/login", json={"username": "operator1", "password": "viewer123"}).json()["token"]
+            a_tok = client.post("/api/auth/login", json={"username": "admin_nitro", "password": "admin123"}).json()["token"]
+            v_hdr = {"X-Session-Token": v_tok}
+            a_hdr = {"X-Session-Token": a_tok}
+
+            # 1. Mission slots list & load bundled mission_1 / mission_2
+            slots_resp = client.get("/api/ardupilot/mission/slots", headers=v_hdr)
+            self.assertEqual(slots_resp.status_code, 200)
+            slots = slots_resp.json()["slots"]
+            self.assertEqual(len(slots), 2)
+            self.assertTrue(all(s["exists"] and s["valid"] for s in slots))
+
+            s1 = client.get("/api/ardupilot/mission/slots/1", headers=v_hdr).json()
+            self.assertGreaterEqual(len(s1["waypoints"]), 20)
+
+            # Viewer cannot overwrite slots or toggle observer-only
+            self.assertEqual(
+                client.post("/api/ardupilot/observer", headers=v_hdr, json={"observer_only": True}).status_code,
+                403,
+            )
+            self.assertEqual(
+                client.post("/api/ardupilot/mission/slots/2", headers=v_hdr, json={"wpl_text": s1["wpl_text"]}).status_code,
+                403,
+            )
+
+            # 2. Connect MOCK, test vehicle profile, parse/export WPL
+            client.post("/api/ardupilot/connect", headers=a_hdr, json={"port": "MOCK://SITL-DEMO", "baud": 57600})
+            v_up = client.post(
+                "/api/ardupilot/vehicle",
+                headers=a_hdr,
+                json={"vehicle_name": "K230-PATROL", "vehicle_type": "VTOL"},
+            )
+            self.assertEqual(v_up.status_code, 200)
+            self.assertEqual(v_up.json()["state"]["vehicle_type"], "VTOL")
+
+            # 3. Observer-only locks flight & mission control with 403
+            obs_on = client.post("/api/ardupilot/observer", headers=a_hdr, json={"observer_only": True})
+            self.assertEqual(obs_on.status_code, 200)
+            self.assertTrue(obs_on.json()["observer_only"])
+
+            for blocked_url, payload in [
+                ("/api/ardupilot/mode", {"mode": "RTL"}),
+                ("/api/ardupilot/arm", {"arm": True, "confirm": True}),
+                ("/api/ardupilot/takeoff", {"altitude_m": 10.0, "confirm": True}),
+                ("/api/ardupilot/goto", {"lat": 21.029, "lon": 105.854, "altitude_m": 15.0}),
+                ("/api/ardupilot/land_at", {"lat": 21.029, "lon": 105.854}),
+                ("/api/ardupilot/set_home", {"lat": 21.029, "lon": 105.854}),
+                ("/api/ardupilot/mission/upload", {"waypoints": [{"lat": 21.029, "lon": 105.854, "alt": 15.0}]}),
+                ("/api/ardupilot/mission/clear", {}),
+            ]:
+                self.assertEqual(
+                    client.post(blocked_url, headers=a_hdr, json=payload).status_code,
+                    403,
+                    f"Observer-only should block {blocked_url}",
+                )
+
+            # Disable observer-only and verify QGC mission upload + readback + download + land_at
+            client.post("/api/ardupilot/observer", headers=a_hdr, json={"observer_only": False})
+            qgc_up = client.post(
+                "/api/ardupilot/mission/upload",
+                headers=a_hdr,
+                json={
+                    "home": s1["home"],
+                    "waypoints": s1["waypoints"][:3],
+                    "auto_rtl": True,
+                    "verify_readback": True,
+                },
+            )
+            self.assertEqual(qgc_up.status_code, 200)
+            self.assertTrue(qgc_up.json()["verified"])
+
+            dl = client.get("/api/ardupilot/mission/download", headers=a_hdr)
+            self.assertEqual(dl.status_code, 200)
+            self.assertIn("QGC WPL 110", dl.json()["wpl_text"])
+
+            land_res = client.post("/api/ardupilot/land_at", headers=a_hdr, json={"lat": 20.9835, "lon": 105.7977})
+            self.assertEqual(land_res.status_code, 200)
+            self.assertEqual(land_res.json()["state"]["flight_mode"], "LAND")
+
+        # 4. Stubbed real-FC QGC Upload WITH Readback Verification
+        from pymavlink import mavutil
+        svc = self.app.state.ardupilot
+        svc.disconnect(silent=True)
+        with svc._state_lock:
+            svc._state["connected"] = True
+            svc._state["is_mock"] = False
+            svc._state["gps_fix_type"] = 3
+            svc._state["gps_ready"] = True
+
+        stored_on_fc = []
+
+        class _Msg:
+            def __init__(self, mtype, **kw):
+                self._t = mtype
+                for k, v in kw.items():
+                    setattr(self, k, v)
+
+            def get_type(self):
+                return self._t
+
+        class _QgcVerifyMav:
+            def mission_count_send(self, t_sys, t_comp, count, mtype=0):
+                stored_on_fc.clear()
+                def _drive_up():
+                    time.sleep(0.01)
+                    for idx in range(count):
+                        svc._handle_mavlink_message(_Msg("MISSION_REQUEST_INT", seq=idx))
+                        time.sleep(0.01)
+                    svc._handle_mavlink_message(_Msg("MISSION_ACK", type=0))
+                threading.Thread(target=_drive_up, daemon=True).start()
+
+            def mission_item_int_send(self, t_sys, t_comp, seq, frame, cmd, current, auto, p1, p2, p3, p4, x, y, z, mtype=0):
+                stored_on_fc.append(
+                    {"seq": seq, "frame": frame, "command": cmd, "current": current, "autocontinue": auto,
+                     "param1": p1, "param2": p2, "param3": p3, "param4": p4, "x": x, "y": y, "z": z}
+                )
+
+            def mission_request_list_send(self, t_sys, t_comp):
+                def _drive_cnt():
+                    time.sleep(0.01)
+                    svc._handle_mavlink_message(_Msg("MISSION_COUNT", count=len(stored_on_fc)))
+                threading.Thread(target=_drive_cnt, daemon=True).start()
+
+            def mission_request_int_send(self, t_sys, t_comp, seq):
+                def _drive_item():
+                    time.sleep(0.01)
+                    svc._handle_mavlink_message(_Msg("MISSION_ITEM_INT", **stored_on_fc[seq]))
+                threading.Thread(target=_drive_item, daemon=True).start()
+
+            def mission_ack_send(self, t_sys, t_comp, res):
+                pass
+
+            def mission_set_current_send(self, t_sys, t_comp, seq):
+                with svc._state_lock:
+                    svc._state["mission_current_seq"] = seq
+
+        svc._conn = SimpleNamespace(mav=_QgcVerifyMav())
+        res_v = svc.upload_mission(
+            [
+                {"cmd": int(mavutil.mavlink.MAV_CMD_NAV_TAKEOFF), "lat": 0.0, "lon": 0.0, "alt": 15.0},
+                {"cmd": int(mavutil.mavlink.MAV_CMD_NAV_WAYPOINT), "lat": 20.9835, "lon": 105.7977, "alt": 15.0},
+            ],
+            auto_rtl=True,
+            verify_readback=True,
+        )
+        self.assertTrue(res_v["verified"])
+        self.assertEqual(res_v["state"]["mission_current_seq"], 1)
+        svc._conn = None
+
 
 if __name__ == "__main__":
     unittest.main()

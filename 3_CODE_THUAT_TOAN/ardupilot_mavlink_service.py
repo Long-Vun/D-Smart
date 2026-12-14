@@ -14,6 +14,22 @@ import time
 from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
 
+from uav_gcs_mission import (
+    MAV_CMD_NAV_LAND,
+    MAV_CMD_NAV_RETURN_TO_LAUNCH,
+    MAV_CMD_NAV_SPLINE_WAYPOINT,
+    MAV_CMD_NAV_TAKEOFF,
+    MAV_CMD_NAV_WAYPOINT,
+    MAV_FRAME_GLOBAL,
+    MAV_FRAME_GLOBAL_RELATIVE_ALT,
+    MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
+    make_home_item,
+    mission_command_name,
+    normalize_mission_structure,
+    prepare_mission_upload,
+    verify_uploaded_mission,
+)
+
 os.environ.setdefault("MAVLINK20", "1")
 
 try:
@@ -228,6 +244,17 @@ class ArduPilotMavlinkService:
         self._pending_mission_items: List[Dict[str, Any]] = []
         self._mission_ack_result: Optional[int] = None
         self._mission_ack_event = threading.Event()
+        self._mission_dl_lock = threading.Lock()
+        self._mission_downloading: bool = False
+        self._mission_dl_expected_count: Optional[int] = None
+        self._mission_dl_count_event = threading.Event()
+        self._mission_dl_items: Dict[int, Dict[str, Any]] = {}
+        self._mission_dl_item_event = threading.Event()
+
+        # GCS operator preferences preserved across reconnects
+        self._observer_only: bool = False
+        self._vehicle_name: str = "D-SMART UAV-01"
+        self._vehicle_type: str = "Quadcopter"
 
         # Mock flight simulation internal state
         self._mock_target: Optional[Tuple[float, float, float]] = None
@@ -315,8 +342,60 @@ class ArduPilotMavlinkService:
             "last_mission_completed_ts": 0.0,
             "last_mission_trigger": "",
             "supported_modes": list(SUPPORTED_MODES),
+            "observer_only": False,
+            "rc_rssi": 255,
+            "vehicle_name": "D-SMART UAV-01",
+            "vehicle_type": "Quadcopter",
+            "mission_home_item": make_home_item(0.0, 0.0, 0.0),
+            "mission_status": "",
+            "mission_verified": False,
             "last_error": "",
         }
+
+    def _apply_persistent_prefs_locked(self) -> None:
+        self._state["observer_only"] = bool(self._observer_only)
+        self._state["vehicle_name"] = self._vehicle_name
+        self._state["vehicle_type"] = self._vehicle_type
+
+    def _ensure_control_allowed(self, action: str) -> None:
+        if self._observer_only:
+            msg = f"👁 CHỈ GIÁM SÁT (Observer-only): đã chặn lệnh {action}."
+            self._append_status(msg, severity=4)
+            raise PermissionError(msg)
+
+    def set_observer_only(self, enabled: bool) -> Dict[str, Any]:
+        flag = bool(enabled)
+        with self._state_lock:
+            self._observer_only = flag
+            self._state["observer_only"] = flag
+        if flag:
+            with self._mission_lock:
+                self._pending_mission_items = []
+                self._mission_uploading = False
+            self._append_status("👁 Đã bật chế độ CHỈ GIÁM SÁT: mọi lệnh điều khiển MAVLink tới FC đã bị khóa.", severity=4)
+        else:
+            self._append_status("🔓 Đã tắt chế độ Chỉ giám sát: cho phép gửi lệnh điều khiển tới FC.", severity=6)
+        return {"status": "ok", "observer_only": flag, "state": self.get_state()}
+
+    def set_vehicle_profile(
+        self,
+        vehicle_name: Optional[str] = None,
+        vehicle_type: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        allowed_types = ("Quadcopter", "Fixed-Wing", "VTOL")
+        with self._state_lock:
+            if vehicle_name is not None:
+                clean_name = str(vehicle_name).strip()[:40] or "D-SMART UAV-01"
+                self._vehicle_name = clean_name
+                self._state["vehicle_name"] = clean_name
+            if vehicle_type is not None:
+                vtype = str(vehicle_type).strip()
+                if vtype not in allowed_types:
+                    raise ValueError(f"Loại UAV không hợp lệ. Chọn: {', '.join(allowed_types)}")
+                self._vehicle_type = vtype
+                self._state["vehicle_type"] = vtype
+        self._append_status(f"Cập nhật phương tiện: {self._vehicle_name} ({self._vehicle_type}).", severity=6)
+        return {"status": "ok", "state": self.get_state()}
 
     def _append_status(self, text: str, severity: int = 6) -> None:
         entry = {
@@ -330,6 +409,7 @@ class ArduPilotMavlinkService:
     def _reset_state_disconnected(self, keep_error: str = "") -> None:
         with self._state_lock:
             self._state = self._build_initial_state()
+            self._apply_persistent_prefs_locked()
             self._state["last_error"] = keep_error
             self._mock_target = None
             self._mock_mission_idx = 0
@@ -339,6 +419,7 @@ class ArduPilotMavlinkService:
             self._last_gps_raw_ts = 0.0
             self._last_stream_req_ts = 0.0
             self._mission_uploading = False
+            self._mission_downloading = False
 
     def connect(self, port: str, baud: int = 57600, display_port: Optional[str] = None) -> Dict[str, Any]:
         port_clean = str(port or "").strip()
@@ -420,6 +501,7 @@ class ArduPilotMavlinkService:
         with self._state_lock:
             self._conn = conn
             self._state = self._build_initial_state()
+            self._apply_persistent_prefs_locked()
             self._state["connected"] = True
             self._state["is_mock"] = False
             self._state["port"] = shown_port
@@ -439,11 +521,17 @@ class ArduPilotMavlinkService:
         self._last_global_pos_ts = 0.0
         self._last_gps_raw_ts = 0.0
         self._last_stream_req_ts = now_mono
-        self._request_telemetry_streams(conn)
-        self._append_status(
-            f"Đã kết nối ArduPilot trên {shown_port} @ {baud_int} baud (sys={self._state['target_system']}).",
-            severity=6,
-        )
+        if not self._observer_only:
+            self._request_telemetry_streams(conn)
+            self._append_status(
+                f"Đã kết nối ArduPilot trên {shown_port} @ {baud_int} baud (sys={self._state['target_system']}).",
+                severity=6,
+            )
+        else:
+            self._append_status(
+                f"👁 Đã kết nối {shown_port} ở chế độ CHỈ GIÁM SÁT (receive-only, không gửi lệnh).",
+                severity=4,
+            )
 
         self._stop_event.clear()
         self._worker_thread = threading.Thread(
@@ -458,6 +546,7 @@ class ArduPilotMavlinkService:
         with self._state_lock:
             self._conn = None
             self._state = self._build_initial_state()
+            self._apply_persistent_prefs_locked()
             self._state["connected"] = True
             self._state["is_mock"] = True
             self._state["port"] = port_label
@@ -792,10 +881,54 @@ class ArduPilotMavlinkService:
                 self._mission_ack_event.set()
             return
 
+        if mtype == "RC_CHANNELS":
+            rssi_val = int(getattr(msg, "rssi", 255))
+            with self._state_lock:
+                self._state["rc_rssi"] = rssi_val
+            return
+
+        if mtype == "MISSION_COUNT":
+            cnt = int(getattr(msg, "count", 0))
+            with self._mission_dl_lock:
+                if self._mission_downloading:
+                    self._mission_dl_expected_count = cnt
+                    self._mission_dl_count_event.set()
+            return
+
+        if mtype in ("MISSION_ITEM", "MISSION_ITEM_INT"):
+            rseq = int(getattr(msg, "seq", -1))
+            is_int_item = mtype == "MISSION_ITEM_INT"
+            lat_raw = _safe_float(getattr(msg, "x", 0.0))
+            lon_raw = _safe_float(getattr(msg, "y", 0.0))
+            item_dict = {
+                "seq": rseq,
+                "current": int(getattr(msg, "current", 0)),
+                "frame": int(getattr(msg, "frame", MAV_FRAME_GLOBAL_RELATIVE_ALT)),
+                "cmd": int(getattr(msg, "command", MAV_CMD_NAV_WAYPOINT)),
+                "p1": _safe_float(getattr(msg, "param1", 0.0)),
+                "p2": _safe_float(getattr(msg, "param2", 0.0)),
+                "p3": _safe_float(getattr(msg, "param3", 0.0)),
+                "p4": _safe_float(getattr(msg, "param4", 0.0)),
+                "lat": (lat_raw / 1e7 if is_int_item else lat_raw),
+                "lon": (lon_raw / 1e7 if is_int_item else lon_raw),
+                "alt": _safe_float(getattr(msg, "z", 0.0)),
+                "autocontinue": int(getattr(msg, "autocontinue", 1)),
+            }
+            with self._mission_dl_lock:
+                if self._mission_downloading and rseq >= 0:
+                    self._mission_dl_items[rseq] = item_dict
+                    self._mission_dl_item_event.set()
+            return
+
         if mtype == "MISSION_CURRENT":
             seq = int(getattr(msg, "seq", 0))
+            changed = False
             with self._state_lock:
+                if int(self._state.get("mission_current_seq", -1)) != seq:
+                    changed = True
                 self._state["mission_current_seq"] = seq
+            if changed:
+                self._append_status(f"[FC] MISSION_CURRENT seq={seq}", severity=6)
             return
 
         if mtype == "MISSION_ITEM_REACHED":
@@ -817,6 +950,7 @@ class ArduPilotMavlinkService:
                     self._state["last_mission_completed_ts"] = time.time()
                     self._state["last_mission_trigger"] = "ARDUPILOT_MISSION_COMPLETE"
                     emit_complete = True
+            self._append_status(f"[FC] MISSION_ITEM_REACHED seq={seq}", severity=6)
             if emit_complete:
                 self._append_status("[FC] Đã hoàn thành toàn bộ Waypoint vòng bay — Tổng hợp báo cáo về Web.", severity=6)
                 self._emit_lap_complete("ARDUPILOT_MISSION_COMPLETE")
@@ -885,17 +1019,18 @@ class ArduPilotMavlinkService:
                 break
             try:
                 now_mono = time.monotonic()
-                if now_mono - self._last_gcs_hb_ts >= 1.0:
-                    self._last_gcs_hb_ts = now_mono
-                    self._send_gcs_heartbeat(conn)
-                if (
-                    self._connected_mono_ts > 0
-                    and (now_mono - self._connected_mono_ts) >= 6.0
-                    and self._last_gps_raw_ts == 0.0
-                    and (now_mono - self._last_stream_req_ts) >= 6.0
-                ):
-                    self._last_stream_req_ts = now_mono
-                    self._request_telemetry_streams(conn)
+                if not self._observer_only:
+                    if now_mono - self._last_gcs_hb_ts >= 1.0:
+                        self._last_gcs_hb_ts = now_mono
+                        self._send_gcs_heartbeat(conn)
+                    if (
+                        self._connected_mono_ts > 0
+                        and (now_mono - self._connected_mono_ts) >= 6.0
+                        and self._last_gps_raw_ts == 0.0
+                        and (now_mono - self._last_stream_req_ts) >= 6.0
+                    ):
+                        self._last_stream_req_ts = now_mono
+                        self._request_telemetry_streams(conn)
                 msg = conn.recv_match(blocking=True, timeout=0.25)
                 if msg is not None:
                     self._handle_mavlink_message(msg)
@@ -942,6 +1077,17 @@ class ArduPilotMavlinkService:
                 if armed:
                     thr = 52
                     if mode == "LAND":
+                        if self._mock_target is not None:
+                            tlat, tlon, _ = self._mock_target
+                            dist_land = _haversine_m(lat, lon, tlat, tlon)
+                            if dist_land > 1.2:
+                                brg = _bearing_deg(lat, lon, tlat, tlon)
+                                hdg = brg
+                                spd = min(4.5, max(1.0, dist_land * 0.7))
+                                vn_ms = spd * math.cos(math.radians(brg))
+                                ve_ms = spd * math.sin(math.radians(brg))
+                                lat, lon = _move_lat_lon(lat, lon, vn_ms, ve_ms, dt)
+                                pitch = -5.0
                         target_alt = 0.0
                         climb = max(-1.8, -alt * 0.9)
                         alt = max(0.0, alt + climb * dt)
@@ -993,26 +1139,66 @@ class ArduPilotMavlinkService:
                                 self._append_status("[MOCK] Hoàn thành Mission -> giữ vị trí LOITER.", severity=6)
                         else:
                             wp = wps[self._mock_mission_idx]
-                            wlat, wlon, walt = float(wp["lat"]), float(wp["lon"]), float(wp["alt"])
-                            dist = _haversine_m(lat, lon, wlat, wlon)
-                            climb = max(-2.0, min(2.5, (walt - alt) * 0.9))
-                            alt = max(0.0, alt + climb * dt)
-                            if dist > 1.2:
-                                brg = _bearing_deg(lat, lon, wlat, wlon)
-                                hdg = brg
-                                spd = min(5.0, max(1.5, dist * 0.7))
-                                vn_ms = spd * math.cos(math.radians(brg))
-                                ve_ms = spd * math.sin(math.radians(brg))
-                                lat, lon = _move_lat_lon(lat, lon, vn_ms, ve_ms, dt)
-                                pitch = -6.0
-                            elif abs(walt - alt) < 0.8:
-                                self._append_status(
-                                    f"[MOCK] Đã đạt Waypoint #{self._mock_mission_idx + 1}.",
-                                    severity=6,
-                                )
-                                self._mock_mission_idx += 1
+                            wp_cmd = int(wp.get("cmd", MAV_CMD_NAV_WAYPOINT))
+                            wlat = float(wp.get("lat", 0.0))
+                            wlon = float(wp.get("lon", 0.0))
+                            walt = float(wp.get("alt", 15.0))
+                            if wp_cmd == MAV_CMD_NAV_RETURN_TO_LAUNCH:
+                                self._append_status(f"[MOCK] Đạt lệnh RTL (seq {self._mock_mission_idx + 1}).", severity=6)
+                                self._mock_mission_idx = len(wps)
                                 self._state["mission_reached_count"] = self._mock_mission_idx
                                 self._state["mission_current_seq"] = self._mock_mission_idx
+                                self._state["flight_mode"] = "RTL"
+                            elif wp_cmd == MAV_CMD_NAV_TAKEOFF:
+                                target_to_alt = max(2.0, walt if walt > 0 else 15.0)
+                                climb = max(-2.0, min(2.5, (target_to_alt - alt) * 0.9))
+                                alt = max(0.0, alt + climb * dt)
+                                if abs(target_to_alt - alt) < 0.8:
+                                    self._append_status(f"[MOCK] Đạt TAKEOFF độ cao {target_to_alt:.1f}m.", severity=6)
+                                    self._mock_mission_idx += 1
+                                    self._state["mission_reached_count"] = self._mock_mission_idx
+                                    self._state["mission_current_seq"] = self._mock_mission_idx
+                            elif wp_cmd == MAV_CMD_NAV_LAND:
+                                if abs(wlat) > 0.0001 or abs(wlon) > 0.0001:
+                                    dist = _haversine_m(lat, lon, wlat, wlon)
+                                    if dist > 1.2:
+                                        brg = _bearing_deg(lat, lon, wlat, wlon)
+                                        hdg = brg
+                                        spd = min(5.0, max(1.5, dist * 0.7))
+                                        vn_ms = spd * math.cos(math.radians(brg))
+                                        ve_ms = spd * math.sin(math.radians(brg))
+                                        lat, lon = _move_lat_lon(lat, lon, vn_ms, ve_ms, dt)
+                                    else:
+                                        self._mock_mission_idx += 1
+                                        self._state["mission_reached_count"] = self._mock_mission_idx
+                                        self._state["mission_current_seq"] = self._mock_mission_idx
+                                        self._mock_target = (wlat, wlon, 0.0)
+                                        self._state["flight_mode"] = "LAND"
+                                else:
+                                    self._mock_mission_idx += 1
+                                    self._state["mission_reached_count"] = self._mock_mission_idx
+                                    self._state["mission_current_seq"] = self._mock_mission_idx
+                                    self._state["flight_mode"] = "LAND"
+                            else:
+                                dist = _haversine_m(lat, lon, wlat, wlon)
+                                climb = max(-2.0, min(2.5, (walt - alt) * 0.9))
+                                alt = max(0.0, alt + climb * dt)
+                                if dist > 1.2:
+                                    brg = _bearing_deg(lat, lon, wlat, wlon)
+                                    hdg = brg
+                                    spd = min(5.0, max(1.5, dist * 0.7))
+                                    vn_ms = spd * math.cos(math.radians(brg))
+                                    ve_ms = spd * math.sin(math.radians(brg))
+                                    lat, lon = _move_lat_lon(lat, lon, vn_ms, ve_ms, dt)
+                                    pitch = -6.0
+                                elif abs(walt - alt) < 0.8:
+                                    self._append_status(
+                                        f"[MOCK] Đã đạt Waypoint #{self._mock_mission_idx + 1}.",
+                                        severity=6,
+                                    )
+                                    self._mock_mission_idx += 1
+                                    self._state["mission_reached_count"] = self._mock_mission_idx
+                                    self._state["mission_current_seq"] = self._mock_mission_idx
                     elif self._mock_target is not None:
                         tlat, tlon, talt = self._mock_target
                         dist = _haversine_m(lat, lon, tlat, tlon)
@@ -1094,6 +1280,7 @@ class ArduPilotMavlinkService:
         return None
 
     def set_mode(self, mode: str) -> Dict[str, Any]:
+        self._ensure_control_allowed(f"SET_MODE {mode}")
         mode_u = str(mode or "").strip().upper()
         if mode_u not in SUPPORTED_MODES:
             raise ValueError(f"Chế độ bay '{mode}' không nằm trong danh sách hỗ trợ: {', '.join(SUPPORTED_MODES)}")
@@ -1153,6 +1340,7 @@ class ArduPilotMavlinkService:
         return {"status": "ok", "mode": mode_u, "ack": ack or "SENT", "state": self.get_state()}
 
     def arm_disarm(self, arm: bool, force: bool = False, confirm: bool = False) -> Dict[str, Any]:
+        self._ensure_control_allowed("ARM" if arm else "DISARM")
         if arm and not confirm:
             raise ValueError("Yêu cầu xác nhận an toàn (confirm=True) trước khi ARM động cơ.")
         is_mock, _ = self._require_connected()
@@ -1180,6 +1368,7 @@ class ArduPilotMavlinkService:
         return {"status": "ok", "armed": bool(arm), "ack": ack or "SENT", "state": self.get_state()}
 
     def takeoff(self, altitude_m: float = 10.0, confirm: bool = False) -> Dict[str, Any]:
+        self._ensure_control_allowed("TAKEOFF")
         if not confirm:
             raise ValueError("Yêu cầu xác nhận an toàn (confirm=True) trước khi cất cánh Takeoff.")
         alt = _safe_float(altitude_m, 10.0)
@@ -1214,6 +1403,7 @@ class ArduPilotMavlinkService:
         return {"status": "ok", "altitude_m": alt, "ack": ack or "SENT", "state": self.get_state()}
 
     def goto(self, lat: float, lon: float, altitude_m: float = 15.0) -> Dict[str, Any]:
+        self._ensure_control_allowed("GUIDED_GOTO")
         lat_f = _safe_float(lat, 999.0)
         lon_f = _safe_float(lon, 999.0)
         alt_f = _safe_float(altitude_m, 15.0)
@@ -1259,114 +1449,369 @@ class ArduPilotMavlinkService:
         self._append_status(f"Gửi GUIDED Go-To ({lat_f:.6f}, {lon_f:.6f}) @ {alt_f:.1f}m.", severity=6)
         return {"status": "ok", "lat": lat_f, "lon": lon_f, "altitude_m": alt_f, "state": self.get_state()}
 
-    def upload_mission(self, waypoints: List[Dict[str, Any]], auto_rtl: bool = True) -> Dict[str, Any]:
-        if not waypoints or len(waypoints) > 50:
-            raise ValueError("Mission phải có từ 1 đến 50 điểm Waypoint.")
-        cleaned: List[Dict[str, float]] = []
-        for idx, wp in enumerate(waypoints):
-            wlat = _safe_float(wp.get("lat"), 999.0)
-            wlon = _safe_float(wp.get("lon"), 999.0)
-            walt = _safe_float(wp.get("alt", 15.0), 15.0)
-            if not (-90.0 <= wlat <= 90.0 and -180.0 <= wlon <= 180.0):
-                raise ValueError(f"Waypoint #{idx + 1} có tọa độ không hợp lệ.")
-            if walt < 1.0 or walt > 120.0:
-                raise ValueError(f"Độ cao Waypoint #{idx + 1} phải trong khoảng 1.0m - 120.0m.")
-            cleaned.append({"lat": round(wlat, 7), "lon": round(wlon, 7), "alt": round(walt, 1)})
+    def land_at(self, lat: float, lon: float) -> Dict[str, Any]:
+        """Land at specific GPS coordinates (ported from UAV_GCS)."""
+        self._ensure_control_allowed("LAND_AT")
+        lat_f = _safe_float(lat, 999.0)
+        lon_f = _safe_float(lon, 999.0)
+        if not (-90.0 <= lat_f <= 90.0 and -180.0 <= lon_f <= 180.0):
+            raise ValueError("Tọa độ GPS hạ cánh không hợp lệ.")
+        if abs(lat_f) < 0.0001 and abs(lon_f) < 0.0001:
+            raise ValueError("Tọa độ hạ cánh không thể là (0, 0).")
 
+        is_mock, _ = self._require_connected()
+        if is_mock:
+            with self._state_lock:
+                self._state["flight_mode"] = "LAND"
+                self._mock_target = (lat_f, lon_f, 0.0)
+            self._append_status(f"[MOCK] Hạ cánh tại ({lat_f:.6f}, {lon_f:.6f}).", severity=5)
+            return {"status": "ok", "lat": lat_f, "lon": lon_f, "ack": "ACCEPTED", "state": self.get_state()}
+
+        ack = self._send_command_long_with_ack(
+            mavutil.mavlink.MAV_CMD_NAV_LAND,
+            0.0, 0.0, 0.0, 0.0,
+            float(lat_f),
+            float(lon_f),
+            0.0,
+        )
+        if ack in ("DENIED", "FAILED", "TEMPORARILY_REJECTED"):
+            raise RuntimeError(f"FC từ chối lệnh hạ cánh LAND_AT: {ack}.")
+        self._append_status(f"🛬 Đang hạ cánh tại ({lat_f:.6f}, {lon_f:.6f}) ({ack or 'SENT'}).", severity=5)
+        return {"status": "ok", "lat": lat_f, "lon": lon_f, "ack": ack or "SENT", "state": self.get_state()}
+
+    def set_mission_current(self, sequence: int) -> Dict[str, Any]:
+        """Set active mission sequence index on FC."""
+        self._ensure_control_allowed(f"MISSION_SET_CURRENT {sequence}")
+        seq_i = max(0, int(sequence))
         is_mock, conn = self._require_connected()
         if is_mock:
             with self._state_lock:
+                self._mock_mission_idx = max(0, seq_i - 1)
+                self._state["mission_current_seq"] = seq_i
+            return {"status": "ok", "seq": seq_i, "state": self.get_state()}
+        if conn is None or mavutil is None:
+            raise RuntimeError("Mất kết nối MAVLink.")
+        with self._tx_lock:
+            t_sys = int(self._state.get("target_system", 1))
+            t_comp = int(self._state.get("target_component", 1))
+            conn.mav.mission_set_current_send(t_sys, t_comp, seq_i)
+        with self._state_lock:
+            self._state["mission_current_seq"] = seq_i
+        return {"status": "ok", "seq": seq_i, "state": self.get_state()}
+
+    def download_mission(self, internal: bool = False) -> List[Dict[str, Any]]:
+        """Download current mission items (seq 0 HOME + items) from FC or Mock."""
+        is_mock, conn = self._require_connected()
+        if is_mock:
+            with self._state_lock:
+                home = dict(self._state.get("mission_home_item") or make_home_item(
+                    float(self._state.get("home_lat", 0.0)),
+                    float(self._state.get("home_lon", 0.0)),
+                    float(self._state.get("home_alt_m", 0.0)),
+                ))
+                wps = normalize_mission_structure(list(self._state.get("mission_waypoints", [])))
+            home["seq"] = 0
+            return [home] + wps
+
+        if conn is None or mavutil is None:
+            raise RuntimeError("Mất kết nối MAVLink.")
+
+        with self._mission_dl_lock:
+            self._mission_downloading = True
+            self._mission_dl_expected_count = None
+            self._mission_dl_items = {}
+            self._mission_dl_count_event.clear()
+            self._mission_dl_item_event.clear()
+
+        try:
+            t_sys = int(self._state.get("target_system", 1))
+            t_comp = int(self._state.get("target_component", 1))
+            expected_count = None
+            for _attempt in range(3):
+                self._mission_dl_count_event.clear()
+                with self._tx_lock:
+                    conn.mav.mission_request_list_send(t_sys, t_comp)
+                if self._mission_dl_count_event.wait(timeout=2.0):
+                    with self._mission_dl_lock:
+                        expected_count = self._mission_dl_expected_count
+                    if expected_count is not None:
+                        break
+            if expected_count is None:
+                raise TimeoutError("Không đọc được MISSION_COUNT từ FC.")
+
+            for req_seq in range(int(expected_count)):
+                for _attempt in range(5):
+                    with self._mission_dl_lock:
+                        if req_seq in self._mission_dl_items:
+                            break
+                        self._mission_dl_item_event.clear()
+                    with self._tx_lock:
+                        conn.mav.mission_request_int_send(t_sys, t_comp, req_seq)
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        with self._mission_dl_lock:
+                            if req_seq in self._mission_dl_items:
+                                break
+                        remain = max(0.05, min(0.5, deadline - time.monotonic()))
+                        self._mission_dl_item_event.wait(timeout=remain)
+                    with self._mission_dl_lock:
+                        if req_seq in self._mission_dl_items:
+                            break
+                with self._mission_dl_lock:
+                    if req_seq not in self._mission_dl_items:
+                        raise TimeoutError(
+                            f"Không đọc lại được mission item {req_seq} sau 5 lần thử."
+                        )
+
+            with self._tx_lock:
+                conn.mav.mission_ack_send(t_sys, t_comp, mavutil.mavlink.MAV_MISSION_ACCEPTED)
+
+            with self._mission_dl_lock:
+                result = [dict(self._mission_dl_items[i]) for i in range(int(expected_count))]
+            if not internal and result:
+                with self._state_lock:
+                    self._state["mission_home_item"] = dict(result[0])
+                    if len(result) > 1:
+                        self._state["mission_waypoints"] = [dict(item) for item in result[1:]]
+                    self._state["mission_status"] = f"📥 Đã đọc {max(0, len(result) - 1)} mục Mission từ FC."
+                self._append_status(f"📥 Đã tải {len(result)} mục Mission từ FC.", severity=6)
+            return result
+        finally:
+            with self._mission_dl_lock:
+                self._mission_downloading = False
+
+    def upload_mission(
+        self,
+        waypoints: List[Dict[str, Any]],
+        auto_rtl: bool = True,
+        home_item: Optional[Dict[str, Any]] = None,
+        verify_readback: bool = False,
+    ) -> Dict[str, Any]:
+        self._ensure_control_allowed("MISSION_UPLOAD")
+        if not waypoints or len(waypoints) > 100:
+            raise ValueError("Mission phải có từ 1 đến 100 điểm Waypoint.")
+
+        has_explicit_qgc = any(
+            isinstance(wp, dict) and (wp.get("cmd") is not None or wp.get("command") is not None)
+            for wp in waypoints
+        )
+
+        if not has_explicit_qgc:
+            if len(waypoints) > 50:
+                raise ValueError("Mission phải có từ 1 đến 50 điểm Waypoint.")
+            cleaned: List[Dict[str, Any]] = []
+            for idx, wp in enumerate(waypoints):
+                wlat = _safe_float(wp.get("lat"), 999.0)
+                wlon = _safe_float(wp.get("lon"), 999.0)
+                walt = _safe_float(wp.get("alt", 15.0), 15.0)
+                if not (-90.0 <= wlat <= 90.0 and -180.0 <= wlon <= 180.0):
+                    raise ValueError(f"Waypoint #{idx + 1} có tọa độ không hợp lệ.")
+                if walt < 1.0 or walt > 120.0:
+                    raise ValueError(f"Độ cao Waypoint #{idx + 1} phải trong khoảng 1.0m - 120.0m.")
+                cleaned.append({"lat": round(wlat, 7), "lon": round(wlon, 7), "alt": round(walt, 1)})
+        else:
+            norm_wps = normalize_mission_structure(waypoints)
+            if not norm_wps:
+                raise ValueError("Mission chưa có lệnh bay hợp lệ.")
+            for idx, wp in enumerate(norm_wps):
+                cmd_i = int(wp["cmd"])
+                wlat = _safe_float(wp.get("lat"), 999.0)
+                wlon = _safe_float(wp.get("lon"), 999.0)
+                walt = _safe_float(wp.get("alt", 15.0), 15.0)
+                if not (-90.0 <= wlat <= 90.0 and -180.0 <= wlon <= 180.0):
+                    raise ValueError(f"Waypoint #{idx + 1} có tọa độ không hợp lệ.")
+                if walt < 0.0 or walt > 120.0:
+                    raise ValueError(f"Độ cao Waypoint #{idx + 1} phải trong khoảng 0.0m - 120.0m.")
+                if cmd_i in (MAV_CMD_NAV_WAYPOINT, MAV_CMD_NAV_SPLINE_WAYPOINT) and walt < 1.0:
+                    raise ValueError(f"Độ cao {mission_command_name(cmd_i)} #{idx + 1} tối thiểu 1.0m.")
+            if auto_rtl and int(norm_wps[-1]["cmd"]) not in (MAV_CMD_NAV_LAND, MAV_CMD_NAV_RETURN_TO_LAUNCH):
+                norm_wps.append(
+                    {
+                        "seq": len(norm_wps) + 1,
+                        "current": 0,
+                        "frame": MAV_FRAME_GLOBAL_RELATIVE_ALT,
+                        "cmd": MAV_CMD_NAV_RETURN_TO_LAUNCH,
+                        "p1": 0.0,
+                        "p2": 0.0,
+                        "p3": 0.0,
+                        "p4": 0.0,
+                        "lat": 0.0,
+                        "lon": 0.0,
+                        "alt": 0.0,
+                        "autocontinue": 1,
+                    }
+                )
+            for idx, wp in enumerate(norm_wps, start=1):
+                wp["seq"] = idx
+            cleaned = norm_wps
+
+        is_mock, conn = self._require_connected()
+        with self._state_lock:
+            fallback_lat = float(self._state.get("home_lat") or self._state.get("lat") or cleaned[0]["lat"])
+            fallback_lon = float(self._state.get("home_lon") or self._state.get("lon") or cleaned[0]["lon"])
+            fallback_alt = float(self._state.get("home_alt_m") or 0.0)
+        if isinstance(home_item, dict) and (abs(_safe_float(home_item.get("lat"), 0.0)) > 1e-6 or abs(_safe_float(home_item.get("lon"), 0.0)) > 1e-6):
+            resolved_home = make_home_item(
+                float(home_item["lat"]),
+                float(home_item["lon"]),
+                _safe_float(home_item.get("alt", fallback_alt), fallback_alt),
+            )
+        else:
+            resolved_home = make_home_item(fallback_lat, fallback_lon, fallback_alt)
+
+        if is_mock:
+            with self._state_lock:
+                self._state["mission_home_item"] = dict(resolved_home)
                 self._state["mission_waypoints"] = cleaned
                 self._mock_mission_idx = 0
                 self._mock_auto_rtl = bool(auto_rtl)
+                self._state["mission_verified"] = bool(verify_readback)
+                self._state["mission_status"] = (
+                    "✅ Nạp và đọc lại Mission thành công (MOCK)!"
+                    if verify_readback
+                    else f"Đã nạp {len(cleaned)} Waypoint lên MOCK SITL."
+                )
             self._append_status(
                 f"[MOCK] Đã nạp {len(cleaned)} Waypoint lên FC (Auto-RTL={'BẬT' if auto_rtl else 'TẮT'}).",
                 severity=6,
             )
-            return {"status": "ok", "count": len(cleaned), "auto_rtl": bool(auto_rtl), "state": self.get_state()}
-
-        with self._state_lock:
-            home_lat = float(self._state.get("home_lat") or self._state.get("lat") or cleaned[0]["lat"])
-            home_lon = float(self._state.get("home_lon") or self._state.get("lon") or cleaned[0]["lon"])
-            need_takeoff = float(self._state.get("alt_rel_m", 0.0)) < 1.5
-        frame = mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT
-        items: List[Dict[str, Any]] = [
-            {
-                "frame": frame,
-                "command": mavutil.mavlink.MAV_CMD_NAV_WAYPOINT,
-                "current": 0,
-                "autocontinue": 1,
-                "p1": 0.0,
-                "p2": 0.0,
-                "p3": 0.0,
-                "p4": 0.0,
-                "x": int(round(home_lat * 1e7)),
-                "y": int(round(home_lon * 1e7)),
-                "lat": home_lat,
-                "lon": home_lon,
-                "z": 0.0,
+            return {
+                "status": "ok",
+                "count": len(cleaned),
+                "auto_rtl": bool(auto_rtl),
+                "verified": bool(verify_readback),
+                "mission_status": self._state["mission_status"],
+                "state": self.get_state(),
             }
-        ]
-        if need_takeoff:
-            items.append(
-                {
-                    "frame": frame,
-                    "command": mavutil.mavlink.MAV_CMD_NAV_TAKEOFF,
-                    "current": 1,
-                    "autocontinue": 1,
-                    "p1": 0.0,
-                    "p2": 0.0,
-                    "p3": 0.0,
-                    "p4": 0.0,
-                    "x": 0,
-                    "y": 0,
-                    "lat": 0.0,
-                    "lon": 0.0,
-                    "z": float(cleaned[0]["alt"]),
-                }
-            )
-        for idx, wp in enumerate(cleaned):
-            items.append(
+
+        expected_qgc: List[Dict[str, Any]] = []
+        if not has_explicit_qgc:
+            with self._state_lock:
+                need_takeoff = float(self._state.get("alt_rel_m", 0.0)) < 1.5
+            frame = mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT
+            items: List[Dict[str, Any]] = [
                 {
                     "frame": frame,
                     "command": mavutil.mavlink.MAV_CMD_NAV_WAYPOINT,
-                    "current": 1 if (not need_takeoff and idx == 0) else 0,
-                    "autocontinue": 1,
-                    "p1": 1.0,
-                    "p2": 2.0,
-                    "p3": 0.0,
-                    "p4": 0.0,
-                    "x": int(round(wp["lat"] * 1e7)),
-                    "y": int(round(wp["lon"] * 1e7)),
-                    "lat": float(wp["lat"]),
-                    "lon": float(wp["lon"]),
-                    "z": float(wp["alt"]),
-                }
-            )
-        if auto_rtl:
-            items.append(
-                {
-                    "frame": frame,
-                    "command": mavutil.mavlink.MAV_CMD_NAV_RETURN_TO_LAUNCH,
                     "current": 0,
                     "autocontinue": 1,
                     "p1": 0.0,
                     "p2": 0.0,
                     "p3": 0.0,
                     "p4": 0.0,
-                    "x": 0,
-                    "y": 0,
-                    "lat": 0.0,
-                    "lon": 0.0,
+                    "x": int(round(resolved_home["lat"] * 1e7)),
+                    "y": int(round(resolved_home["lon"] * 1e7)),
+                    "lat": resolved_home["lat"],
+                    "lon": resolved_home["lon"],
                     "z": 0.0,
                 }
-            )
+            ]
+            if need_takeoff:
+                items.append(
+                    {
+                        "frame": frame,
+                        "command": mavutil.mavlink.MAV_CMD_NAV_TAKEOFF,
+                        "current": 1,
+                        "autocontinue": 1,
+                        "p1": 0.0,
+                        "p2": 0.0,
+                        "p3": 0.0,
+                        "p4": 0.0,
+                        "x": 0,
+                        "y": 0,
+                        "lat": 0.0,
+                        "lon": 0.0,
+                        "z": float(cleaned[0]["alt"]),
+                    }
+                )
+            for idx, wp in enumerate(cleaned):
+                items.append(
+                    {
+                        "frame": frame,
+                        "command": mavutil.mavlink.MAV_CMD_NAV_WAYPOINT,
+                        "current": 1 if (not need_takeoff and idx == 0) else 0,
+                        "autocontinue": 1,
+                        "p1": 1.0,
+                        "p2": 2.0,
+                        "p3": 0.0,
+                        "p4": 0.0,
+                        "x": int(round(wp["lat"] * 1e7)),
+                        "y": int(round(wp["lon"] * 1e7)),
+                        "lat": float(wp["lat"]),
+                        "lon": float(wp["lon"]),
+                        "z": float(wp["alt"]),
+                    }
+                )
+            if auto_rtl:
+                items.append(
+                    {
+                        "frame": frame,
+                        "command": mavutil.mavlink.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+                        "current": 0,
+                        "autocontinue": 1,
+                        "p1": 0.0,
+                        "p2": 0.0,
+                        "p3": 0.0,
+                        "p4": 0.0,
+                        "x": 0,
+                        "y": 0,
+                        "lat": 0.0,
+                        "lon": 0.0,
+                        "z": 0.0,
+                    }
+                )
+            expected_qgc = [
+                {
+                    "seq": idx,
+                    "current": it["current"],
+                    "frame": it["frame"],
+                    "cmd": it["command"],
+                    "p1": it["p1"],
+                    "p2": it["p2"],
+                    "p3": it["p3"],
+                    "p4": it["p4"],
+                    "lat": it["lat"],
+                    "lon": it["lon"],
+                    "alt": it["z"],
+                    "autocontinue": it["autocontinue"],
+                }
+                for idx, it in enumerate(items)
+            ]
+        else:
+            expected_qgc = prepare_mission_upload(resolved_home, cleaned, require_takeoff=False)
+            items = []
+            for seq_i, qitem in enumerate(expected_qgc):
+                wframe = (
+                    mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT
+                    if seq_i > 0 and int(qitem["frame"]) == MAV_FRAME_GLOBAL_RELATIVE_ALT
+                    else int(qitem["frame"])
+                )
+                items.append(
+                    {
+                        "frame": wframe,
+                        "command": int(qitem["cmd"]),
+                        "current": int(qitem["current"]),
+                        "autocontinue": int(qitem["autocontinue"]),
+                        "p1": float(qitem["p1"]),
+                        "p2": float(qitem["p2"]),
+                        "p3": float(qitem["p3"]),
+                        "p4": float(qitem["p4"]),
+                        "x": int(round(float(qitem["lat"]) * 1e7)),
+                        "y": int(round(float(qitem["lon"]) * 1e7)),
+                        "lat": float(qitem["lat"]),
+                        "lon": float(qitem["lon"]),
+                        "z": float(qitem["alt"]),
+                    }
+                )
 
         with self._mission_lock:
             self._pending_mission_items = items
             self._mission_ack_result = None
             self._mission_ack_event.clear()
             self._mission_uploading = True
+        with self._state_lock:
+            self._state["mission_verified"] = False
+            self._state["mission_status"] = f"Đang nạp {len(items)} mục Mission lên FC..."
 
         try:
             with self._tx_lock:
@@ -1374,7 +1819,8 @@ class ArduPilotMavlinkService:
                 t_comp = int(self._state.get("target_component", 1))
                 conn.mav.mission_count_send(t_sys, t_comp, len(items), mavutil.mavlink.MAV_MISSION_TYPE_MISSION)
 
-            if not self._mission_ack_event.wait(timeout=8.0):
+            ack_timeout = max(10.0, len(items) * 0.6)
+            if not self._mission_ack_event.wait(timeout=ack_timeout):
                 raise RuntimeError("Quá thời gian chờ FC xác nhận Mission (MISSION_ACK timeout).")
             ack_res = int(self._mission_ack_result if self._mission_ack_result is not None else -1)
             if ack_res != 0:  # MAV_MISSION_ACCEPTED == 0
@@ -1383,12 +1829,46 @@ class ArduPilotMavlinkService:
             with self._mission_lock:
                 self._mission_uploading = False
 
+        verified = False
+        if verify_readback:
+            with self._state_lock:
+                self._state["mission_status"] = "Đã nạp, đang đọc lại Mission từ FC để kiểm chứng..."
+            self._append_status("Đã nạp xong — đang đọc lại Mission từ FC để kiểm chứng...", severity=6)
+            try:
+                downloaded = self.download_mission(internal=True)
+                verify_uploaded_mission(expected_qgc, downloaded)
+                self.set_mission_current(1)
+                verified = True
+            except Exception as exc_v:
+                err_txt = f"Kiểm chứng đọc lại Mission thất bại: {exc_v}"
+                with self._state_lock:
+                    self._state["mission_status"] = f"❌ {err_txt}"
+                    self._state["mission_verified"] = False
+                self._append_status(f"❌ {err_txt}", severity=3)
+                raise RuntimeError(err_txt) from exc_v
+
+        status_msg = (
+            "✅ Nạp và đọc lại Mission thành công!"
+            if verified
+            else f"Đã nạp thành công {len(cleaned)} Waypoint lên FC."
+        )
         with self._state_lock:
+            self._state["mission_home_item"] = dict(resolved_home)
             self._state["mission_waypoints"] = cleaned
-        self._append_status(f"Đã nạp thành công {len(cleaned)} Waypoint lên FC.", severity=6)
-        return {"status": "ok", "count": len(cleaned), "auto_rtl": bool(auto_rtl), "state": self.get_state()}
+            self._state["mission_verified"] = verified
+            self._state["mission_status"] = status_msg
+        self._append_status(status_msg, severity=6)
+        return {
+            "status": "ok",
+            "count": len(cleaned),
+            "auto_rtl": bool(auto_rtl),
+            "verified": verified,
+            "mission_status": status_msg,
+            "state": self.get_state(),
+        }
 
     def set_home(self, lat: float, lon: float, alt_m: Optional[float] = None) -> Dict[str, Any]:
+        self._ensure_control_allowed("SET_HOME")
         if not (math.isfinite(lat) and math.isfinite(lon)):
             raise ValueError("Tọa độ Home không hợp lệ.")
         if not (-90.0 <= float(lat) <= 90.0 and -180.0 <= float(lon) <= 180.0):
@@ -1440,6 +1920,7 @@ class ArduPilotMavlinkService:
         return {"status": "ok", "home_lat": lat_r, "home_lon": lon_r, "ack": ack or "SENT", "state": self.get_state()}
 
     def clear_mission(self) -> Dict[str, Any]:
+        self._ensure_control_allowed("MISSION_CLEAR")
         is_mock, conn = self._require_connected()
         if not is_mock and conn is not None and mavutil is not None:
             with self._tx_lock:
@@ -1464,6 +1945,7 @@ class ArduPilotMavlinkService:
             snap = dict(self._state)
             snap["flight_path"] = [list(pt) for pt in self._state["flight_path"]]
             snap["mission_waypoints"] = [dict(wp) for wp in self._state["mission_waypoints"]]
+            snap["mission_home_item"] = dict(self._state.get("mission_home_item") or make_home_item(0.0, 0.0, 0.0))
             snap["status_log"] = list(self._status_log)
             # Sanitize numeric values against NaN/Inf
             for k in (
