@@ -325,6 +325,7 @@
       lastMotionFrameKey: '',
       lastMotionCapturePerf: 0,
       asyncBusy: false,
+      asyncBusySince: 0,
       dirty: false,
       asyncGen: 0
     };
@@ -477,6 +478,7 @@
       _motionState.lastMotionFrameKey = '';
       _motionState.lastMotionCapturePerf = 0;
       _motionState.asyncBusy = false;
+      _motionState.asyncBusySince = 0;
       _motionState.dirty = false;
       _motionState.asyncGen += 1;
     }
@@ -511,7 +513,7 @@
           }
         } else {
           _motionState.sceneCutStreak = 0;
-          if (!fStep.isSceneCut && fStep.bestMad <= 24.0) {
+          if (!fStep.isSceneCut && fStep.bestMad <= 28.0) {
             _motionState.cumDx1280 = (_motionState.cumDx1280 || 0.0) + fStep.dx1280;
             _motionState.cumDy1280 = (_motionState.cumDy1280 || 0.0) + fStep.dy1280;
           }
@@ -522,12 +524,9 @@
               const rawDy = Math.abs(aShift.dy1280) < 0.55 ? 0.0 : aShift.dy1280;
               _motionState.liveDx1280 = _motionState.liveDx1280 * 0.35 + rawDx * 0.65;
               _motionState.liveDy1280 = _motionState.liveDy1280 * 0.35 + rawDy * 0.65;
-            } else if (!fStep.isSceneCut && fStep.bestMad <= 24.0) {
+            } else if (!fStep.isSceneCut && fStep.bestMad <= 28.0) {
               _motionState.liveDx1280 = Math.max(-520.0, Math.min(520.0, (_motionState.liveDx1280 || 0.0) + fStep.dx1280));
               _motionState.liveDy1280 = Math.max(-520.0, Math.min(520.0, (_motionState.liveDy1280 || 0.0) + fStep.dy1280));
-            } else if (aShift.bestMad > 26.0 && fStep.bestMad > 22.0) {
-              _motionState.liveDx1280 *= 0.85;
-              _motionState.liveDy1280 *= 0.85;
             }
           }
         }
@@ -538,9 +537,17 @@
     }
 
     function _scheduleAsyncVideoMotionSample(vidEl) {
-      if (!vidEl || _motionState.asyncBusy || typeof createImageBitmap !== 'function') return;
+      if (!vidEl || typeof createImageBitmap !== 'function') return;
+      if (_motionState.asyncBusy) {
+        if (performance.now() - (_motionState.asyncBusySince || 0) > 250) {
+          _motionState.asyncBusy = false;
+        } else {
+          return;
+        }
+      }
       if (vidEl.readyState < 2) return;
       _motionState.asyncBusy = true;
+      _motionState.asyncBusySince = performance.now();
       const myAsyncGen = _motionState.asyncGen;
       const myStreamGen = appState.streamGeneration;
       createImageBitmap(vidEl, { resizeWidth: MOTION_W, resizeHeight: MOTION_H, resizeQuality: 'low' })
@@ -1857,8 +1864,15 @@
             break;
           }
 
-          if (dotV < 0.78) {
-            if (overlapMin > (bothOcc ? 0.03 : 0.015) || iou > (bothOcc ? 0.02 : iouThreshold)) {
+          if (dotV < 0.65) {
+            if (overlapMin > (bothOcc ? 0.04 : 0.015) || iou > (bothOcc ? 0.025 : iouThreshold)) {
+              isSuppressed = true;
+              break;
+            }
+            continue;
+          }
+          if (dotV < 0.78 && !bothOcc) {
+            if (overlapMin > 0.015 || iou > iouThreshold) {
               isSuppressed = true;
               break;
             }
@@ -2374,7 +2388,7 @@
       const abMinX = ab[0] + 6, abMinY = ab[1] + 6, abMaxX = ab[2] - 6, abMaxY = ab[3] - 6;
 
       _vehicleTracks = _vehicleTracks.filter(vt => {
-        const maxMiss = isSlowCloud ? 0 : (vt.hits >= 4 ? (fastPanNow ? 1 : 3) : (vt.hits >= 2 ? (fastPanNow ? 1 : 2) : 0));
+        const maxMiss = isSlowCloud ? (fastPanNow ? 0 : (vt.hits >= 2 ? 1 : 0)) : (vt.hits >= 4 ? (fastPanNow ? 1 : 3) : (vt.hits >= 2 ? (fastPanNow ? 1 : 2) : 0));
         const inView = vt.center_xy[0] >= abMinX && vt.center_xy[0] <= abMaxX && vt.center_xy[1] >= abMinY && vt.center_xy[1] <= abMaxY;
         return vt.missed <= maxMiss && inView;
       });
@@ -2464,7 +2478,7 @@
 
       // Keep confirmed slots across missed detections via optical flow while pruning unconfirmed noise rapidly
       _slotTracks = _slotTracks.filter(st => {
-        const maxMiss = isSlowCloud ? 0 : (st.hits >= 4 ? (fastPanNow ? 1 : 3) : (st.hits >= 2 ? (fastPanNow ? 1 : 2) : 0));
+        const maxMiss = isSlowCloud ? (fastPanNow ? 0 : (st.hits >= 2 ? 1 : 0)) : (st.hits >= 4 ? (fastPanNow ? 1 : 3) : (st.hits >= 2 ? (fastPanNow ? 1 : 2) : 0));
         const inView = st.centroid[0] >= abMinX && st.centroid[0] <= abMaxX && st.centroid[1] >= abMinY && st.centroid[1] <= abMaxY;
         return st.missed <= maxMiss && inView;
       });
@@ -3289,7 +3303,6 @@
           }
           // Compensate camera motion that occurred between capture time (t_cap) and response arrival (t_now)
           let roundtripDx = 0.0, roundtripDy = 0.0;
-          let rtSevereMismatch = false;
           if (hasReqCap && _motionState.hasPrev && reqSourceType !== 'uploaded_image') {
             const rtShift = _estimateShift64x36(_reqCapLumaBuf, _motionState.curLuma, 16, 12);
             const cumDeltaX = (_motionState.cumDx1280 || 0.0) - reqCapCumDx;
@@ -3297,11 +3310,10 @@
             if (!rtShift.isSceneCut && rtShift.bestMad <= 26.0) {
               roundtripDx = rtShift.dx1280;
               roundtripDy = rtShift.dy1280;
-            } else if (reqCapCumSeq === (_motionState.cumSeq || 0) && rtShift.bestMad <= 32.0) {
-              roundtripDx = Math.max(-520.0, Math.min(520.0, cumDeltaX));
-              roundtripDy = Math.max(-520.0, Math.min(520.0, cumDeltaY));
-            } else if (rtShift.bestMad > 32.0) {
-              rtSevereMismatch = true;
+            } else if (reqCapCumSeq === (_motionState.cumSeq || 0) && (rtShift.bestMad <= 42.0 || Math.hypot(cumDeltaX, cumDeltaY) >= 25.0)) {
+              roundtripDx = Math.max(-480.0, Math.min(480.0, cumDeltaX));
+              roundtripDy = Math.max(-480.0, Math.min(480.0, cumDeltaY));
+            } else if (rtShift.bestMad > 42.0) {
               resetTemporalTracking(false);
             }
           }
@@ -3330,24 +3342,6 @@
             const authHoldMs = _lastBackendRttMs >= 450 ? 14000 : 8000;
             _backendAuthoritativeUntil = _lastBackendResultMs + authHoldMs;
             _lastBackendAppliedFrameId = frameId;
-            if (rtSevereMismatch && rttNow >= 900 && reqSourceType !== 'uploaded_image') {
-              _lastBackInferLaunchPerf = 0;
-              _motionState.liveDx1280 = 0.0;
-              _motionState.liveDy1280 = 0.0;
-              _motionState.hasAnchor = false;
-              appState.dynamicVideoDetections = {
-                frame_id: frameId,
-                timestamp_ms: Number(timestampMs.toFixed(1)),
-                width: 1280,
-                height: 720,
-                vehicles: [],
-                slots: [],
-                model_engine: data.model_engine || 'pytorch_dual_yolo26n_v3'
-              };
-              _detRenderVersion += 1;
-              invalidatePacketCache();
-              return;
-            }
             if (data.scene_guard && typeof data.scene_guard.is_parking_lot === 'boolean') {
               appState.aiControl.sceneIsParkingLot = Boolean(data.scene_guard.is_parking_lot);
               appState.aiControl.sceneConfidence = Number(data.scene_guard.confidence || 0.9);
@@ -4122,7 +4116,7 @@
           const dC = Math.hypot(tcx - disp.cx, tcy - disp.cy);
           const dSz = Math.abs(tw - disp.w) + Math.abs(th - disp.h);
           if (dC > 0.65 || dSz > 0.9) {
-            const aUse = (_lastBackendRttMs >= 450 || dC > 90.0) ? 1.0 : lerpBase;
+            const aUse = dC > 85.0 ? 1.0 : lerpBase;
             disp.x1 += (tx1 - disp.x1) * aUse;
             disp.y1 += (ty1 - disp.y1) * aUse;
             disp.w += (tw - disp.w) * aUse;
@@ -4168,7 +4162,7 @@
             const tk = targetPts[(k + bestRot) % targetPts.length];
             const dCorn = Math.hypot(tk[0] - disp.pts[k][0], tk[1] - disp.pts[k][1]);
             if (dCorn > 0.75) {
-              const aUse = (_lastBackendRttMs >= 450 || dCorn > 90.0) ? 1.0 : lerpBase;
+              const aUse = dCorn > 85.0 ? 1.0 : lerpBase;
               disp.pts[k][0] += (tk[0] - disp.pts[k][0]) * aUse;
               disp.pts[k][1] += (tk[1] - disp.pts[k][1]) * aUse;
               anyDispMoved = true;
@@ -5525,6 +5519,8 @@
           if (!hasNewVideoFrame) lastInterpDrawPerf = nowPerf;
         } else if (isNativeHwVideo && hasNewVideoFrame) {
           lastDrawnMediaKey = mediaKey;
+        }
+        if (isNativeHwVideo && hasNewVideoFrame) {
           const hasTrack = Boolean(_slotTracks.length > 0 || _vehicleTracks.length > 0 || _backendInferInFlight);
           if (hasTrack && (nowPerf - (_motionState.lastMotionCapturePerf || 0) >= 18)) {
             _motionState.lastMotionCapturePerf = nowPerf;

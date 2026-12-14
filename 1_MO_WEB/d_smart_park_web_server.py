@@ -4253,8 +4253,6 @@ def create_web_app(
                         _slot_cache_diff = 2.2 if _t_dev == 'cpu' else 1.8
                         if _cache_age_s < _slot_cache_ttl and _cache_diff < _slot_cache_diff:
                             _reuse_slot_cache = True
-                        elif _is_cloud_cpu and (_seq_now % 2 == 0) and _cache_age_s < 4.0 and _cache_diff < 10.0:
-                            _reuse_slot_cache = True
 
                     def _run_cloud_or_local_yolo():
                         if _reuse_slot_cache:
@@ -4263,8 +4261,7 @@ def create_web_app(
                         else:
                             r_s = _t_slot.predict(img, device=_t_dev, conf=0.35, iou=0.45, save=False, verbose=False)[0] if _t_slot is not None else None
                         r_cm = _t_car_multi.predict(img, device=_t_dev, conf=0.22, iou=0.45, save=False, verbose=False)[0] if _t_car_multi is not None else None
-                        _need_base_car = (not _is_cloud_cpu) or (_seq_now % 3 == 1) or (r_cm is None or r_cm.boxes is None or len(r_cm.boxes) < 4)
-                        r_c = _t_car.predict(img, device=_t_dev, conf=0.22, iou=0.45, save=False, verbose=False)[0] if (_need_base_car and _t_car is not None) else None
+                        r_c = _t_car.predict(img, device=_t_dev, conf=0.22, iou=0.45, save=False, verbose=False)[0] if _t_car is not None else None
                         return r_s, r_cm, r_c
 
                     if _th_inf is not None:
@@ -6567,8 +6564,13 @@ def create_web_app(
                         if ov_min > max_pretrim_ov or iou > max_pretrim_iou:
                             suppressed = True
                             break
-                        if dot_v < 0.80:
-                            if ov_min > (0.03 if both_occ else 0.015) or iou > (0.02 if both_occ else iou_thresh):
+                        if dot_v < 0.65:
+                            if ov_min > (0.04 if both_occ else 0.015) or iou > (0.025 if both_occ else iou_thresh):
+                                suppressed = True
+                                break
+                            continue
+                        if dot_v < 0.80 and not both_occ:
+                            if ov_min > 0.015 or iou > iou_thresh:
                                 suppressed = True
                                 break
                             continue
@@ -6841,7 +6843,10 @@ def create_web_app(
                     continue
                 if _ii_mean(_ii_fol, _by0_f, _by1_f, _bx0_f, _bx1_f) > 0.38:
                     continue
-                if _ii_mean(_ii_blue_ct, _by0_f, _by1_f, _bx0_f, _bx1_f) > 0.12 or _ii_mean(_ii_teal_ct, _by0_f, _by1_f, _bx0_f, _bx1_f) > 0.18:
+                if _ii_mean(_ii_blue_ct, _by0_f, _by1_f, _bx0_f, _bx1_f) > 0.16 or (
+                    _ii_mean(_ii_teal_ct, _by0_f, _by1_f, _bx0_f, _bx1_f) > 0.28
+                    and _ii_mean(_ii_road, _by0_f, _by1_f, _bx0_f, _bx1_f) < 0.15
+                ):
                     continue
                 if float(cv2.contourArea(np.array(_pts_f, dtype=np.float32))) < 1500.0:
                     continue
