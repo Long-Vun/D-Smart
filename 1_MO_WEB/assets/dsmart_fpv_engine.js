@@ -2639,12 +2639,12 @@ function evalSceneGuard(imgData, ow, oh, isUploadedMedia) {
 
 self.onmessage = function(ev) {
   const t0 = performance.now();
-  const { frameId, timestampMs, ow, oh, autoSceneGuard, isUploadedMedia, buf } = ev.data;
+  const { frameId, timestampMs, ow, oh, autoSceneGuard, isUploadedMedia, buf, reqGen, reqSeq } = ev.data;
   const imgData = new Uint8ClampedArray(buf);
   const sceneEval = evalSceneGuard(imgData, ow, oh, isUploadedMedia);
   if (autoSceneGuard && !sceneEval.isParkingLot) {
     self.postMessage({
-      frameId, timestampMs, sceneEval, vehicles: [], slots: [],
+      frameId, timestampMs, reqGen, reqSeq, sceneEval, vehicles: [], slots: [],
       aiExecMs: +(performance.now() - t0).toFixed(2)
     });
     return;
@@ -2652,7 +2652,7 @@ self.onmessage = function(ev) {
 
   const { detectedVehicles, computedSlots } = runMultiScaleFpvDualDetector(imgData, ow, oh, workerPool);
   self.postMessage({
-    frameId, timestampMs, sceneEval, vehicles: detectedVehicles, slots: computedSlots,
+    frameId, timestampMs, reqGen, reqSeq, sceneEval, vehicles: detectedVehicles, slots: computedSlots,
     aiExecMs: +(performance.now() - t0).toFixed(2)
   });
 };

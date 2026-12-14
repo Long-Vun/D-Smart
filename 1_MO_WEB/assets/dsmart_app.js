@@ -875,8 +875,13 @@
         _backendInferAbort = null;
       }
       _backendInferInFlight = false;
+      _aiWorkerReqSeq += 1;
       _aiWorkerBusy = false;
       _aiWorkerReqGen = -1;
+      if (resetIds && _aiBgWorker) {
+        try { _aiBgWorker.terminate(); } catch (_) { }
+        _aiBgWorker = null;
+      }
       _lastBackendSyncFrameKey = '';
       _lastBackendResultMs = 0;
       _lastBackendAppliedFrameId = -1;
@@ -884,6 +889,29 @@
       _backendAuthoritativeUntil = 0;
       _backendTimeoutStreak = 0;
       _backendCooldownUntil = 0;
+      _backendResetCacheNext = true;
+      _videoLoadedPerfMs = performance.now();
+      appState.hoveredSlotIndex = null;
+      appState.lockedSlotIndex = null;
+      appState.hoveredVehicleIndex = null;
+      _lastTableSignature = '';
+      _lastTableUpdatePerf = 0;
+      _lastRenderHadDispMotion = false;
+      if (_backendUploadCtx && _backendUploadOc) {
+        try { _backendUploadCtx.clearRect(0, 0, _backendUploadOc.width, _backendUploadOc.height); } catch (_) { }
+      }
+      if (_offscreenCtx) {
+        const ocClear = document.getElementById('offscreenAnalysisCanvas');
+        if (ocClear) {
+          try { _offscreenCtx.clearRect(0, 0, ocClear.width, ocClear.height); } catch (_) { }
+        }
+      }
+      if (opts && opts.clearCanvas && _mainCanvasCtx) {
+        const cvClear = document.getElementById('dualViewportCanvas');
+        if (cvClear) {
+          try { _mainCanvasCtx.clearRect(0, 0, cvClear.width, cvClear.height); } catch (_) { }
+        }
+      }
       resetTemporalTracking(resetIds);
       appState.dynamicVideoDetections = {
         frame_id: 0,
@@ -2290,7 +2318,7 @@
             if (inter2 > 1.0) {
               const minA2 = Math.min(cArea, keptMeta[j].area);
               const unionA2 = cArea + keptMeta[j].area - inter2;
-              if ((minA2 > 0 && inter2 / minA2 > 0.018) || (unionA2 > 0 && inter2 / unionA2 > Math.max(0.015, iouThreshold))) {
+              if ((minA2 > 0 && inter2 / minA2 > 0.012) || (unionA2 > 0 && inter2 / unionA2 > Math.max(0.015, iouThreshold))) {
                 isSuppressed = true;
                 break;
               }
@@ -2604,7 +2632,12 @@
                 }
                 const frSmooth = globalPolyFrame(smoothedPoly);
                 if (frSmooth) {
-                  smoothedPoly = globalFrameToPoly(frSmooth);
+                  const qOrd = globalOrderClockwise(smoothedPoly).slice(0, 4);
+                  const span02 = 0.5 * (Math.hypot(qOrd[1][0] - qOrd[0][0], qOrd[1][1] - qOrd[0][1]) + Math.hypot(qOrd[2][0] - qOrd[3][0], qOrd[2][1] - qOrd[3][1]));
+                  const span13 = 0.5 * (Math.hypot(qOrd[2][0] - qOrd[1][0], qOrd[2][1] - qOrd[1][1]) + Math.hypot(qOrd[0][0] - qOrd[3][0], qOrd[0][1] - qOrd[3][1]));
+                  const hw = Math.min(0.5 * frSmooth.w, Math.max(12.0, 0.5 * Math.min(span02, span13)));
+                  const hl = Math.min(0.5 * frSmooth.l, Math.max(16.0, 0.5 * Math.max(span02, span13)));
+                  smoothedPoly = globalFrameToPoly({ ...frSmooth, u0: -hw, u1: hw, v0: -hl, v1: hl });
                 }
               }
 
@@ -3108,6 +3141,7 @@
     let _aiWorkerBusy = false;
     let _aiWorkerBusySince = 0;
     let _aiWorkerReqGen = -1;
+    let _aiWorkerReqSeq = 0;
 
     function initAiBackgroundWorker() {
       if (_aiBgWorker || typeof Worker === 'undefined' || typeof Blob === 'undefined') return;
@@ -3117,10 +3151,10 @@
         _aiBgWorker = new Worker(URL.createObjectURL(blob));
         _aiBgWorker.onmessage = (ev) => {
           _aiWorkerBusy = false;
-          if (_aiWorkerReqGen !== appState.streamGeneration) {
+          const { frameId, timestampMs, reqGen, reqSeq, sceneEval, vehicles, slots, aiExecMs } = ev.data;
+          if (reqGen !== appState.streamGeneration || reqSeq !== _aiWorkerReqSeq || _aiWorkerReqGen !== appState.streamGeneration) {
             return;
           }
-          const { frameId, timestampMs, sceneEval, vehicles, slots, aiExecMs } = ev.data;
           appState.telemetry.aiExecMs = aiExecMs;
           // If backend PyTorch Dual-YOLO26n is actively driving detections, NEVER let JS worker fight/overwrite it!
           const backendAuthoritative = Boolean(appState.backendConnected && performance.now() < _backendAuthoritativeUntil);
@@ -3218,7 +3252,7 @@
           }
           const warmHoldMs = _lastBackendRttMs >= 450 ? 14000 : 8000;
           const backendWarmNow = (_lastBackendResultMs > 0) && ((nowFast - _lastBackendResultMs) < warmHoldMs);
-          const inHeadStart = (_lastBackendResultMs === 0) && appState.isStreaming && appState.activeSourceType !== 'uploaded_image' && ((nowFast - _videoLoadedPerfMs) < 16000);
+          const inHeadStart = (_lastBackendResultMs === 0) && appState.isStreaming && appState.activeSourceType !== 'uploaded_image' && ((nowFast - _videoLoadedPerfMs) < 20000);
           if (backendWarmNow || inHeadStart) {
             _backendAuthoritativeUntil = Math.max(_backendAuthoritativeUntil, nowFast + warmHoldMs);
             syncFrameWithBackendYoloModel(frameId, timestampMs, sourceEl);
@@ -3242,16 +3276,20 @@
         _offscreenCtx = offscreen.getContext('2d', { willReadFrequently: true });
       }
       if (asyncWorkerMode && _aiBgWorker && sourceEl.tagName === 'VIDEO' && typeof createImageBitmap === 'function') {
+        if (sourceEl.readyState < 2 || !sourceEl.videoWidth || !sourceEl.videoHeight) return;
         _aiWorkerBusy = true;
         _aiWorkerBusySince = performance.now();
-        _aiWorkerReqGen = appState.streamGeneration;
+        const localGen = appState.streamGeneration;
+        const localWSeq = ++_aiWorkerReqSeq;
+        _aiWorkerReqGen = localGen;
         createImageBitmap(sourceEl, { resizeWidth: ow, resizeHeight: oh, resizeQuality: 'low' })
           .then((bmp) => {
             try {
-              if (_aiWorkerReqGen !== appState.streamGeneration || !_aiBgWorker) {
+              if (localGen !== appState.streamGeneration || localWSeq !== _aiWorkerReqSeq || _aiWorkerReqGen !== appState.streamGeneration || !_aiBgWorker) {
                 _aiWorkerBusy = false;
                 return;
               }
+              _offscreenCtx.clearRect(0, 0, ow, oh);
               _offscreenCtx.drawImage(bmp, 0, 0, ow, oh);
               if (appState.backendConnected && activeTokenFast && !_backendInferInFlight) {
                 syncFrameWithBackendYoloModel(frameId, timestampMs);
@@ -3261,6 +3299,8 @@
               _aiBgWorker.postMessage({
                 frameId,
                 timestampMs,
+                reqGen: localGen,
+                reqSeq: localWSeq,
                 ow,
                 oh,
                 autoSceneGuard: Boolean(appState.aiControl.autoSceneGuard),
@@ -3301,12 +3341,16 @@
       if (asyncWorkerMode && _aiBgWorker) {
         _aiWorkerBusy = true;
         _aiWorkerBusySince = performance.now();
-        _aiWorkerReqGen = appState.streamGeneration;
+        const localGen = appState.streamGeneration;
+        const localWSeq = ++_aiWorkerReqSeq;
+        _aiWorkerReqGen = localGen;
         const isUploadedMedia = (appState.activeSourceType === 'uploaded_video' || appState.activeSourceType === 'uploaded_image');
         const transferBuf = imgData.buffer;
         _aiBgWorker.postMessage({
           frameId,
           timestampMs,
+          reqGen: localGen,
+          reqSeq: localWSeq,
           ow,
           oh,
           autoSceneGuard: Boolean(appState.aiControl.autoSceneGuard),
@@ -3376,6 +3420,7 @@
     let _backendUploadCtx = null;
     let _reauthInFlight = false;
     let _preferRawInferEndpoint = true;
+    let _backendResetCacheNext = true;
 
     function _canvasToJpegBlob(canvas, quality = 0.68) {
       return new Promise((resolve) => {
@@ -3440,7 +3485,11 @@
       }
       const syncKey = `${appState.activeSourceType}|${appState.streamId}|${frameId}`;
       if (syncKey === _lastBackendSyncFrameKey && appState.activeSourceType !== 'uploaded_image') return;
+      if (directSourceEl && directSourceEl.tagName === 'VIDEO' && (directSourceEl.readyState < 2 || !directSourceEl.videoWidth || !directSourceEl.videoHeight)) {
+        return;
+      }
       _backendInferInFlight = true;
+      const sendResetCache = _backendResetCacheNext;
       const inferStartPerf = performance.now();
       _lastBackInferLaunchPerf = inferStartPerf;
       _lastBackendSyncFrameKey = syncKey;
@@ -3480,12 +3529,17 @@
                   return;
                 }
                 if (uploadBmp) {
+                  _backendUploadCtx.clearRect(0, 0, 640, 360);
                   _backendUploadCtx.drawImage(uploadBmp, 0, 0, 640, 360);
                   try { uploadBmp.close(); } catch (_) { }
                   uploadCanvas = _backendUploadOc;
                 }
               }
               if (!uploadCanvas) {
+                if (directSourceEl.tagName === 'VIDEO' && directSourceEl.readyState < 2) {
+                  return;
+                }
+                _backendUploadCtx.clearRect(0, 0, 640, 360);
                 _backendUploadCtx.drawImage(directSourceEl, 0, 0, 640, 360);
                 uploadCanvas = _backendUploadOc;
               }
@@ -3495,9 +3549,13 @@
             }
           }
           if (!uploadCanvas) {
+            if (directSourceEl.tagName === 'VIDEO' && (directSourceEl.readyState < 2 || !directSourceEl.videoWidth)) {
+              return;
+            }
             if (!_offscreenCtx) {
               _offscreenCtx = offscreenEl.getContext('2d', { willReadFrequently: true });
             }
+            _offscreenCtx.clearRect(0, 0, offscreenEl.width, offscreenEl.height);
             _offscreenCtx.drawImage(directSourceEl, 0, 0, offscreenEl.width, offscreenEl.height);
             uploadCanvas = offscreenEl;
           }
@@ -3509,6 +3567,7 @@
             _inferSyncCanvas.height = 360;
           }
           const sctx = _inferSyncCanvas.getContext('2d', { willReadFrequently: false });
+          sctx.clearRect(0, 0, 640, 360);
           sctx.drawImage(uploadCanvas, 0, 0, 640, 360);
           uploadCanvas = _inferSyncCanvas;
         }
@@ -3532,7 +3591,8 @@
                 headers: {
                   'Content-Type': 'image/jpeg',
                   'X-Session-Token': tokVal,
-                  'X-Infer-Latest': (reqSourceType !== 'uploaded_image' ? '1' : '0')
+                  'X-Infer-Latest': (reqSourceType !== 'uploaded_image' ? '1' : '0'),
+                  'X-Reset-Cache': (sendResetCache ? '1' : '0')
                 },
                 signal: inferAc.signal,
                 body: jpgBlob
@@ -3564,7 +3624,7 @@
               'X-Session-Token': tokVal
             },
             signal: inferAc.signal,
-            body: JSON.stringify({ jpeg_base64: jpegDataUrl })
+            body: JSON.stringify({ jpeg_base64: jpegDataUrl, reset_cache: Boolean(sendResetCache) })
           });
         }
 
@@ -3576,6 +3636,10 @@
             res = await _postInferWithToken(appState.user.sessionToken);
           } else {
             _backendAuthoritativeUntil = 0;
+            if (appState.user && appState.user.role === 'admin' && !window._warnedAdmin401) {
+              window._warnedAdmin401 = true;
+              showToast('Phiên Admin trên Server đã hết hạn (Server vừa khởi động lại). Vui lòng đăng nhập lại Admin để giữ AI Server tốc độ cao.', 'warning');
+            }
           }
         }
         if (res.ok) {
@@ -3588,11 +3652,8 @@
             return;
           }
           if (reqSourceType !== 'uploaded_image' && _lastBackendAppliedFrameId >= 0 && frameId < _lastBackendAppliedFrameId) {
-            if (_lastBackendAppliedFrameId - frameId < 120) {
-              return;
-            }
-            // User seeked video backwards -> reset temporal state cleanly
-            resetTemporalTracking();
+            // Video looped or seeked backwards -> reset temporal state cleanly without dropping fresh detections
+            resetTemporalTracking(false);
             _lastBackendAppliedFrameId = -1;
           }
           // Compensate camera motion (rotation + scale + translation) between capture time and response arrival
@@ -3669,6 +3730,9 @@
             }
           }
           if (data && data.status === 'ok' && Array.isArray(data.vehicles) && Array.isArray(data.slots)) {
+            if (sendResetCache) {
+              _backendResetCacheNext = false;
+            }
             if (appState.dynamicVideoDetections && !appState.dynamicVideoDetections.model_engine) {
               resetTemporalTracking(true);
             }
@@ -5748,7 +5812,7 @@
             if (_patrolLap.active && _patrolLap.validFrames >= 2) {
               completePatrolLap('video_full_lap_complete', { autoStartNext: true });
             }
-            clearAllOverlayAndTrackingState({ resetTrackIds: false });
+            clearAllOverlayAndTrackingState({ resetTrackIds: true, clearCanvas: true });
             lastAnalyzedVideoSec = -999;
             lastObservedVideoSec = 0;
             try { upVid.currentTime = 0; upVid.play().catch(() => { }); } catch (_) { }
@@ -5809,7 +5873,7 @@
               if (_patrolLap.active && _patrolLap.validFrames >= 2) {
                 completePatrolLap('video_full_lap_complete', { autoStartNext: true });
               }
-              clearAllOverlayAndTrackingState({ resetTrackIds: false });
+              clearAllOverlayAndTrackingState({ resetTrackIds: true, clearCanvas: true });
               lastAnalyzedVideoSec = -999;
             }
             apv.currentFrameIdx = targetIdx;
@@ -5826,7 +5890,7 @@
             if (_patrolLap.active && _patrolLap.validFrames >= 2) {
               completePatrolLap('video_full_lap_complete', { autoStartNext: true });
             }
-            clearAllOverlayAndTrackingState({ resetTrackIds: false });
+            clearAllOverlayAndTrackingState({ resetTrackIds: true, clearCanvas: true });
             lastAnalyzedVideoSec = -999;
           }
           lastObservedVideoSec = curSec;
@@ -5854,7 +5918,7 @@
               if (_patrolLap.active && _patrolLap.validFrames >= 2) {
                 completePatrolLap('video_full_lap_complete', { autoStartNext: true });
               }
-              clearAllOverlayAndTrackingState({ resetTrackIds: false });
+              clearAllOverlayAndTrackingState({ resetTrackIds: true, clearCanvas: true });
               lastAnalyzedVideoSec = -999;
               lastObservedVideoSec = 0;
               try { upVid.currentTime = 0; upVid.play().catch(() => { }); } catch (_) { }
@@ -5952,13 +6016,16 @@
         }
 
         if (needAiNow) {
-          const tAi0 = performance.now();
-          lastAnalyzedVideoSec = curSec;
-          initAiBackgroundWorker();
-          analyzeMediaSourceFrame(activeMediaSource, fid, tsMs, true);
-          appState.telemetry.aiExecMs = +(performance.now() - tAi0).toFixed(2);
-          if (isAiCurrentlyActive()) {
-            appState.telemetry.processedFrames += 1;
+          const videoFrameReadyForAi = Boolean(isApvVirtual || (upVid.readyState >= 2 && upVid.videoWidth > 0 && (!upVid._rvfcInstalled || (upVid._rvfcSeq || 0) > 0 || (upVid.currentTime || 0) > 0.005)));
+          if (videoFrameReadyForAi) {
+            const tAi0 = performance.now();
+            lastAnalyzedVideoSec = curSec;
+            initAiBackgroundWorker();
+            analyzeMediaSourceFrame(activeMediaSource, fid, tsMs, true);
+            appState.telemetry.aiExecMs = +(performance.now() - tAi0).toFixed(2);
+            if (isAiCurrentlyActive()) {
+              appState.telemetry.processedFrames += 1;
+            }
           }
         }
         appState.telemetry.latencyMs = +(appState.telemetry.aiExecMs + appState.telemetry.renderExecMs).toFixed(2);
@@ -8014,13 +8081,13 @@
       appState.streamGeneration += 1;
       const uploadGen = appState.streamGeneration;
       appState.streamId = `vid-s${uploadGen}`;
-      clearAllOverlayAndTrackingState({ resetTrackIds: true });
+      clearAllOverlayAndTrackingState({ resetTrackIds: true, clearCanvas: true });
       startPatrolLap('video_upload', `video://${file.name}`);
       appState.uploadedVideoFileName = file.name;
       appState.uploadedVideoFile = file;
       appState.activeSourceType = 'uploaded_video';
       _videoLoadedPerfMs = performance.now();
-      renderCurrentFrameToCanvas();
+      refreshUI(true);
 
       const fileSizeMb = file.size / (1024 * 1024);
       const isHeavyVideo = fileSizeMb >= 60.0;
@@ -8147,7 +8214,6 @@
           appState.isStreaming = true;
           const playBtn = document.getElementById('btnVideoPlayPause');
           if (playBtn) playBtn.innerHTML = '<span class="truncate">⏸ Tạm dừng luồng</span>';
-          analyzeMediaSourceFrame(upVid, 0, 0.0, true);
           refreshUI(true);
           startVideoPlaybackLoop();
         }).catch(() => {
@@ -8156,7 +8222,9 @@
           try { upVid.currentTime = 0.01; } catch (_) { }
           requestAnimationFrame(() => {
             if (appState.streamGeneration !== uploadGen || appState.activeSourceType !== 'uploaded_video') return;
-            analyzeMediaSourceFrame(upVid, 0, 0.0, true);
+            if (upVid.readyState >= 2 && upVid.videoWidth > 0) {
+              analyzeMediaSourceFrame(upVid, 0, 0.0, true);
+            }
             refreshUI(true);
           });
         });

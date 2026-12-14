@@ -3806,6 +3806,7 @@ def create_web_app(
         live_seq: Optional[int] = None,
         cancel_event: Optional[threading.Event] = None,
         run_direct: bool = False,
+        reset_cache: bool = False,
     ) -> Dict[str, Any]:
         """Suy luận DualParkingPipeline từ numpy BGR trực tiếp (dùng chung cho JSON Base64 và Raw JPEG)."""
         import math
@@ -4249,6 +4250,8 @@ def create_web_app(
                         _th_inf = None
 
                     # Tái sử dụng cache slot 3-class khi camera đứng yên hoặc xen kẽ 1/2 frame trên Cloud CPU
+                    if reset_cache:
+                        globals()['_LAST_SLOT_3C_CACHE'] = None
                     _thumb_s = luma[16:-16:16, 24:-24:16]
                     _prev_slot_cache = globals().get('_LAST_SLOT_3C_CACHE')
                     _now_perf_s = _time.perf_counter()
@@ -7088,7 +7091,7 @@ def create_web_app(
             raise HTTPException(status_code=400, detail=f"Không thể giải mã khung hình JPEG: {e}")
         if bgr is None:
             raise HTTPException(status_code=400, detail="Khung hình JPEG rỗng hoặc hỏng.")
-        res = _infer_dual_from_bgr(bgr)
+        res = _infer_dual_from_bgr(bgr, reset_cache=bool(payload.get("reset_cache")))
         if patrol_mgr.is_active():
             sg = res.get("scene_guard")
             patrol_mgr.ingest_frame(
@@ -7107,6 +7110,7 @@ def create_web_app(
         request: Request,
         user: Dict[str, Any] = Depends(get_current_user),
         x_infer_latest: Optional[str] = Header(default=None),
+        x_reset_cache: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
         """Endpoint nhị phân tốc độ cao nhận trực tiếp raw image/jpeg bytes (không Base64/JSON overhead)."""
         check_permission(user, "view_stream")
@@ -7140,10 +7144,12 @@ def create_web_app(
 
         cancel_ev = threading.Event()
 
+        reset_cache_flag = ((x_reset_cache or "").strip() == "1")
         def _decode_and_infer_raw(
             data_bytes: bytes,
             lseq: Optional[int],
             cev: threading.Event,
+            rcache: bool,
         ) -> Optional[Dict[str, Any]]:
             if cev.is_set() or (lseq is not None and lseq != globals().get("_INFER_LIVE_SEQ", 0)):
                 return {
@@ -7160,10 +7166,10 @@ def create_web_app(
             bgr_l = cv2.imdecode(arr_l, cv2.IMREAD_COLOR)
             if bgr_l is None:
                 return None
-            return _infer_dual_from_bgr(bgr_l, live_seq=lseq, cancel_event=cev, run_direct=True)
+            return _infer_dual_from_bgr(bgr_l, live_seq=lseq, cancel_event=cev, run_direct=True, reset_cache=rcache)
 
         loop = asyncio.get_running_loop()
-        infer_fut = loop.run_in_executor(_INFER_EXEC, _decode_and_infer_raw, raw_bytes, my_live_seq, cancel_ev)
+        infer_fut = loop.run_in_executor(_INFER_EXEC, _decode_and_infer_raw, raw_bytes, my_live_seq, cancel_ev, reset_cache_flag)
         while not infer_fut.done():
             await asyncio.wait({infer_fut}, timeout=0.05)
             if not infer_fut.done() and await request.is_disconnected():
@@ -7317,6 +7323,7 @@ def create_web_app(
                 if int(globals().get("_INFER_FRAME_SEQ", 0)) > 0:
                     break
                 _infer_dual_from_bgr(_im)
+            globals()['_LAST_SLOT_3C_CACHE'] = None
             _PRELOAD_STATE["pipeline_warm"] = True
         except Exception as _exc:  # noqa: BLE001
             _PRELOAD_STATE["pipeline_warm"] = False
