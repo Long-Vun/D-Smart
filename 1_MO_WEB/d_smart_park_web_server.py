@@ -1134,7 +1134,8 @@ def create_web_app(
                 "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://unpkg.com; "
                 "font-src 'self' https://fonts.gstatic.com data:; "
                 "img-src 'self' data: blob: https://*.google.com https://*.googleapis.com https://server.arcgisonline.com https://*.basemaps.cartocdn.com https://unpkg.com; "
-                "connect-src 'self' ws: wss: https://nominatim.openstreetmap.org; "
+                "media-src 'self' blob: data:; "
+                "connect-src 'self' blob: data: ws: wss: https://nominatim.openstreetmap.org; "
                 "worker-src 'self' blob:; "
                 "frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
             ),

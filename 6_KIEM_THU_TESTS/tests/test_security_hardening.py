@@ -155,6 +155,8 @@ class TestDeploymentSecurity(unittest.TestCase):
                     self.assertEqual(code, 200)
                     self.assertGreater(len(js_body), 100_000)
                     self.assertIn("content-security-policy", hdrs)
+                    self.assertIn("media-src 'self' blob: data:", hdrs["content-security-policy"])
+                    self.assertIn("connect-src 'self' blob: data:", hdrs["content-security-policy"])
                     self.assertIn("strict-transport-security", hdrs)
                     self.assertIn("permissions-policy", hdrs)
 

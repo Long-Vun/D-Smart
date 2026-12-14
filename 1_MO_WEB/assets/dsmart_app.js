@@ -7525,6 +7525,14 @@
               },
               body: sliceBlob
             });
+            if (upResp.status === 401) {
+              resetApvVirtualPlayer();
+              appState.activeSourceType = 'standby';
+              refreshUI(true);
+              showToast('Phiên đăng nhập đã hết hạn (Server vừa cập nhật) — vui lòng đăng nhập lại!', 'warning');
+              openAuthGateway();
+              return;
+            }
             if (!upResp.ok) {
               chunkOk = false;
               break;
@@ -7651,6 +7659,10 @@
       upVid.onerror = null;
       upVid.onstalled = null;
       upVid.onwaiting = null;
+      if (upVid._loadWatchdogTimer) {
+        clearTimeout(upVid._loadWatchdogTimer);
+        upVid._loadWatchdogTimer = null;
+      }
       upVid.pause();
 
       const isApv = file.name.toLowerCase().endsWith('.apv');
@@ -7693,6 +7705,10 @@
         if (upVid._readyKickTimer) {
           clearTimeout(upVid._readyKickTimer);
           upVid._readyKickTimer = null;
+        }
+        if (upVid._loadWatchdogTimer) {
+          clearTimeout(upVid._loadWatchdogTimer);
+          upVid._loadWatchdogTimer = null;
         }
         videoInitialized = true;
         _videoLoadedPerfMs = performance.now();
@@ -7768,7 +7784,11 @@
       };
 
       upVid.onerror = () => {
-        if (appState.activeSourceType !== 'uploaded_video') return;
+        if (upVid._loadWatchdogTimer) {
+          clearTimeout(upVid._loadWatchdogTimer);
+          upVid._loadWatchdogTimer = null;
+        }
+        if (appState.activeSourceType !== 'uploaded_video' || appState.streamGeneration !== uploadGen || videoInitialized) return;
         fallbackToApvVirtualOrServerDecoder(file);
       };
 
@@ -7793,6 +7813,15 @@
       upVid.playbackRate = initRate;
       upVid.src = objUrl;
       upVid.load();
+      upVid._loadWatchdogTimer = setTimeout(() => {
+        upVid._loadWatchdogTimer = null;
+        if (videoInitialized || appState.streamGeneration !== uploadGen || appState.activeSourceType !== 'uploaded_video') return;
+        if (upVid.readyState >= 1) {
+          onVideoReadyToPlay();
+          return;
+        }
+        fallbackToApvVirtualOrServerDecoder(file);
+      }, 4000);
     }
 
     // =========================================================================
