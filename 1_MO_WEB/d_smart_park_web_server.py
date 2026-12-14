@@ -112,33 +112,52 @@ def _preload_torch_models() -> None:
     t0 = _tm.perf_counter()
     try:
         import numpy as _np
-        with _TORCH_INFER_LOCK:
-            _th = None
+        _th = None
+        try:
+            import torch as _th
+            dev = "cuda:0" if _th.cuda.is_available() else "cpu"
+            if dev != "cpu":
+                # Tắt cudnn.benchmark để tránh cuDNN auto-tuner chạy lại mỗi khi đổi batch/model (gây chậm 2.5x trên RTX 3050)
+                _th.backends.cudnn.benchmark = False
+                if hasattr(_th.backends, "cuda") and hasattr(_th.backends.cuda, "matmul"):
+                    _th.backends.cuda.matmul.allow_tf32 = True
+                if hasattr(_th.backends.cudnn, "allow_tf32"):
+                    _th.backends.cudnn.allow_tf32 = True
+        except Exception:
+            dev = "cpu"
+        is_cloud_cpu = (dev == "cpu" and os.environ.get("DSMART_CLOUD_MODE", "") == "1")
+        if is_cloud_cpu and _th is not None:
             try:
-                import torch as _th
-                dev = "cuda:0" if _th.cuda.is_available() else "cpu"
-                if dev != "cpu":
-                    # Tắt cudnn.benchmark để tránh cuDNN auto-tuner chạy lại mỗi khi đổi batch/model (gây chậm 2.5x trên RTX 3050)
-                    _th.backends.cudnn.benchmark = False
-                    if hasattr(_th.backends, "cuda") and hasattr(_th.backends.cuda, "matmul"):
-                        _th.backends.cuda.matmul.allow_tf32 = True
-                    if hasattr(_th.backends.cudnn, "allow_tf32"):
-                        _th.backends.cudnn.allow_tf32 = True
+                _th.set_num_threads(2)
             except Exception:
-                dev = "cpu"
-            globals()["_TORCH_DEVICE"] = dev
-            _PRELOAD_STATE["device"] = dev
-            from ultralytics import YOLO as _YOLO
+                pass
+            try:
+                _th.set_num_interop_threads(1)
+            except Exception:
+                pass
+            globals()["_TORCH_CPU_THREADS_CONFIGURED"] = True
+        globals()["_TORCH_DEVICE"] = dev
+        _PRELOAD_STATE["device"] = dev
+        from ultralytics import YOLO as _YOLO
+        if is_cloud_cpu:
+            specs = (
+                ("_TORCH_CAR_MULTI_MODEL", ("car_fpv_multialt_yolo26n.pt",)),
+                ("_TORCH_SLOT_MODEL", ("parking_slot_yolo26n_best.pt",)),
+                ("_TORCH_CAR_MODEL", ("car-baseline-85cc33d3868c.pt", "car_fpv_multialt_yolo26n.pt")),
+            )
+        else:
             specs = (
                 ("_TORCH_CAR_MODEL", ("car-baseline-85cc33d3868c.pt", "car_fpv_multialt_yolo26n.pt")),
                 ("_TORCH_CAR_MULTI_MODEL", ("car_fpv_multialt_yolo26n.pt",)),
                 ("_TORCH_SLOT_MODEL", ("parking_slot_yolo26n_best.pt",)),
             )
-            # Ảnh giả có cấu trúc (nền bê tông + vạch trắng + khối tối) để làm nóng đủ nhánh NMS/head
-            dummy = _np.full((360, 640, 3), 150, dtype=_np.uint8)
-            dummy[100:260, 200:260] = 40
-            dummy[100:260, 300:305] = 245
-            for gname, fnames in specs:
+        # Ảnh giả có cấu trúc (nền bê tông + vạch trắng + khối tối) để làm nóng đủ nhánh NMS/head
+        dummy = _np.full((360, 640, 3), 150, dtype=_np.uint8)
+        dummy[100:260, 200:260] = 40
+        dummy[100:260, 300:305] = 245
+        warm_passes = 1 if dev == "cpu" else 2
+        for gname, fnames in specs:
+            with _TORCH_INFER_LOCK:
                 if globals().get(gname) is not None:
                     continue
                 globals()[gname] = None
@@ -148,7 +167,6 @@ def _preload_torch_models() -> None:
                         if pt.is_file():
                             try:
                                 m = _YOLO(str(pt))
-                                warm_passes = 1 if dev == "cpu" else 2
                                 if _th is not None:
                                     with _th.inference_mode():
                                         for _ in range(warm_passes):
@@ -1828,11 +1846,14 @@ def create_web_app(
             sess["last_idx"] = idx
             if not ok or frm is None:
                 raise HTTPException(status_code=422, detail="Không đọc được khung hình.")
+            _is_cloud_vid = (os.environ.get("DSMART_CLOUD_MODE", "") == "1")
+            _max_w = 800 if _is_cloud_vid else 960
+            _jpg_q = 70 if _is_cloud_vid else 76
             h, w = frm.shape[:2]
-            if w > 960:
-                new_h = max(1, int(round(h * (960.0 / w))))
-                frm = cv2.resize(frm, (960, new_h), interpolation=cv2.INTER_AREA)
-            ok_enc, jpg_buf = cv2.imencode(".jpg", frm, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
+            if w > _max_w:
+                new_h = max(1, int(round(h * (float(_max_w) / w))))
+                frm = cv2.resize(frm, (_max_w, new_h), interpolation=cv2.INTER_AREA)
+            ok_enc, jpg_buf = cv2.imencode(".jpg", frm, [int(cv2.IMWRITE_JPEG_QUALITY), _jpg_q])
             if not ok_enc:
                 raise HTTPException(status_code=500, detail="Lỗi mã hóa JPEG.")
             jpg_bytes = jpg_buf.tobytes()
@@ -4204,15 +4225,22 @@ def create_web_app(
                     _t_slot = globals().get('_TORCH_SLOT_MODEL')
                     globals()['_INFER_FRAME_SEQ'] = int(globals().get('_INFER_FRAME_SEQ', 0)) + 1
                     _seq_now = globals()['_INFER_FRAME_SEQ']
+                    _is_cloud_cpu = (_t_dev == 'cpu' and os.environ.get('DSMART_CLOUD_MODE', '') == '1')
 
                     try:
                         import torch as _th_inf
                         if _t_dev != 'cpu':
                             _th_inf.backends.cudnn.benchmark = False
+                        elif _is_cloud_cpu and not globals().get('_TORCH_CPU_THREADS_CONFIGURED', False):
+                            try:
+                                _th_inf.set_num_threads(2)
+                            except Exception:
+                                pass
+                            globals()['_TORCH_CPU_THREADS_CONFIGURED'] = True
                     except Exception:
                         _th_inf = None
 
-                    # Tái sử dụng cache slot 3-class khi camera đứng yên (< 160ms) hoặc xen kẽ 2/3 frame khi đang lia (< 450ms)
+                    # Tái sử dụng cache slot 3-class khi camera đứng yên hoặc xen kẽ 1/2 frame trên Cloud CPU
                     _thumb_s = luma[16:-16:16, 24:-24:16]
                     _prev_slot_cache = globals().get('_LAST_SLOT_3C_CACHE')
                     _now_perf_s = _time.perf_counter()
@@ -4224,26 +4252,27 @@ def create_web_app(
                         _slot_cache_diff = 2.2 if _t_dev == 'cpu' else 1.8
                         if _cache_age_s < _slot_cache_ttl and _cache_diff < _slot_cache_diff:
                             _reuse_slot_cache = True
+                        elif _is_cloud_cpu and (_seq_now % 2 == 0) and _cache_age_s < 4.0 and _cache_diff < 10.0:
+                            _reuse_slot_cache = True
+
+                    def _run_cloud_or_local_yolo():
+                        if _reuse_slot_cache:
+                            r_s = None
+                            slot_3c_dets.extend(list(_prev_slot_cache[2]))
+                        else:
+                            r_s = _t_slot.predict(img, device=_t_dev, conf=0.35, iou=0.45, save=False, verbose=False)[0] if _t_slot is not None else None
+                        r_cm = _t_car_multi.predict(img, device=_t_dev, conf=0.22, iou=0.45, save=False, verbose=False)[0] if _t_car_multi is not None else None
+                        _need_base_car = (not _is_cloud_cpu) or (_seq_now % 3 == 1) or (r_cm is None or r_cm.boxes is None or len(r_cm.boxes) < 4)
+                        r_c = _t_car.predict(img, device=_t_dev, conf=0.22, iou=0.45, save=False, verbose=False)[0] if (_need_base_car and _t_car is not None) else None
+                        return r_s, r_cm, r_c
 
                     if _th_inf is not None:
                         with _th_inf.inference_mode():
-                            if _reuse_slot_cache:
-                                _res_s = None
-                                slot_3c_dets = list(_prev_slot_cache[2])
-                                neural_slot_3c_raw_count = len(slot_3c_dets)
-                            else:
-                                _res_s = _t_slot.predict(img, device=_t_dev, conf=0.35, iou=0.45, save=False, verbose=False)[0] if _t_slot is not None else None
-                            _res_cm = _t_car_multi.predict(img, device=_t_dev, conf=0.22, iou=0.45, save=False, verbose=False)[0] if _t_car_multi is not None else None
-                            _res_c = _t_car.predict(img, device=_t_dev, conf=0.22, iou=0.45, save=False, verbose=False)[0] if _t_car is not None else None
+                            _res_s, _res_cm, _res_c = _run_cloud_or_local_yolo()
                     else:
-                        if _reuse_slot_cache:
-                            _res_s = None
-                            slot_3c_dets = list(_prev_slot_cache[2])
-                            neural_slot_3c_raw_count = len(slot_3c_dets)
-                        else:
-                            _res_s = _t_slot.predict(img, device=_t_dev, conf=0.35, iou=0.45, save=False, verbose=False)[0] if _t_slot is not None else None
-                        _res_cm = _t_car_multi.predict(img, device=_t_dev, conf=0.22, iou=0.45, save=False, verbose=False)[0] if _t_car_multi is not None else None
-                        _res_c = _t_car.predict(img, device=_t_dev, conf=0.22, iou=0.45, save=False, verbose=False)[0] if _t_car is not None else None
+                        _res_s, _res_cm, _res_c = _run_cloud_or_local_yolo()
+                    if _reuse_slot_cache:
+                        neural_slot_3c_raw_count = len(slot_3c_dets)
 
                 def _is_valid_neural_car(_bx1, _by1, _bx2, _by2, _cf, _is_multi=False):
                     _bx1, _by1 = max(0, _bx1), max(0, _by1)
@@ -6537,8 +6566,8 @@ def create_web_app(
                         if ov_min > max_pretrim_ov or iou > max_pretrim_iou:
                             suppressed = True
                             break
-                        if dot_v < 0.80 and not both_occ:
-                            if ov_min > 0.015 or iou > iou_thresh:
+                        if dot_v < 0.80:
+                            if ov_min > (0.03 if both_occ else 0.015) or iou > (0.02 if both_occ else iou_thresh):
                                 suppressed = True
                                 break
                             continue
@@ -6617,10 +6646,10 @@ def create_web_app(
                             kv0, kv1 = float(np.min(kvs)), float(np.max(kvs))
                             if dv > 0:
                                 if kv1 > fr_c['v0'] - gap:
-                                    fr_c['v0'] = max(fr_c['v0'], (0.5 * (fr_c['v0'] + kv1) + gap * 0.6) if sym_split else (kv1 + gap))
+                                    fr_c['v0'] = max(fr_c['v0'], kv1 + gap)
                             else:
                                 if kv0 < fr_c['v1'] + gap:
-                                    fr_c['v1'] = min(fr_c['v1'], (0.5 * (fr_c['v1'] + kv0) - gap * 0.6) if sym_split else (kv0 - gap))
+                                    fr_c['v1'] = min(fr_c['v1'], kv0 - gap)
 
                         new_w = fr_c['u1'] - fr_c['u0']
                         new_l = fr_c['v1'] - fr_c['v0']
@@ -6810,6 +6839,8 @@ def create_web_app(
                 if _has_black_border and _ii_mean(_ii_blk, _by0_f, _by1_f, _bx0_f, _bx1_f) > 0.15:
                     continue
                 if _ii_mean(_ii_fol, _by0_f, _by1_f, _bx0_f, _bx1_f) > 0.38:
+                    continue
+                if _ii_mean(_ii_blue_ct, _by0_f, _by1_f, _bx0_f, _bx1_f) > 0.12 or _ii_mean(_ii_teal_ct, _by0_f, _by1_f, _bx0_f, _bx1_f) > 0.18:
                     continue
                 if float(cv2.contourArea(np.array(_pts_f, dtype=np.float32))) < 1500.0:
                     continue

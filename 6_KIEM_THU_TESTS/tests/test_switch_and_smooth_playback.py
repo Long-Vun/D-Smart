@@ -166,7 +166,7 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
         html_src = (ROOT / "1_MO_WEB" / "d_smart_park_web.html").read_text(encoding="utf-8")
 
         self.assertLess(len(html_src.encode("utf-8")), 160000)
-        self.assertIn("dsmart_app.js?v=20261214i", html_src)
+        self.assertIn("dsmart_app.js?v=20261214k", html_src)
         self.assertIn("btnApWebSerial", html_src)
         self.assertIn("aspect-video", html_src)
         self.assertNotIn("max-w-[1031px]", html_src)
@@ -204,10 +204,15 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
         self.assertIn("_lastBackendAppliedFrameId", app_js)
         self.assertIn("_lastBackendRttMs", app_js)
         self.assertIn("isSlowCloudBackend", app_js)
+        self.assertIn("cumDx1280", app_js)
+        self.assertIn("reqCapCumDx", app_js)
+        self.assertIn("isSlowCloud", app_js)
+        self.assertIn("rtSevereMismatch", app_js)
         self.assertNotIn("const curFrame = appState.dynamicVideoDetections?.frame_id || 0;", app_js)
 
         srv_src = (ROOT / "1_MO_WEB" / "d_smart_park_web_server.py").read_text(encoding="utf-8")
         self.assertIn("cap.grab()", srv_src)
+        self.assertIn("_is_cloud_cpu", srv_src)
 
     def test_server_video_chunk_session_sequential_and_forward_skip_frames(self):
         import cv2
