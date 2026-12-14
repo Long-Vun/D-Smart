@@ -101,6 +101,28 @@ SLOT_CONF_THRESH = 0.42
 NMS_IOU_THRESH = 0.45
 
 # ==============================================================================
+# CAU HINH TRUYEN DU LIEU NHAN DIEN QUA EBYTE E01-2G4M27SX (nRF24L01P + PA/LNA 2.4GHz)
+# [K230 Mini] --(18B Binary + CRC16)--> [E01-2G4M27SX] ~~~> [ESP32 + E01 RX] --(JSON USB)--> [Web]
+# LUU Y NGUON: E01-2G4M27SX BAT BUOC DUNG NGUON 3.3V DOC LAP >= 1.5A + TU 100uF (KHONG CAP 5V!)
+# ==============================================================================
+RF_E01_ENABLED = False               # Doi thanh True khi gan module E01-2G4M27SX len K230 Mini
+RF_E01_TRANSPORT = "e01_spi"         # "e01_spi" (SPI truc tiep nRF24) | "uart" (xuat 18B Binary+CRC16 ra UART)
+RF_E01_CHANNEL = 108                 # 2508 MHz (tranh bang Wi-Fi 2.4GHz, khop ESP32 RX)
+RF_E01_PIPE_ADDR = b"DSP01"          # 5-byte dia chi khop voi code ESP32 Ground RX
+RF_E01_PA_LEVEL = 1                  # 0=MIN, 1=LOW (test ban <3m), 2=HIGH, 3=MAX (27dBm/500mW bay ngoai troi)
+RF_E01_LIVE_INTERVAL_SEC = 1.0       # Chu ky phat goi 18-byte LIVE khi dang bay
+RF_E01_LAP_REPEAT = 3                # Gui lap 3 lan goi LAP_COMPLETE khi chot vong de chong rot goi
+RF_E01_SPI_ID = 1
+RF_E01_PIN_CSN = 14
+RF_E01_PIN_SCK = 15
+RF_E01_PIN_MOSI = 16
+RF_E01_PIN_MISO = 17
+RF_E01_PIN_CE = 18
+RF_E01_USE_SOFT_SPI = False
+RF_E01_UART_ID = 2
+RF_E01_UART_BAUD = 115200
+
+# ==============================================================================
 # BẢNG ĐIỀU KHIỂN BẬT/TẮT 2 KÊNH ĐỘC LẬP (dùng 1 trong 2 hoặc cả 2 cùng hoạt động)
 #   - STREAM_ENABLED    : gửi luồng hình ảnh MJPEG về web (/api/k230/push_raw)
 #   - TELEMETRY_ENABLED : chạy KPU + gửi dữ liệu số Xe/Ô trống về web (/api/k230/telemetry)
@@ -856,6 +878,780 @@ def evaluate_occupancy_on_k230(cached_slots, vehicles, state_store=None):
     return updated_slots, counts
 
 
+def _k230_slot_prefix(sid):
+    s = str(sid or "").strip()
+    if not s:
+        return ""
+    for sep in ("-", "_", ":"):
+        pos = s.find(sep)
+        if pos > 0:
+            return s[:pos].strip()
+    return s
+
+
+def _k230_median(vals):
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    n = len(s)
+    m = n // 2
+    if n % 2 == 1:
+        return float(s[m])
+    return 0.5 * (float(s[m - 1]) + float(s[m]))
+
+
+class K230PatrolLapAccumulator:
+    """Bo suy luan Bayesian + Constellation toan bai MicroPython-safe cho moi vong tuan tra UAV."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.lap_number = getattr(self, "lap_number", 0) + 1
+        self.frames_scanned = 0
+        self.valid_frames = 0
+        self.world_cam_x = 0.0
+        self.world_cam_y = 0.0
+        self.prev_anchors = []
+        self.last_scan_vehicles = 0
+        self.last_scan_slots = 0
+        self.last_scan_occupied = 0
+        self.last_scan_free = 0
+        self.slot_registry = []
+        self.vehicle_registry = []
+
+    def _estimate_constellation_step(self, cur_anchors):
+        prev_a = self.prev_anchors
+        if len(prev_a) < 2 or len(cur_anchors) < 2:
+            return 0.0, 0.0
+        cands = []
+        for p in prev_a:
+            px, py, pp = p[0], p[1], p[2]
+            for q in cur_anchors:
+                qx, qy, qp = q[0], q[1], q[2]
+                if pp and qp and pp != qp:
+                    continue
+                dx = qx - px
+                dy = qy - py
+                if dx > 125.0 or dx < -125.0 or dy > 125.0 or dy < -125.0:
+                    continue
+                if (dx * dx + dy * dy) > (135.0 * 135.0):
+                    continue
+                cands.append((dx, dy))
+        if not cands:
+            return 0.0, 0.0
+        tol_sq = 18.0 * 18.0
+        n_min = len(prev_a) if len(prev_a) < len(cur_anchors) else len(cur_anchors)
+        req_in = int((0.45 * n_min) + 0.9999)
+        if req_in < 2:
+            req_in = 2
+
+        def _consensus(vx, vy):
+            pairs = []
+            for pi in range(len(prev_a)):
+                p = prev_a[pi]
+                for qi in range(len(cur_anchors)):
+                    q = cur_anchors[qi]
+                    if p[2] and q[2] and p[2] != q[2]:
+                        continue
+                    dxv = q[0] - p[0]
+                    dyv = q[1] - p[1]
+                    ex = dxv - vx
+                    ey = dyv - vy
+                    esq = ex * ex + ey * ey
+                    if esq <= tol_sq:
+                        pairs.append((esq, pi, qi, dxv, dyv))
+            pairs.sort(key=lambda item: item[0])
+            up = set()
+            uq = set()
+            dxs = []
+            dys = []
+            esum = 0.0
+            for item in pairs:
+                pi = item[1]
+                qi = item[2]
+                if pi in up or qi in uq:
+                    continue
+                up.add(pi)
+                uq.add(qi)
+                dxs.append(item[3])
+                dys.append(item[4])
+                esum += item[0]
+            return len(dxs), esum, dxs, dys
+
+        sampled = []
+        for vx, vy in cands:
+            dup = False
+            for sx, sy in sampled:
+                if abs(vx - sx) < 6.0 and abs(vy - sy) < 6.0:
+                    dup = True
+                    break
+            if not dup:
+                sampled.append((vx, vy))
+            if len(sampled) >= 48:
+                break
+
+        best_cnt = 0
+        best_err = 1e18
+        best_dxs = []
+        best_dys = []
+        for vx, vy in sampled:
+            cnt, esum, dxs, dys = _consensus(vx, vy)
+            if cnt > best_cnt or (cnt == best_cnt and esum < best_err):
+                best_cnt = cnt
+                best_err = esum
+                best_dxs = dxs
+                best_dys = dys
+
+        if best_cnt < req_in or not best_dxs:
+            return 0.0, 0.0
+        mdx = _k230_median(best_dxs)
+        mdy = _k230_median(best_dys)
+        if (mdx * mdx + mdy * mdy) < 100.0:
+            return 0.0, 0.0
+        zcnt, _, _, _ = _consensus(0.0, 0.0)
+        if zcnt >= best_cnt - 1:
+            return 0.0, 0.0
+        return mdx, mdy
+
+    def update(self, vehicles, slots, scene_ok=True):
+        self.frames_scanned += 1
+        v_list = vehicles or []
+        s_list = slots or []
+        if not scene_ok:
+            self.prev_anchors = []
+            self.last_scan_vehicles = 0
+            self.last_scan_slots = 0
+            self.last_scan_occupied = 0
+            self.last_scan_free = 0
+            return
+        cur_occ = 0
+        for s in s_list:
+            if s.get("occupancy") == "occupied" or s.get("candidate_vehicle_ids"):
+                cur_occ += 1
+        self.last_scan_vehicles = len(v_list)
+        self.last_scan_slots = len(s_list)
+        self.last_scan_occupied = cur_occ
+        self.last_scan_free = max(0, len(s_list) - cur_occ)
+        self.valid_frames += 1
+        fidx = self.valid_frames
+
+        cur_slots = []
+        cur_anchors = []
+        for s in s_list:
+            pts = s.get("polygon") or s.get("polygon_xy") or s.get("corners") or []
+            if not pts:
+                continue
+            sx_sum = 0.0
+            sy_sum = 0.0
+            cnt_p = 0
+            for p in pts:
+                if len(p) >= 2:
+                    sx_sum += float(p[0])
+                    sy_sum += float(p[1])
+                    cnt_p += 1
+            if cnt_p == 0:
+                continue
+            cx = sx_sum / float(cnt_p)
+            cy = sy_sum / float(cnt_p)
+            sid = str(s.get("slot_id") or "")
+            cur_anchors.append((cx, cy, _k230_slot_prefix(sid)))
+            cur_slots.append((s, cx, cy, sid))
+
+        cur_vehs = []
+        for v in v_list:
+            bx = v.get("bbox") or v.get("bbox_xyxy") or []
+            if len(bx) < 4:
+                continue
+            vx = 0.5 * (float(bx[0]) + float(bx[2]))
+            vy = 0.5 * (float(bx[1]) + float(bx[3]))
+            cur_vehs.append((v, vx, vy))
+
+        sdx, sdy = self._estimate_constellation_step(cur_anchors)
+        self.world_cam_x += sdx
+        self.world_cam_y += sdy
+        self.prev_anchors = cur_anchors
+
+        slot_items = []
+        for s, cx, cy, sid in cur_slots:
+            slot_items.append((s, cx - self.world_cam_x, cy - self.world_cam_y, sid))
+
+        veh_items = []
+        for v, vx, vy in cur_vehs:
+            veh_items.append((v, vx - self.world_cam_x, vy - self.world_cam_y))
+
+        # 1-to-1 matching + Bayesian occupancy log-odds for slots
+        thr_s = 52.0
+        same_s = 42.0
+        spairs = []
+        for di in range(len(slot_items)):
+            _, wx, wy, sid = slot_items[di]
+            for ri in range(len(self.slot_registry)):
+                rec = self.slot_registry[ri]
+                d = math.sqrt((wx - rec["cx"]) * (wx - rec["cx"]) + (wy - rec["cy"]) * (wy - rec["cy"]))
+                if sid and rec["slot_id"] == sid and d < same_s:
+                    spairs.append((d * 0.7, di, ri))
+                elif d < thr_s:
+                    spairs.append((d, di, ri))
+        spairs.sort(key=lambda x: x[0])
+        u_sd = set()
+        u_sr = set()
+        for item_p in spairs:
+            di = item_p[1]
+            ri = item_p[2]
+            if di in u_sd or ri in u_sr:
+                continue
+            u_sd.add(di)
+            u_sr.add(ri)
+            s, wx, wy, _ = slot_items[di]
+            rec = self.slot_registry[ri]
+            is_occ = bool(s.get("occupancy") == "occupied" or s.get("candidate_vehicle_ids"))
+            conf_s = float(s.get("confidence") or 0.90)
+            if conf_s < 0.55:
+                conf_s = 0.55
+            elif conf_s > 0.98:
+                conf_s = 0.98
+            w_ev = 0.65 + 1.15 * (conf_s - 0.50)
+            has_lnk = bool(s.get("candidate_vehicle_ids") or s.get("vehicle_matches"))
+            if fidx - rec["last_frame"] >= 6:
+                rec["occ_log_odds"] *= 0.55
+            if is_occ:
+                rec["occ_log_odds"] += w_ev + (0.35 if has_lnk else 0.0)
+                if rec["occ_log_odds"] > 6.0:
+                    rec["occ_log_odds"] = 6.0
+            else:
+                rec["occ_log_odds"] -= w_ev
+                if rec["occ_log_odds"] < -6.0:
+                    rec["occ_log_odds"] = -6.0
+            n = rec["seen"] + 1
+            rec["seen"] = n
+            rec["occ_votes"] += 1 if is_occ else 0
+            rec["free_votes"] += 0 if is_occ else 1
+            alpha = 1.0 / float(n if n < 12 else 12)
+            if alpha < 0.08:
+                alpha = 0.08
+            rec["cx"] = rec["cx"] * (1.0 - alpha) + wx * alpha
+            rec["cy"] = rec["cy"] * (1.0 - alpha) + wy * alpha
+            rec["last_frame"] = fidx
+            if len(rec["seen_frames"]) < 512:
+                rec["seen_frames"].add(fidx)
+            if conf_s > rec["max_conf"]:
+                rec["max_conf"] = conf_s
+            if n == 2 and rec["initial_occ"] is None:
+                rec["initial_occ"] = rec["occ_log_odds"] > 0.08
+
+        for di in range(len(slot_items)):
+            if di in u_sd:
+                continue
+            s, wx, wy, sid = slot_items[di]
+            is_occ = bool(s.get("occupancy") == "occupied" or s.get("candidate_vehicle_ids"))
+            conf_s = float(s.get("confidence") or 0.90)
+            if conf_s < 0.55:
+                conf_s = 0.55
+            elif conf_s > 0.98:
+                conf_s = 0.98
+            w_ev = 0.65 + 1.15 * (conf_s - 0.50)
+            has_lnk = bool(s.get("candidate_vehicle_ids") or s.get("vehicle_matches"))
+            self.slot_registry.append({
+                "cx": wx,
+                "cy": wy,
+                "seen": 1,
+                "occ_votes": 1 if is_occ else 0,
+                "free_votes": 0 if is_occ else 1,
+                "occ_log_odds": (w_ev + (0.35 if has_lnk else 0.0)) if is_occ else -w_ev,
+                "initial_occ": None,
+                "max_conf": conf_s,
+                "slot_id": sid,
+                "last_frame": fidx,
+                "seen_frames": set([fidx]),
+            })
+
+        cur_v_linked = set()
+        link_thr_sq = 48.0 * 48.0
+        for vi in range(len(veh_items)):
+            _, wx, wy = veh_items[vi]
+            for _, sxw, syw, _ in slot_items:
+                dx = wx - sxw
+                dy = wy - syw
+                if (dx * dx + dy * dy) <= link_thr_sq:
+                    cur_v_linked.add(vi)
+                    break
+
+        thr_v = 48.0
+        vpairs = []
+        for di in range(len(veh_items)):
+            _, wx, wy = veh_items[di]
+            for ri in range(len(self.vehicle_registry)):
+                rec = self.vehicle_registry[ri]
+                d_mean = math.sqrt((wx - rec["cx"]) * (wx - rec["cx"]) + (wy - rec["cy"]) * (wy - rec["cy"]))
+                d_last = math.sqrt((wx - rec["last_wx"]) * (wx - rec["last_wx"]) + (wy - rec["last_wy"]) * (wy - rec["last_wy"]))
+                d = d_last if d_last < d_mean else d_mean
+                if d < thr_v:
+                    vpairs.append((d, di, ri))
+        vpairs.sort(key=lambda x: x[0])
+        u_vd = set()
+        u_vr = set()
+        for item_p in vpairs:
+            di = item_p[1]
+            ri = item_p[2]
+            if di in u_vd or ri in u_vr:
+                continue
+            u_vd.add(di)
+            u_vr.add(ri)
+            v, wx, wy = veh_items[di]
+            rec = self.vehicle_registry[ri]
+            conf_v = float(v.get("confidence") or 0.85)
+            n = rec["seen"] + 1
+            rec["seen"] = n
+            alpha = 1.0 / float(n if n < 12 else 12)
+            if alpha < 0.08:
+                alpha = 0.08
+            rec["cx"] = rec["cx"] * (1.0 - alpha) + wx * alpha
+            rec["cy"] = rec["cy"] * (1.0 - alpha) + wy * alpha
+            rec["last_wx"] = wx
+            rec["last_wy"] = wy
+            if di in cur_v_linked:
+                rec["linked_slot_hits"] += 1
+            if len(rec["seen_frames"]) < 512:
+                rec["seen_frames"].add(fidx)
+            if conf_v > rec["max_conf"]:
+                rec["max_conf"] = conf_v
+
+        for di in range(len(veh_items)):
+            if di in u_vd:
+                continue
+            v, wx, wy = veh_items[di]
+            conf_v = float(v.get("confidence") or 0.85)
+            self.vehicle_registry.append({
+                "cx": wx,
+                "cy": wy,
+                "first_wx": wx,
+                "first_wy": wy,
+                "last_wx": wx,
+                "last_wy": wy,
+                "seen": 1,
+                "max_conf": conf_v,
+                "linked_slot_hits": 1 if di in cur_v_linked else 0,
+                "seen_frames": set([fidx]),
+            })
+
+    def build_summary(self, lap_complete=False, trigger_reason="k230_patrol_lap"):
+        min_seen = 2 if self.valid_frames >= 3 else 1
+        conf_slots = [r for r in self.slot_registry if r["seen"] >= min_seen]
+        noise_rej = len(self.slot_registry) - len(conf_slots)
+        if not conf_slots and self.slot_registry and self.valid_frames < 3:
+            conf_slots = list(self.slot_registry)
+            noise_rej = 0
+
+        conf_slots_sorted = sorted(conf_slots, key=lambda r: (r["seen"], r["max_conf"]), reverse=True)
+        merged_slots = []
+        dup_merged = 0
+        merge_s_sq = 48.0 * 48.0
+        for rec in conf_slots_sorted:
+            merged = False
+            for m in merged_slots:
+                if not m["seen_frames"].isdisjoint(rec["seen_frames"]):
+                    continue
+                dx = rec["cx"] - m["cx"]
+                dy = rec["cy"] - m["cy"]
+                if (dx * dx + dy * dy) < merge_s_sq:
+                    tw = float(m["seen"] + rec["seen"])
+                    m["cx"] = (m["cx"] * m["seen"] + rec["cx"] * rec["seen"]) / (tw if tw > 1.0 else 1.0)
+                    m["cy"] = (m["cy"] * m["seen"] + rec["cy"] * rec["seen"]) / (tw if tw > 1.0 else 1.0)
+                    m["seen"] += rec["seen"]
+                    m["seen_frames"].update(rec["seen_frames"])
+                    if rec["last_frame"] > m["last_frame"]:
+                        m["occ_log_odds"] = rec["occ_log_odds"] + 0.35 * m["occ_log_odds"]
+                        m["last_frame"] = rec["last_frame"]
+                    else:
+                        m["occ_log_odds"] = m["occ_log_odds"] + 0.35 * rec["occ_log_odds"]
+                    dup_merged += 1
+                    merged = True
+                    break
+            if not merged:
+                merged_slots.append({
+                    "cx": rec["cx"],
+                    "cy": rec["cy"],
+                    "seen": rec["seen"],
+                    "occ_log_odds": rec["occ_log_odds"],
+                    "initial_occ": rec.get("initial_occ"),
+                    "last_frame": rec["last_frame"],
+                    "max_conf": rec["max_conf"],
+                    "seen_frames": set(rec["seen_frames"]),
+                })
+
+        conf_vehs = [r for r in self.vehicle_registry if r["seen"] >= min_seen]
+        noise_rej += len(self.vehicle_registry) - len(conf_vehs)
+        if not conf_vehs and self.vehicle_registry and self.valid_frames < 3:
+            conf_vehs = list(self.vehicle_registry)
+
+        stat_vehs = []
+        trans_filt = 0
+        move_sq = 110.0 * 110.0
+        for r in conf_vehs:
+            dx = r["last_wx"] - r["first_wx"]
+            dy = r["last_wy"] - r["first_wy"]
+            if r["linked_slot_hits"] == 0 and (dx * dx + dy * dy) > move_sq:
+                trans_filt += 1
+                continue
+            stat_vehs.append(r)
+
+        stat_sorted = sorted(stat_vehs, key=lambda r: (r["seen"], r["max_conf"]), reverse=True)
+        merged_vehs = []
+        merge_v_sq = 44.0 * 44.0
+        for rec in stat_sorted:
+            merged = False
+            for m in merged_vehs:
+                if not m["seen_frames"].isdisjoint(rec["seen_frames"]):
+                    continue
+                dx = rec["cx"] - m["cx"]
+                dy = rec["cy"] - m["cy"]
+                if (dx * dx + dy * dy) < merge_v_sq:
+                    tw = float(m["seen"] + rec["seen"])
+                    m["cx"] = (m["cx"] * m["seen"] + rec["cx"] * rec["seen"]) / (tw if tw > 1.0 else 1.0)
+                    m["cy"] = (m["cy"] * m["seen"] + rec["cy"] * rec["seen"]) / (tw if tw > 1.0 else 1.0)
+                    m["seen"] += rec["seen"]
+                    m["seen_frames"].update(rec["seen_frames"])
+                    dup_merged += 1
+                    merged = True
+                    break
+            if not merged:
+                merged_vehs.append({
+                    "cx": rec["cx"],
+                    "cy": rec["cy"],
+                    "seen": rec["seen"],
+                    "max_conf": rec["max_conf"],
+                    "seen_frames": set(rec["seen_frames"]),
+                })
+
+        unslotted = 0
+        match_sq = 48.0 * 48.0
+        for vr in merged_vehs:
+            best_s = None
+            best_dsq = match_sq
+            for sr in merged_slots:
+                dx = vr["cx"] - sr["cx"]
+                dy = vr["cy"] - sr["cy"]
+                dsq = dx * dx + dy * dy
+                if dsq < best_dsq:
+                    best_dsq = dsq
+                    best_s = sr
+            if best_s is not None:
+                if best_s["occ_log_odds"] > -1.0 and best_s["occ_log_odds"] <= 0.12 and vr["seen"] >= min_seen and vr["max_conf"] >= 0.65:
+                    best_s["occ_log_odds"] += 0.9
+            else:
+                unslotted += 1
+
+        occ_cnt = 0
+        rev_changes = 0
+        for sr in merged_slots:
+            is_occ_f = sr["occ_log_odds"] > 0.08
+            if is_occ_f:
+                occ_cnt += 1
+            if sr.get("initial_occ") is not None and is_occ_f != bool(sr["initial_occ"]):
+                rev_changes += 1
+
+        tot_s = len(merged_slots)
+        free_cnt = max(0, tot_s - occ_cnt)
+        tot_v = occ_cnt + unslotted
+        return {
+            "lap_complete": bool(lap_complete),
+            "trigger_reason": trigger_reason,
+            "lap_number": self.lap_number,
+            "frames_scanned": self.frames_scanned,
+            "valid_frames": self.valid_frames,
+            "total_vehicles": tot_v,
+            "total_slots": tot_s,
+            "occupied_slots": occ_cnt,
+            "free_slots": free_cnt,
+            "aggregation_method": "spatiotemporal_bayesian_constellation_v2",
+            "reasoning": {
+                "coord_frame": "world_px",
+                "duplicates_merged": dup_merged,
+                "noise_rejected": noise_rej,
+                "transient_filtered": trans_filt,
+                "revisit_state_changes": rev_changes,
+                "unslotted_vehicles": unslotted,
+            },
+            "last_scan": {
+                "vehicles": self.last_scan_vehicles,
+                "total_slots": self.last_scan_slots,
+                "occupied_slots": self.last_scan_occupied,
+                "free_slots": self.last_scan_free,
+            },
+        }
+
+
+def e01_crc16_ccitt(data):
+    """CRC-16/CCITT-FALSE (init=0xFFFF, poly=0x1021) tuong thich 100% ESP32 & Server Python."""
+    crc = 0xFFFF
+    for b in data:
+        crc ^= (b & 0xFF) << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return crc
+
+
+def _e01_clamp_int(val, hi):
+    try:
+        iv = int(round(float(val)))
+        if iv < 0:
+            return 0
+        if iv > hi:
+            return hi
+        return iv
+    except Exception:
+        return 0
+
+
+def pack_e01_rf_packet(
+    msg_type,
+    lap_number,
+    frames_scanned,
+    total_vehicles,
+    total_slots,
+    occupied_slots,
+    free_slots,
+    last_scan_vehicles=0,
+    last_scan_free=0,
+    duration_sec=0.0,
+    seq=0,
+):
+    """Dong goi 18-byte Binary co dinh + CRC16 phat qua E01-2G4M27SX (giai ma boi ESP32 RX)."""
+    try:
+        import ustruct as _st  # type: ignore
+    except ImportError:
+        import struct as _st
+    dur_ds = _e01_clamp_int(float(duration_sec or 0.0) * 10.0, 65535)
+    body = _st.pack(
+        "<BBBBHBBBBBBHH",
+        0xAA,
+        0x55,
+        _e01_clamp_int(msg_type, 255),
+        _e01_clamp_int(lap_number, 255),
+        _e01_clamp_int(frames_scanned, 65535),
+        _e01_clamp_int(total_vehicles, 255),
+        _e01_clamp_int(total_slots, 255),
+        _e01_clamp_int(occupied_slots, 255),
+        _e01_clamp_int(free_slots, 255),
+        _e01_clamp_int(last_scan_vehicles, 255),
+        _e01_clamp_int(last_scan_free, 255),
+        dur_ds,
+        _e01_clamp_int(seq, 65535),
+    )
+    crc = e01_crc16_ccitt(body)
+    return body + _st.pack("<H", crc)
+
+
+def unpack_e01_rf_packet(raw):
+    """Giai ma goi 18-byte E01 va kiem tra Sync (0xAA 0x55) + CRC16."""
+    if raw is None or len(raw) != 18:
+        return None
+    if raw[0] != 0xAA or raw[1] != 0x55:
+        return None
+    try:
+        import ustruct as _st  # type: ignore
+    except ImportError:
+        import struct as _st
+    rx_crc = _st.unpack("<H", raw[16:18])[0]
+    if e01_crc16_ccitt(raw[:16]) != rx_crc:
+        return None
+    vals = _st.unpack("<BBBBHBBBBBBHH", raw[:16])
+    return {
+        "msg_type": int(vals[2]),
+        "lap_number": int(vals[3]),
+        "frames_scanned": int(vals[4]),
+        "total_vehicles": int(vals[5]),
+        "total_slots": int(vals[6]),
+        "occupied_slots": int(vals[7]),
+        "free_slots": int(vals[8]),
+        "last_scan_vehicles": int(vals[9]),
+        "last_scan_free": int(vals[10]),
+        "duration_sec": round(float(vals[11]) / 10.0, 1),
+        "seq": int(vals[12]),
+    }
+
+
+class K230E01Transmitter:
+    """Driver MicroPython nhe phat 18B Binary + CRC16 qua E01-2G4M27SX (SPI) hoac UART."""
+
+    def __init__(self):
+        self.ready = False
+        self.transport = RF_E01_TRANSPORT
+        self.seq = 0
+        self.sent_packets = 0
+        self.spi = None
+        self.soft_spi = False
+        self.csn = None
+        self.ce = None
+        self.pin_sck = None
+        self.pin_mosi = None
+        self.pin_miso = None
+        self.uart = None
+        if RF_E01_ENABLED and K230_HARDWARE:
+            self._init_hw()
+
+    def _sleep_us(self, us):
+        if hasattr(time, "sleep_us"):
+            time.sleep_us(us)
+        else:
+            time.sleep(float(us) / 1000000.0)
+
+    def _xfer(self, tx_bytes):
+        if not self.soft_spi and self.spi is not None:
+            rx = bytearray(len(tx_bytes))
+            self.spi.write_readinto(tx_bytes, rx)
+            return rx
+        rx = bytearray(len(tx_bytes))
+        for i, b in enumerate(tx_bytes):
+            in_b = 0
+            for bit in range(7, -1, -1):
+                self.pin_mosi.value((b >> bit) & 1)
+                self.pin_sck.value(1)
+                in_b = (in_b << 1) | (self.pin_miso.value() & 1)
+                self.pin_sck.value(0)
+            rx[i] = in_b
+        return rx
+
+    def _reg_write(self, reg, val):
+        self.csn.value(0)
+        if isinstance(val, (bytes, bytearray)):
+            self._xfer(bytes([0x20 | (reg & 0x1F)]) + val)
+        else:
+            self._xfer(bytes([0x20 | (reg & 0x1F), int(val) & 0xFF]))
+        self.csn.value(1)
+
+    def _reg_read(self, reg):
+        self.csn.value(0)
+        rx = self._xfer(bytes([reg & 0x1F, 0xFF]))
+        self.csn.value(1)
+        return rx[1]
+
+    def _cmd(self, opcode, data=None):
+        self.csn.value(0)
+        buf = bytes([opcode]) if data is None else (bytes([opcode]) + data)
+        rx = self._xfer(buf)
+        self.csn.value(1)
+        return rx
+
+    def _init_hw(self):
+        try:
+            from machine import FPIOA, Pin  # type: ignore
+            fp = FPIOA()
+            if self.transport == "uart":
+                from machine import UART  # type: ignore
+                self.uart = UART(RF_E01_UART_ID, baudrate=RF_E01_UART_BAUD)
+                self.ready = True
+                print("[K230-E01] UART Binary+CRC16 mode READY (UART%d @ %d)" % (RF_E01_UART_ID, RF_E01_UART_BAUD))
+                return
+
+            fp.set_function(RF_E01_PIN_CE, getattr(fp, "GPIO%d" % RF_E01_PIN_CE))
+            fp.set_function(RF_E01_PIN_CSN, getattr(fp, "GPIO%d" % RF_E01_PIN_CSN))
+            self.ce = Pin(RF_E01_PIN_CE, Pin.OUT, value=0)
+            self.csn = Pin(RF_E01_PIN_CSN, Pin.OUT, value=1)
+
+            if not RF_E01_USE_SOFT_SPI:
+                try:
+                    from machine import SPI  # type: ignore
+                    self.spi = SPI(RF_E01_SPI_ID, baudrate=2000000, polarity=0, phase=0, bits=8)
+                except Exception:
+                    self.spi = None
+            if self.spi is None:
+                fp.set_function(RF_E01_PIN_SCK, getattr(fp, "GPIO%d" % RF_E01_PIN_SCK))
+                fp.set_function(RF_E01_PIN_MOSI, getattr(fp, "GPIO%d" % RF_E01_PIN_MOSI))
+                fp.set_function(RF_E01_PIN_MISO, getattr(fp, "GPIO%d" % RF_E01_PIN_MISO))
+                self.pin_sck = Pin(RF_E01_PIN_SCK, Pin.OUT, value=0)
+                self.pin_mosi = Pin(RF_E01_PIN_MOSI, Pin.OUT, value=0)
+                self.pin_miso = Pin(RF_E01_PIN_MISO, Pin.IN)
+                self.soft_spi = True
+
+            self._reg_write(0x00, 0x0E)  # CONFIG: PWR_UP=1, EN_CRC=1, CRCO=1 (16-bit), PTX
+            self._sleep_us(2000)
+            self._reg_write(0x01, 0x01)  # EN_AA: Auto-ACK pipe 0
+            self._reg_write(0x03, 0x03)  # SETUP_AW: 5-byte addr
+            self._reg_write(0x04, 0x5F)  # SETUP_RETR: 1500us delay, 15 retries
+            self._reg_write(0x05, int(RF_E01_CHANNEL) & 0x7F)
+            pa_bits = (int(RF_E01_PA_LEVEL) & 0x03) << 1
+            self._reg_write(0x06, 0x20 | pa_bits)  # 250kbps + PA level
+            self._reg_write(0x10, RF_E01_PIPE_ADDR[:5])  # TX_ADDR
+            self._reg_write(0x0A, RF_E01_PIPE_ADDR[:5])  # RX_ADDR_P0
+            self._reg_write(0x11, 18)    # RX_PW_P0 = 18 bytes
+            self._reg_write(0x07, 0x70)  # Clear IRQ flags
+            self._cmd(0xE1)              # FLUSH_TX
+            chk_ch = self._reg_read(0x05)
+            self.ready = (chk_ch == (int(RF_E01_CHANNEL) & 0x7F))
+            print("[K230-E01] SPI E01-2G4M27SX %s (CH=%d, SoftSPI=%s)" % ("READY" if self.ready else "ERR", chk_ch, self.soft_spi))
+        except Exception as exc_rf:
+            print("[K230-E01] Chua khoi tao duoc E01:", exc_rf)
+            self.ready = False
+
+    def send_packet_bytes(self, pkt_bytes):
+        if not self.ready:
+            return False
+        if self.uart is not None:
+            try:
+                self.uart.write(pkt_bytes)
+                self.sent_packets += 1
+                return True
+            except Exception:
+                return False
+        try:
+            self._reg_write(0x07, 0x70)
+            self._cmd(0xE1)
+            self._cmd(0xA0, pkt_bytes[:18])  # W_TX_PAYLOAD
+            self.ce.value(1)
+            self._sleep_us(20)
+            self.ce.value(0)
+            ok = False
+            for _ in range(12):
+                st = self._reg_read(0x07)
+                if st & 0x20:  # TX_DS
+                    ok = True
+                    break
+                if st & 0x10:  # MAX_RT
+                    self._cmd(0xE1)
+                    break
+                self._sleep_us(800)
+            self._reg_write(0x07, 0x70)
+            if ok:
+                self.sent_packets += 1
+            return ok
+        except Exception:
+            return False
+
+    def _pack_from_summary(self, msg_type, summary, duration_sec=0.0):
+        self.seq = (self.seq + 1) & 0xFFFF
+        ls = summary.get("last_scan") or {}
+        return pack_e01_rf_packet(
+            msg_type=msg_type,
+            lap_number=summary.get("lap_number", 1),
+            frames_scanned=summary.get("frames_scanned", 0),
+            total_vehicles=summary.get("total_vehicles", 0),
+            total_slots=summary.get("total_slots", 0),
+            occupied_slots=summary.get("occupied_slots", 0),
+            free_slots=summary.get("free_slots", 0),
+            last_scan_vehicles=ls.get("vehicles", 0),
+            last_scan_free=ls.get("free_slots", 0),
+            duration_sec=duration_sec,
+            seq=self.seq,
+        )
+
+    def send_live(self, summary, duration_sec=0.0):
+        pkt = self._pack_from_summary(1, summary, duration_sec=duration_sec)
+        return self.send_packet_bytes(pkt)
+
+    def send_lap_complete(self, summary, duration_sec=0.0, repeats=RF_E01_LAP_REPEAT):
+        pkt = self._pack_from_summary(2, summary, duration_sec=duration_sec)
+        any_ok = False
+        for _ in range(max(1, int(repeats))):
+            if self.send_packet_bytes(pkt):
+                any_ok = True
+        return any_ok
+
+
 class K230InterleavedEdgeEngine:
     """
     Bộ điều phối Lập lịch xen kẽ 2 model (Interleaved Dual-Model Scheduler) trên CanMV K230 Mini:
@@ -877,6 +1673,7 @@ class K230InterleavedEdgeEngine:
         self.slot_state = {}
         self.slot_missed = {}
         self.slot_hits = {}
+        self.patrol_acc = K230PatrolLapAccumulator()
 
     def should_run_slot_model(self, now_sec):
         if (not self.cached_slots) and self.slot_runs_count == 0:
@@ -989,6 +1786,7 @@ class K230InterleavedEdgeEngine:
         self.cached_primitives = {"corners": [], "horizontal_lines": [], "vertical_lines": []}
         self.slot_missed = {}
         self.slot_hits = {}
+        self.patrol_acc = K230PatrolLapAccumulator()
         self.slot_state = {}
 
     def update_slot_layout(self, corners, h_lines, v_lines, now_sec):
@@ -1008,6 +1806,7 @@ class K230InterleavedEdgeEngine:
         occ_sig = "|".join(f"{s['slot_index']}:{s['occupancy']}" for s in updated_slots)
         state_changed = (occ_sig != self.last_occupancy_signature)
         self.last_occupancy_signature = occ_sig
+        self.patrol_acc.update(vehicles, updated_slots, scene_ok=True)
 
         return {
             "schema": "dsmart.k230.edge.telemetry.v1",
@@ -1030,6 +1829,7 @@ class K230InterleavedEdgeEngine:
             "vehicles": vehicles,
             "slots": updated_slots,
             "kpu_primitives": self.cached_primitives,
+            "patrol_lap": self.patrol_acc.build_summary(lap_complete=False),
         }
 
 
@@ -1867,6 +2667,12 @@ def run_pc_edge_telemetry_simulation(server_url, mode="stream_and_telemetry", fp
             kpu_exec_ms=kpu_ms,
             mode=mode,
         )
+        if frame_id > 0 and (frame_id % 120 == 0):
+            packet["patrol_lap"] = engine.patrol_acc.build_summary(
+                lap_complete=True, trigger_reason="k230_sim_lap_complete"
+            )
+            packet["patrol_lap_complete"] = True
+            engine.patrol_acc.reset()
 
         # Trong chế độ telemetry_only: tuyệt đối không gửi ảnh (0 byte ảnh)
         # Trong chế độ hybrid_event: chỉ gửi kèm snapshot khi có sự kiện đổi trạng thái ô đỗ hoặc mỗi 2.5s
@@ -2333,6 +3139,8 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
             _k230_boot_log("[K230-CLOUD] Bat che do day H.264 ra Server Cloud (WS) -> %s" % active_srv_url)
 
         raw_stream_cli = _KeepAliveRawStreamClient(active_srv_url, DEVICE_KEY)
+        rf_tx = K230E01Transmitter() if RF_E01_ENABLED else None
+        last_rf_live_sec = -10.0
         frame_idx = 0
         t_boot = time.ticks_ms() if hasattr(time, "ticks_ms") else int(time.time() * 1000)
         last_snap_sec = 0.0
@@ -2537,6 +3345,10 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
                         pkt["jpeg_base64"] = _b64_encode_ascii(bytes(jpg.bytearray()))
                         pkt["snapshot_attached"] = True
                         last_snap_sec = now_sec
+
+                    if rf_tx is not None and rf_tx.ready and (pkt["state_changed"] or (now_sec - last_rf_live_sec) >= RF_E01_LIVE_INTERVAL_SEC):
+                        last_rf_live_sec = now_sec
+                        rf_tx.send_live(pkt.get("patrol_lap") or {}, duration_sec=now_sec)
 
                     if now_sec >= net_backoff_until and (
                         pkt["state_changed"] or (now_sec - last_tel_sec) >= (1.0 / TELEMETRY_MAX_HZ)

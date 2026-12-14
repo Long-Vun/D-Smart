@@ -1,0 +1,26 @@
+services:
+  d-smart-park-web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: d-smart-park-web
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - DSMART_CLOUD_MODE=1
+      - DSMART_NO_PRELOAD=1
+      - DSMART_DB_PATH=/app/data/dsmart_park_web.db
+    volumes:
+      - dsmart_data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+volumes:
+  dsmart_data:

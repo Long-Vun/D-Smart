@@ -3,7 +3,8 @@ FROM python:3.10-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DSMART_CLOUD_MODE=1 \
-    DSMART_NO_PRELOAD=1
+    DSMART_NO_PRELOAD=1 \
+    DSMART_DB_PATH=/app/data/dsmart_park_web.db
 
 WORKDIR /app
 
@@ -14,15 +15,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd --create-home --uid 10001 --shell /bin/false dsmart
 
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch torchvision \
+    && pip install --no-cache-dir -r /app/requirements.txt
 
 COPY 1_MO_WEB /app/1_MO_WEB
 COPY 2_MODELS /app/2_MODELS
 COPY 3_CODE_THUAT_TOAN /app/3_CODE_THUAT_TOAN
 COPY 4_TRAIN_VA_XUAT_MODEL /app/4_TRAIN_VA_XUAT_MODEL
+COPY 5_DATASETS/fpv_dataset_builder.py /app/5_DATASETS/fpv_dataset_builder.py
 COPY 6_KIEM_THU_TESTS /app/6_KIEM_THU_TESTS
 
-RUN chown -R dsmart:dsmart /app/1_MO_WEB
+RUN mkdir -p /app/data && chown -R dsmart:dsmart /app/1_MO_WEB /app/data
 
 USER dsmart
 

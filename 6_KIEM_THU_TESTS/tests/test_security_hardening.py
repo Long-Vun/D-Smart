@@ -278,6 +278,80 @@ class TestDeploymentSecurity(unittest.TestCase):
         finally:
             td.cleanup()
 
+    def test_websocket_endpoints_not_blocked_by_security_headers(self):
+        from fastapi.testclient import TestClient
+
+        env_cfg = {
+            "DSMART_CLOUD_MODE": "1",
+            "DSMART_ADMIN_PASSWORD": "AdminDeployStrong!2026",
+            "DSMART_VIEWER_PASSWORD": "ViewerDeployStrong!2026",
+            "K230_DEVICE_KEY": "CustomEdgeKey!2026",
+            "DSMART_CORS_ORIGINS": "https://park.example.com",
+        }
+        td, app = self._build_app(env_cfg)
+        try:
+            with patch.dict(os.environ, env_cfg, clear=False):
+                with TestClient(app) as client:
+                    r_login = client.post(
+                        "/api/auth/login",
+                        json={"username": "admin_nitro", "password": "AdminDeployStrong!2026"},
+                    )
+                    self.assertEqual(r_login.status_code, 200)
+                    atok = r_login.json()["token"]
+
+                    # 1. Invalid key must be cleanly rejected (close 4401), never 500
+                    with self.assertRaises(Exception):
+                        with client.websocket_connect("/ws/k230/ingest_h264?key=wrong"):
+                            pass
+
+                    # 2. Valid K230 ingest WebSocket accepts and ingests H.264 SPS + PPS + IDR
+                    with client.websocket_connect("/ws/k230/ingest_h264?key=CustomEdgeKey!2026") as ws_in:
+                        hello = ws_in.receive_json()
+                        self.assertEqual(hello.get("status"), "ok")
+                        annexb_idr = (
+                            b"\x00\x00\x00\x01\x67\x4d\x40\x1e"
+                            b"\x00\x00\x00\x01\x68\xee\x3c\x80"
+                            b"\x00\x00\x00\x01\x65\x88\x84\x00\x11\x22"
+                        )
+                        ws_in.send_bytes(annexb_idr)
+                        ctrl_ack = ws_in.receive_json()
+                        self.assertIn("control", ctrl_ack)
+
+                    # 3. Browser H.264 stream WebSocket receives config + keyframe binary packet
+                    with client.websocket_connect(f"/ws/k230/h264?token={atok}") as ws_out:
+                        cfg_msg = ws_out.receive_json()
+                        self.assertEqual(cfg_msg.get("type"), "config")
+                        self.assertEqual(cfg_msg.get("codec"), "avc1.4d401e")
+                        pkt = ws_out.receive_bytes()
+                        self.assertGreater(len(pkt), 9)
+                        self.assertEqual(pkt[0], 1)
+
+                    # 4. ArduPilot telemetry WebSocket accepts and yields initial snapshot
+                    with client.websocket_connect(f"/ws/ardupilot/telemetry?token={atok}") as ws_ap:
+                        ap_msg = ws_ap.receive_json()
+                        self.assertEqual(ap_msg.get("type"), "ardupilot_telemetry")
+                        self.assertIn("ardupilot", ap_msg)
+        finally:
+            td.cleanup()
+
+    def test_frontend_no_admin_credential_storage_or_autofill(self):
+        html_path = ROOT / "1_MO_WEB" / "d_smart_park_web.html"
+        app_js_path = ROOT / "1_MO_WEB" / "assets" / "dsmart_app.js"
+        html_txt = html_path.read_text(encoding="utf-8")
+        app_txt = app_js_path.read_text(encoding="utf-8")
+
+        for secret_tok in ("admin123", "admin_nitro"):
+            self.assertNotIn(secret_tok, html_txt)
+            self.assertNotIn(secret_tok, app_txt)
+
+        self.assertNotIn("btnModalQuickAdmin", html_txt)
+        self.assertNotIn("backdrop-blur-", html_txt)
+        self.assertNotIn("Be Vietnam Pro", html_txt)
+        self.assertNotIn("Be Vietnam Pro", app_txt)
+        self.assertIn("appState.user.role === 'admin'", app_txt)
+        self.assertIn("localStorage.removeItem('dsmart_auth_session')", app_txt)
+        self.assertIn("sess.role === 'admin'", app_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

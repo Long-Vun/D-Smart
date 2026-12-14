@@ -19,8 +19,9 @@ tmp/
 runs/
 gmodel_dump_dir/
 
-# Heavy datasets & regenerable ONNX weights (kept locally, excluded from GitHub)
-5_DATASETS/
+# Heavy datasets & regenerable ONNX weights (keep SHA256-protected builder script tracked)
+5_DATASETS/*
+!5_DATASETS/fpv_dataset_builder.py
 *.onnx
 
 # Large media / archive files (avoid bloating Git history)
@@ -32,7 +33,11 @@ gmodel_dump_dir/
 *.zip
 *.tar.gz
 
-# OS & editor clutter
+# OS, build & editor clutter
 .DS_Store
 Thumbs.db
 .vscode/
+.github/modernize/
+dist/
+build/
+*.egg-info/

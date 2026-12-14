@@ -7,9 +7,11 @@ import math
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 os.environ.setdefault("DSMART_NO_PRELOAD", "1")
 
@@ -243,6 +245,165 @@ class TestArduPilotIntegration(unittest.TestCase):
             self.assertFalse(disc_res["ardupilot"]["connected"])
 
         asyncio.run(run_flow())
+
+    def test_gps_raw_int_fallback_mission_protocol_and_set_home(self):
+        from pymavlink import mavutil
+
+        svc = ArduPilotMavlinkService()
+        # 1. Simulate real-FC GPS_RAW_INT fallback when GLOBAL_POSITION_INT is absent
+        with svc._state_lock:
+            svc._state["connected"] = True
+            svc._state["is_mock"] = False
+
+        class _Msg:
+            def __init__(self, mtype, **kw):
+                self._t = mtype
+                for k, v in kw.items():
+                    setattr(self, k, v)
+
+            def get_type(self):
+                return self._t
+
+        svc._handle_mavlink_message(
+            _Msg("GPS_RAW_INT", fix_type=3, satellites_visible=12, eph=95, lat=210300000, lon=1058500000, alt=15000)
+        )
+        st = svc.get_state()
+        self.assertEqual(st["gps_fix_type"], 3)
+        self.assertTrue(st["gps_ready"])
+        self.assertAlmostEqual(st["lat"], 21.03, places=4)
+        self.assertAlmostEqual(st["lon"], 105.85, places=4)
+        self.assertAlmostEqual(st["home_lat"], 21.03, places=4)
+
+        # 2. GPS2_RAW fallback overrides weaker GPS1 fix_type=1
+        svc._handle_mavlink_message(
+            _Msg("GPS_RAW_INT", fix_type=1, satellites_visible=3, eph=999, lat=0, lon=0, alt=0)
+        )
+        self.assertEqual(svc.get_state()["gps_fix_type"], 1)
+        self.assertFalse(svc.get_state()["gps_ready"])
+        svc._handle_mavlink_message(
+            _Msg("GPS2_RAW", fix_type=3, satellites_visible=11, eph=110, lat=210400000, lon=1058600000, alt=20000)
+        )
+        st2 = svc.get_state()
+        self.assertEqual(st2["gps_fix_type"], 3)
+        self.assertTrue(st2["gps_ready"])
+        self.assertAlmostEqual(st2["lat"], 21.04, places=4)
+
+        # 3. Real FC rejects AUTO when GPS < 3D Fix
+        svc._handle_mavlink_message(
+            _Msg("GPS_RAW_INT", fix_type=2, satellites_visible=6, eph=220, lat=210400000, lon=1058600000, alt=20000)
+        )
+        with self.assertRaises(RuntimeError):
+            svc.set_mode("AUTO")
+
+        # 4. Stubbed real-FC Mission Upload (no premature mission_clear_all, float + int requests, NAV_TAKEOFF on ground)
+        sent_log = []
+
+        class _StubMav:
+            def __init__(self, outer):
+                self.outer = outer
+
+            def mission_clear_all_send(self, *args):
+                sent_log.append(("CLEAR", args))
+
+            def mission_count_send(self, t_sys, t_comp, count, mtype):
+                sent_log.append(("COUNT", count))
+                def _drive():
+                    time.sleep(0.02)
+                    # seq 0 via legacy MISSION_REQUEST (float), rest via MISSION_REQUEST_INT
+                    for idx in range(count):
+                        req_type = "MISSION_REQUEST" if idx == 0 else "MISSION_REQUEST_INT"
+                        svc._handle_mavlink_message(_Msg(req_type, seq=idx))
+                        time.sleep(0.01)
+                    svc._handle_mavlink_message(_Msg("MISSION_ACK", type=0))
+                threading.Thread(target=_drive, daemon=True).start()
+
+            def mission_item_send(self, t_sys, t_comp, seq, frame, cmd, *rest):
+                sent_log.append(("ITEM_FLOAT", seq, cmd))
+
+            def mission_item_int_send(self, t_sys, t_comp, seq, frame, cmd, *rest):
+                sent_log.append(("ITEM_INT", seq, cmd))
+
+        stub_conn = SimpleNamespace(mav=None)
+        stub_conn.mav = _StubMav(stub_conn)
+        svc._conn = stub_conn
+        with svc._state_lock:
+            svc._state["alt_rel_m"] = 0.0
+
+        res = svc.upload_mission([{"lat": 21.041, "lon": 105.861, "alt": 18.0}], auto_rtl=True)
+        self.assertEqual(res["count"], 1)
+        self.assertFalse(any(x[0] == "CLEAR" for x in sent_log))
+        self.assertTrue(any(x[0] == "COUNT" and x[1] == 4 for x in sent_log))
+        self.assertTrue(any(x[0] == "ITEM_FLOAT" and x[1] == 0 for x in sent_log))
+        self.assertTrue(
+            any(x[0] == "ITEM_INT" and x[1] == 1 and x[2] == mavutil.mavlink.MAV_CMD_NAV_TAKEOFF for x in sent_log)
+        )
+        svc._conn = None
+
+        # 5. API set_home RBAC + MOCK AUTO auto-arm & movement using self.app
+        async def call_asgi(method, path, body=None, token=None):
+            raw_body = json.dumps(body).encode("utf-8") if body is not None else b""
+            headers = [(b"host", b"127.0.0.1:8000")]
+            if body is not None:
+                headers.append((b"content-type", b"application/json"))
+            if token:
+                headers.append((b"x-session-token", token.encode("utf-8")))
+            scope = {
+                "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+                "scheme": "http", "method": method, "path": path, "raw_path": path.encode("ascii"),
+                "query_string": b"", "headers": headers,
+                "client": ("127.0.0.1", 12345), "server": ("127.0.0.1", 8000),
+            }
+            sent_body = False
+            resp = {"status": 500, "chunks": []}
+
+            async def receive():
+                nonlocal sent_body
+                if not sent_body:
+                    sent_body = True
+                    return {"type": "http.request", "body": raw_body, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            async def send(msg):
+                if msg["type"] == "http.response.start":
+                    resp["status"] = msg["status"]
+                elif msg["type"] == "http.response.body":
+                    resp["chunks"].append(msg.get("body", b""))
+
+            await self.app(scope, receive, send)
+            raw = b"".join(resp["chunks"])
+            return resp["status"], json.loads(raw.decode("utf-8")) if raw else {}
+
+        async def run_mock_home_and_auto():
+            _, v_auth = await call_asgi("POST", "/api/auth/login", {"username": "operator1", "password": "viewer123"})
+            _, a_auth = await call_asgi("POST", "/api/auth/login", {"username": "admin_nitro", "password": "admin123"})
+            viewer_tok = v_auth["token"]
+            admin_tok = a_auth["token"]
+
+            await call_asgi("POST", "/api/ardupilot/connect", {"port": "MOCK://SITL-DEMO", "baud": 57600}, token=admin_tok)
+            v_code, _ = await call_asgi("POST", "/api/ardupilot/set_home", {"lat": 21.0500, "lon": 105.8000}, token=viewer_tok)
+            self.assertEqual(v_code, 403)
+            h_code, h_res = await call_asgi("POST", "/api/ardupilot/set_home", {"lat": 21.0500, "lon": 105.8000}, token=admin_tok)
+            self.assertEqual(h_code, 200)
+            self.assertAlmostEqual(h_res["state"]["home_lat"], 21.05, places=4)
+            self.assertAlmostEqual(h_res["state"]["lat"], 21.05, places=4)
+
+            # Upload waypoint & switch to AUTO while DISARMED -> auto-arms and climbs
+            u_code, _ = await call_asgi(
+                "POST",
+                "/api/ardupilot/mission/upload",
+                {"waypoints": [{"lat": 21.0510, "lon": 105.8010, "alt": 15.0}], "auto_rtl": True},
+                token=admin_tok,
+            )
+            self.assertEqual(u_code, 200)
+            a_code, a_res = await call_asgi("POST", "/api/ardupilot/mode", {"mode": "AUTO"}, token=admin_tok)
+            self.assertEqual(a_code, 200)
+            self.assertTrue(a_res["state"]["armed"])
+            await asyncio.sleep(0.35)
+            _, t_res = await call_asgi("GET", "/api/ardupilot/telemetry", token=admin_tok)
+            self.assertGreater(t_res["ardupilot"]["alt_rel_m"], 0.1)
+            await call_asgi("POST", "/api/ardupilot/disconnect", {}, token=admin_tok)
+
+        asyncio.run(run_mock_home_and_auto())
 
 
 if __name__ == "__main__":

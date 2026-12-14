@@ -13,10 +13,7 @@
         lanUrls: [],
         publicTunnelUrl: null
       },
-      accountsDb: {
-        'admin_nitro': { password: 'admin123', role: 'admin' },
-        'operator1': { password: 'viewer123', role: 'viewer' }
-      },
+      accountsDb: {},
       // 'sample' | 'uploaded_image' | 'uploaded_video' | 'uav_usb' | 'uav_rtsp'
       activeSourceType: 'standby',
       streamMode: 'live', // 'live' or 'offline'
@@ -46,6 +43,8 @@
         height: 720,
         file: null,
         lastStepPerf: 0,
+        playOriginPerf: 0,
+        playOriginFrame: 0,
         prefetchInFlight: new Set()
       },
       dynamicVideoDetections: {
@@ -271,6 +270,8 @@
     let _packetCacheKey = '';
     let _cachedCanvasPaths = null;
     let _canvasPathsKey = '';
+    let _detRenderVersion = 0;
+    let _lastRenderHadDispMotion = false;
     let _lastTableSignature = '';
     let _lastTableUpdatePerf = 0;
     let _lastJsonUpdatePerf = 0;
@@ -295,9 +296,10 @@
       _dispInterpolation.lastFramePerf = 0;
     }
 
-    // Real-Time 64x36 Optical Translation & Instant Scene-Cut Engine (< 0.10 ms/frame, zero GC)
+    // Real-Time 64x36 Sub-Pixel Optical Translation & Instant Scene-Cut Engine (< 0.08 ms/frame, zero GC)
     const MOTION_W = 64;
     const MOTION_H = 36;
+    const _reqCapLumaBuf = new Uint8Array(MOTION_W * MOTION_H);
     const _motionState = {
       canvas: null,
       ctx: null,
@@ -309,8 +311,40 @@
       detAnchorLuma: new Uint8Array(MOTION_W * MOTION_H),
       prevDetLuma: new Uint8Array(MOTION_W * MOTION_H),
       liveDx1280: 0.0,
-      liveDy1280: 0.0
+      liveDy1280: 0.0,
+      activeBounds: [0.0, 0.0, 1280.0, 720.0],
+      sceneCutStreak: 0,
+      lastMotionFrameKey: '',
+      lastMotionCapturePerf: 0,
+      asyncBusy: false,
+      dirty: false,
+      asyncGen: 0
     };
+
+    function _bakeLiveOffsetIntoDisp() {
+      const dx1280 = _motionState.liveDx1280 || 0.0;
+      const dy1280 = _motionState.liveDy1280 || 0.0;
+      if (Math.abs(dx1280) < 0.05 && Math.abs(dy1280) < 0.05) return;
+      const c = document.getElementById('dualViewportCanvas');
+      const sx = c ? (c.width / 1280.0) : 1.0;
+      const sy = c ? (c.height / 720.0) : 1.0;
+      const offX = dx1280 * sx;
+      const offY = dy1280 * sy;
+      for (const disp of _dispInterpolation.cars.values()) {
+        disp.x1 += offX;
+        disp.y1 += offY;
+        disp.cx += offX;
+        disp.cy += offY;
+      }
+      for (const disp of _dispInterpolation.slots.values()) {
+        if (Array.isArray(disp.pts)) {
+          for (let k = 0; k < disp.pts.length; k++) {
+            disp.pts[k][0] += offX;
+            disp.pts[k][1] += offY;
+          }
+        }
+      }
+    }
 
     function _captureLuma64x36(sourceCanvasOrEl, outBuf) {
       if (!sourceCanvasOrEl) return false;
@@ -332,9 +366,9 @@
       }
     }
 
-    function _estimateShift64x36(refLuma, targetLuma, maxShiftX = 11, maxShiftY = 7) {
-      // Measure central active viewport [x: 9..54, y: 6..30] to ignore pillarbox borders & HUD banners
-      const x0 = 9, x1 = 55, y0 = 6, y1 = 31;
+    function _estimateShift64x36(refLuma, targetLuma, maxShiftX = 10, maxShiftY = 7) {
+      // Measure central active viewport [x: 8..55, y: 5..30] to ignore pillarbox borders & HUD banners
+      const x0 = 8, x1 = 56, y0 = 5, y1 = 31;
       function sadAt(dx, dy, stride) {
         let sum = 0, cnt = 0;
         for (let y = y0; y < y1; y += stride) {
@@ -354,7 +388,7 @@
       }
 
       const mad0 = sadAt(0, 0, 1);
-      if (mad0 < 1.1) {
+      if (mad0 < 0.25) {
         return { dx1280: 0.0, dy1280: 0.0, bestMad: mad0, mad0, isSceneCut: false };
       }
 
@@ -387,22 +421,27 @@
         }
       }
 
-      // Parabolic sub-pixel interpolation for silky sub-frame tracking
-      let subX = bestDx, subY = bestDy;
-      if (Math.abs(bestDx) <= maxShiftX && Math.abs(bestDy) <= maxShiftY) {
-        const mL = sadAt(bestDx - 1, bestDy, 1), mR = sadAt(bestDx + 1, bestDy, 1);
-        const denomX = 2.0 * (mL + mR - 2.0 * bestMad);
-        if (denomX > 0.25) subX += Math.max(-0.45, Math.min(0.45, (mL - mR) / denomX));
-        const mU = sadAt(bestDx, bestDy - 1, 1), mD = sadAt(bestDx, bestDy + 1, 1);
-        const denomY = 2.0 * (mU + mD - 2.0 * bestMad);
-        if (denomY > 0.25) subY += Math.max(-0.45, Math.min(0.45, (mU - mD) / denomY));
+      const isSceneCut = (bestMad > 30.0) || (mad0 > 46.0 && bestMad > 23.0);
+      // Only lock non-zero integer shift when shifted match genuinely beats zero-shift, BEFORE parabolic sub-pixel refinement
+      if ((bestDx !== 0 || bestDy !== 0) && bestMad > mad0 - 0.30) {
+        bestDx = 0;
+        bestDy = 0;
+        bestMad = mad0;
       }
 
-      const isSceneCut = (bestMad > 24.5) || (mad0 > 34.0 && bestMad > 19.5);
-      // Only apply translation if shifted match genuinely beats zero-shift
-      if (bestMad > mad0 - 0.35) {
-        subX = 0.0;
-        subY = 0.0;
+      // Parabolic sub-pixel interpolation around validated integer center (tracks fractional pans smoothly!)
+      let subX = bestDx, subY = bestDy;
+      if (!isSceneCut && Math.abs(bestDx) <= maxShiftX && Math.abs(bestDy) <= maxShiftY) {
+        const mL = sadAt(bestDx - 1, bestDy, 1), mR = sadAt(bestDx + 1, bestDy, 1);
+        const denomX = 2.0 * (mL + mR - 2.0 * bestMad);
+        if (denomX > 0.20 && Math.abs(mL - mR) >= 0.12) {
+          subX += Math.max(-0.48, Math.min(0.48, (mL - mR) / denomX));
+        }
+        const mU = sadAt(bestDx, bestDy - 1, 1), mD = sadAt(bestDx, bestDy + 1, 1);
+        const denomY = 2.0 * (mU + mD - 2.0 * bestMad);
+        if (denomY > 0.20 && Math.abs(mU - mD) >= 0.12) {
+          subY += Math.max(-0.48, Math.min(0.48, (mU - mD) / denomY));
+        }
       }
       return {
         dx1280: subX * (1280.0 / MOTION_W),
@@ -419,14 +458,108 @@
       _motionState.hasPrevDet = false;
       _motionState.liveDx1280 = 0.0;
       _motionState.liveDy1280 = 0.0;
+      _motionState.activeBounds = [0.0, 0.0, 1280.0, 720.0];
+      _motionState.sceneCutStreak = 0;
+      _motionState.lastMotionFrameKey = '';
+      _motionState.lastMotionCapturePerf = 0;
+      _motionState.asyncBusy = false;
+      _motionState.dirty = false;
+      _motionState.asyncGen += 1;
     }
 
-    function resetTemporalTracking() {
+    function _applyMotionLumaStep() {
+      if (_motionState.hasPrev) {
+        const fStep = _estimateShift64x36(_motionState.prevLuma, _motionState.curLuma, 8, 6);
+        if (fStep.isSceneCut) {
+          _motionState.sceneCutStreak = (_motionState.sceneCutStreak || 0) + 1;
+          if (_motionState.sceneCutStreak >= 2 || fStep.bestMad > 36.0) {
+            _motionState.sceneCutStreak = 0;
+            ++_backendSyncSeq;
+            if (_backendInferAbort) {
+              try { _backendInferAbort.abort(); } catch (_) { }
+              _backendInferAbort = null;
+            }
+            _backendInferInFlight = false;
+            resetTemporalTracking(false);
+            _motionState.prevLuma.set(_motionState.curLuma);
+            _motionState.hasPrev = true;
+            appState.dynamicVideoDetections = {
+              frame_id: (appState.dynamicVideoDetections?.frame_id || 0) + 1,
+              timestamp_ms: appState.dynamicVideoDetections?.timestamp_ms || 0,
+              width: 1280,
+              height: 720,
+              vehicles: [],
+              slots: []
+            };
+            _detRenderVersion += 1;
+            invalidatePacketCache();
+            return true;
+          }
+        } else {
+          _motionState.sceneCutStreak = 0;
+          if (_motionState.hasAnchor) {
+            const aShift = _estimateShift64x36(_motionState.detAnchorLuma, _motionState.curLuma, 12, 9);
+            if (!aShift.isSceneCut && aShift.bestMad <= 24.0) {
+              const rawDx = Math.abs(aShift.dx1280) < 0.55 ? 0.0 : aShift.dx1280;
+              const rawDy = Math.abs(aShift.dy1280) < 0.55 ? 0.0 : aShift.dy1280;
+              _motionState.liveDx1280 = _motionState.liveDx1280 * 0.35 + rawDx * 0.65;
+              _motionState.liveDy1280 = _motionState.liveDy1280 * 0.35 + rawDy * 0.65;
+            } else if (!fStep.isSceneCut && fStep.bestMad <= 22.0) {
+              _motionState.liveDx1280 = Math.max(-280.0, Math.min(280.0, (_motionState.liveDx1280 || 0.0) + fStep.dx1280));
+              _motionState.liveDy1280 = Math.max(-280.0, Math.min(280.0, (_motionState.liveDy1280 || 0.0) + fStep.dy1280));
+            }
+          }
+        }
+      }
+      _motionState.prevLuma.set(_motionState.curLuma);
+      _motionState.hasPrev = true;
+      return false;
+    }
+
+    function _scheduleAsyncVideoMotionSample(vidEl) {
+      if (!vidEl || _motionState.asyncBusy || typeof createImageBitmap !== 'function') return;
+      if (vidEl.readyState < 2) return;
+      _motionState.asyncBusy = true;
+      const myAsyncGen = _motionState.asyncGen;
+      const myStreamGen = appState.streamGeneration;
+      createImageBitmap(vidEl, { resizeWidth: MOTION_W, resizeHeight: MOTION_H, resizeQuality: 'low' })
+        .then((bmp) => {
+          try {
+            if (myAsyncGen !== _motionState.asyncGen || myStreamGen !== appState.streamGeneration) return;
+            if (_captureLuma64x36(bmp, _motionState.curLuma)) {
+              _applyMotionLumaStep();
+              _motionState.dirty = true;
+            }
+          } finally {
+            _motionState.asyncBusy = false;
+            if (bmp && typeof bmp.close === 'function') {
+              try { bmp.close(); } catch (_) { }
+            }
+          }
+        })
+        .catch(() => {
+          _motionState.asyncBusy = false;
+        });
+    }
+
+    let _sceneGuardFalseStreak = 0;
+    let _k230SceneGuardFalseStreak = 0;
+    let _lastK230RxCount = -1;
+    let _lastK230TpFrameId = -1;
+    function resetTemporalTracking(resetTrackIds = false) {
       _prevSmoothedCars = [];
       _prevSmoothedSlots = [];
       _vehicleTracks = [];
       _slotTracks = [];
+      if (resetTrackIds) {
+        _nextVehicleTrackId = 0;
+        _nextSlotTrackId = 0;
+      }
       _temporalUpdateCount = 0;
+      _sceneGuardFalseStreak = 0;
+      _k230SceneGuardFalseStreak = 0;
+      _lastK230RxCount = -1;
+      _lastK230TpFrameId = -1;
       if (typeof _webKpiHist !== 'undefined') {
         _webKpiHist.veh.length = 0;
         _webKpiHist.vis.length = 0;
@@ -442,6 +575,1043 @@
       _packetCacheKey = '';
       _cachedCanvasPaths = null;
       _canvasPathsKey = '';
+    }
+
+    function clearAllOverlayAndTrackingState(opts = {}) {
+      const resetIds = Boolean(opts && opts.resetTrackIds);
+      _backendSyncSeq += 1;
+      if (_backendInferAbort) {
+        try { _backendInferAbort.abort(); } catch (_) { }
+        _backendInferAbort = null;
+      }
+      _backendInferInFlight = false;
+      _aiWorkerBusy = false;
+      _aiWorkerReqGen = -1;
+      _lastBackendSyncFrameKey = '';
+      _lastBackendResultMs = 0;
+      _lastBackInferLaunchPerf = 0;
+      _backendAuthoritativeUntil = 0;
+      resetTemporalTracking(resetIds);
+      appState.dynamicVideoDetections = {
+        frame_id: 0,
+        timestamp_ms: 0.0,
+        width: 1280,
+        height: 720,
+        vehicles: [],
+        slots: []
+      };
+      _detRenderVersion += 1;
+      invalidatePacketCache();
+    }
+
+    // =========================================================================
+    // 4B. UAV PATROL LAP AGGREGATOR (FULL-LOT DEDUP REPORT AFTER 1 COMPLETE LAP)
+    // =========================================================================
+    const _patrolLap = {
+      active: false,
+      lapNumber: 0,
+      lapId: '',
+      source: 'uav',
+      triggerStart: 'manual',
+      startedPerf: 0,
+      framesScanned: 0,
+      validFrames: 0,
+      worldCamX: 0.0,
+      worldCamY: 0.0,
+      originLat: 0.0,
+      originLon: 0.0,
+      hasOriginGps: false,
+      prevFrameAnchors: [],
+      lastCoordMode: 'world_px',
+      slotRegistry: [],
+      vehicleRegistry: [],
+      lastScan: { vehicles: 0, total_slots: 0, occupied_slots: 0, free_slots: 0, scene_is_parking_lot: true },
+      peakFrame: { vehicles: 0, total_slots: 0 },
+      latestReport: null,
+      reportsHistory: [],
+      lastUiRenderPerf: 0,
+      lastSeenReportKey: ''
+    };
+
+    function _patrolSlotPrefix(sid) {
+      const s = String(sid || '').trim();
+      if (!s) return '';
+      const sepMatch = /^([^\-_:]+)[\-_:]/.exec(s);
+      return sepMatch ? sepMatch[1].trim() : s;
+    }
+
+    function _patrolMedian(arr) {
+      if (!arr || !arr.length) return 0.0;
+      const s = arr.slice().sort((a, b) => a - b);
+      const mid = s.length >> 1;
+      return (s.length % 2 === 1) ? s[mid] : 0.5 * (s[mid - 1] + s[mid]);
+    }
+
+    function _patrolEstimateConstellationStep(prevAnchors, curAnchors) {
+      if (!prevAnchors || !curAnchors || prevAnchors.length < 2 || curAnchors.length < 2) return [0.0, 0.0];
+      const candidates = [];
+      for (let i = 0; i < prevAnchors.length; i++) {
+        const p = prevAnchors[i];
+        for (let j = 0; j < curAnchors.length; j++) {
+          const q = curAnchors[j];
+          if (p.pref && q.pref && p.pref !== q.pref) continue;
+          const dx = q.cx - p.cx, dy = q.cy - p.cy;
+          if (Math.abs(dx) > 125.0 || Math.abs(dy) > 125.0 || Math.hypot(dx, dy) > 135.0) continue;
+          candidates.push([dx, dy]);
+        }
+      }
+      if (!candidates.length) return [0.0, 0.0];
+      const tol = 18.0;
+      const reqInliers = Math.max(2, Math.ceil(0.45 * Math.min(prevAnchors.length, curAnchors.length)));
+      function consensusFor(vx, vy) {
+        const pairs = [];
+        for (let pi = 0; pi < prevAnchors.length; pi++) {
+          const p = prevAnchors[pi];
+          for (let qi = 0; qi < curAnchors.length; qi++) {
+            const q = curAnchors[qi];
+            if (p.pref && q.pref && p.pref !== q.pref) continue;
+            const err = Math.hypot((q.cx - p.cx) - vx, (q.cy - p.cy) - vy);
+            if (err <= tol) pairs.push([err, pi, qi, q.cx - p.cx, q.cy - p.cy]);
+          }
+        }
+        pairs.sort((a, b) => a[0] - b[0]);
+        const uP = new Set(), uQ = new Set(), dxs = [], dys = [];
+        let eSum = 0.0;
+        for (let k = 0; k < pairs.length; k++) {
+          const [err, pi, qi, dxv, dyv] = pairs[k];
+          if (uP.has(pi) || uQ.has(qi)) continue;
+          uP.add(pi); uQ.add(qi);
+          dxs.push(dxv); dys.push(dyv); eSum += err;
+        }
+        return { cnt: dxs.length, eSum, dxs, dys };
+      }
+      const sampled = [];
+      for (let i = 0; i < candidates.length && sampled.length < 48; i++) {
+        const [vx, vy] = candidates[i];
+        if (!sampled.some(s => Math.abs(vx - s[0]) < 6.0 && Math.abs(vy - s[1]) < 6.0)) sampled.push([vx, vy]);
+      }
+      let best = { cnt: 0, eSum: 1e18, dxs: [], dys: [] };
+      for (let i = 0; i < sampled.length; i++) {
+        const cur = consensusFor(sampled[i][0], sampled[i][1]);
+        if (cur.cnt > best.cnt || (cur.cnt === best.cnt && cur.eSum < best.eSum)) best = cur;
+      }
+      if (best.cnt < reqInliers || !best.dxs.length) return [0.0, 0.0];
+      const mdx = _patrolMedian(best.dxs), mdy = _patrolMedian(best.dys);
+      if (Math.hypot(mdx, mdy) < 10.0) return [0.0, 0.0];
+      const zc = consensusFor(0.0, 0.0);
+      if (zc.cnt >= best.cnt - 1) return [0.0, 0.0];
+      return [mdx, mdy];
+    }
+
+    function _patrolEscapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function _patrolCurrentSourceLabel() {
+      if (appState.activeSourceType === 'uploaded_video' && appState.uploadedVideoFileName) {
+        return `video://${appState.uploadedVideoFileName}`;
+      }
+      if (appState.activeSourceType === 'k230_stream_and_telemetry' || appState.activeSourceType === 'k230_edge_telemetry') {
+        const bid = (appState.k230EdgeState && appState.k230EdgeState.boardId) || 'canmv-k230-mini-01';
+        return `k230://${bid}`;
+      }
+      if (appState.uavState && (appState.uavState.sanitizedUrl || appState.uavState.rawUrl)) {
+        return sanitizeSourceUrl(appState.uavState.sanitizedUrl || appState.uavState.rawUrl);
+      }
+      return String(appState.activeSourceType || 'uav');
+    }
+
+    function startPatrolLap(triggerReason = 'manual', sourceLabel = '') {
+      _patrolLap.lapNumber += 1;
+      _patrolLap.active = true;
+      _patrolLap.lapId = `LAP-${String(_patrolLap.lapNumber).padStart(3, '0')}-${Math.floor(Date.now() / 1000)}`;
+      _patrolLap.source = sanitizeSourceUrl(sourceLabel || _patrolCurrentSourceLabel());
+      _patrolLap.triggerStart = String(triggerReason || 'manual');
+      _patrolLap.startedPerf = performance.now();
+      _patrolLap.framesScanned = 0;
+      _patrolLap.validFrames = 0;
+      _patrolLap.worldCamX = 0.0;
+      _patrolLap.worldCamY = 0.0;
+      _patrolLap.originLat = 0.0;
+      _patrolLap.originLon = 0.0;
+      _patrolLap.hasOriginGps = false;
+      _patrolLap.prevFrameAnchors = [];
+      _patrolLap.lastCoordMode = 'world_px';
+      _patrolLap.slotRegistry = [];
+      _patrolLap.vehicleRegistry = [];
+      _patrolLap.lastScan = { vehicles: 0, total_slots: 0, occupied_slots: 0, free_slots: 0, scene_is_parking_lot: true };
+      _patrolLap.peakFrame = { vehicles: 0, total_slots: 0 };
+      renderPatrolLapUI(true);
+      const tok = appState.user && appState.user.sessionToken;
+      if (tok && !String(tok).startsWith('tok_') && isCurrentUserAdmin()) {
+        fetch((appState.backendUrl || '') + '/api/patrol/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': tok },
+          body: JSON.stringify({ source: _patrolLap.source, trigger_start: _patrolLap.triggerStart })
+        }).catch(() => { });
+      }
+    }
+
+    function _patrolHasValidGps() {
+      const ap = window._dsmartApState;
+      const lat = ap ? Number(ap.lat || 0) : 0;
+      const lon = ap ? Number(ap.lon || 0) : 0;
+      return Boolean(ap && ap.connected && ap.gps_ready && isFinite(lat) && isFinite(lon) && (Math.abs(lat) > 0.0001 || Math.abs(lon) > 0.0001));
+    }
+
+    function _patrolToWorldCoords(cx1280, cy1280) {
+      if (_patrolHasValidGps()) {
+        const ap = window._dsmartApState;
+        const lat = Number(ap.lat || 0);
+        const lon = Number(ap.lon || 0);
+        if (!_patrolLap.hasOriginGps) {
+          _patrolLap.originLat = lat;
+          _patrolLap.originLon = lon;
+          _patrolLap.hasOriginGps = true;
+        }
+        const cosLat = Math.max(0.15, Math.cos((_patrolLap.originLat * Math.PI) / 180.0));
+        const eastM = (lon - _patrolLap.originLon) * 111320.0 * cosLat;
+        const northM = (lat - _patrolLap.originLat) * 111320.0;
+        const altRel = Number(ap.alt_rel_m || 12.0);
+        const mPerPx = Math.max(0.015, Math.max(5.0, altRel) * 0.0022);
+        const hdgDeg = Number(ap.heading_deg != null ? ap.heading_deg : (ap.yaw_deg || 0.0)) || 0.0;
+        const hdgRad = (hdgDeg * Math.PI) / 180.0;
+        const camRight = (cx1280 - 640.0) * mPerPx;
+        const camFwd = -(cy1280 - 360.0) * mPerPx;
+        _patrolLap.lastCoordMode = 'gps_m';
+        return {
+          mode: 'gps_m',
+          wx: eastM + camRight * Math.cos(hdgRad) + camFwd * Math.sin(hdgRad),
+          wy: northM - camRight * Math.sin(hdgRad) + camFwd * Math.cos(hdgRad)
+        };
+      }
+      _patrolLap.lastCoordMode = 'world_px';
+      return {
+        mode: 'world_px',
+        wx: cx1280 - _patrolLap.worldCamX,
+        wy: cy1280 - _patrolLap.worldCamY
+      };
+    }
+
+    function _patrolSetsDisjoint(a, b) {
+      if (!a || !b) return true;
+      for (const v of a) {
+        if (b.has(v)) return false;
+      }
+      return true;
+    }
+
+    function computePatrolLapTotals() {
+      const minSeen = _patrolLap.validFrames >= 3 ? 2 : 1;
+      let confSlots = _patrolLap.slotRegistry.filter(r => r.seenCount >= minSeen);
+      let noiseRejected = _patrolLap.slotRegistry.length - confSlots.length;
+      if (confSlots.length === 0 && _patrolLap.slotRegistry.length > 0 && _patrolLap.validFrames < 3) {
+        confSlots = _patrolLap.slotRegistry;
+        noiseRejected = 0;
+      }
+
+      const slotsSorted = confSlots.slice().sort((a, b) => (b.seenCount - a.seenCount) || (b.maxConf - a.maxConf));
+      const mergedSlots = [];
+      let duplicatesMerged = 0;
+      for (let i = 0; i < slotsSorted.length; i++) {
+        const rec = slotsSorted[i];
+        const mergeThr = rec.mode === 'gps_m' ? 2.1 : 48.0;
+        let didMerge = false;
+        for (let j = 0; j < mergedSlots.length; j++) {
+          const m = mergedSlots[j];
+          if (m.mode !== rec.mode || !_patrolSetsDisjoint(m.seenFrames, rec.seenFrames)) continue;
+          if (Math.hypot(rec.wx - m.wx, rec.wy - m.wy) < mergeThr) {
+            const totW = Math.max(1, m.seenCount + rec.seenCount);
+            m.wx = (m.wx * m.seenCount + rec.wx * rec.seenCount) / totW;
+            m.wy = (m.wy * m.seenCount + rec.wy * rec.seenCount) / totW;
+            m.seenCount += rec.seenCount;
+            m.occVotes += rec.occVotes;
+            m.freeVotes += rec.freeVotes;
+            rec.seenFrames.forEach(f => m.seenFrames.add(f));
+            m.maxConf = Math.max(m.maxConf, rec.maxConf);
+            if (rec.lastFrame > m.lastFrame) {
+              m.occLogOdds = rec.occLogOdds + 0.35 * m.occLogOdds;
+              m.lastFrame = rec.lastFrame;
+            } else {
+              m.occLogOdds = m.occLogOdds + 0.35 * rec.occLogOdds;
+            }
+            duplicatesMerged += 1;
+            didMerge = true;
+            break;
+          }
+        }
+        if (!didMerge) mergedSlots.push({ ...rec, seenFrames: new Set(rec.seenFrames) });
+      }
+
+      let confVehs = _patrolLap.vehicleRegistry.filter(r => r.seenCount >= minSeen);
+      noiseRejected += _patrolLap.vehicleRegistry.length - confVehs.length;
+      if (confVehs.length === 0 && _patrolLap.vehicleRegistry.length > 0 && _patrolLap.validFrames < 3) {
+        confVehs = _patrolLap.vehicleRegistry;
+      }
+
+      const stationaryVehs = [];
+      let transientFiltered = 0;
+      for (let i = 0; i < confVehs.length; i++) {
+        const r = confVehs[i];
+        const moveThr = r.mode === 'gps_m' ? 4.5 : 110.0;
+        const disp = Math.hypot((r.lastWx ?? r.wx) - (r.firstWx ?? r.wx), (r.lastWy ?? r.wy) - (r.firstWy ?? r.wy));
+        if ((r.linkedSlotHits || 0) === 0 && disp > moveThr) {
+          transientFiltered += 1;
+          continue;
+        }
+        stationaryVehs.push(r);
+      }
+
+      const vehsSorted = stationaryVehs.slice().sort((a, b) => (b.seenCount - a.seenCount) || (b.maxConf - a.maxConf));
+      const mergedVehs = [];
+      for (let i = 0; i < vehsSorted.length; i++) {
+        const rec = vehsSorted[i];
+        const mergeThr = rec.mode === 'gps_m' ? 2.0 : 44.0;
+        let didMerge = false;
+        for (let j = 0; j < mergedVehs.length; j++) {
+          const m = mergedVehs[j];
+          if (m.mode !== rec.mode || !_patrolSetsDisjoint(m.seenFrames, rec.seenFrames)) continue;
+          if (Math.hypot(rec.wx - m.wx, rec.wy - m.wy) < mergeThr) {
+            const totW = Math.max(1, m.seenCount + rec.seenCount);
+            m.wx = (m.wx * m.seenCount + rec.wx * rec.seenCount) / totW;
+            m.wy = (m.wy * m.seenCount + rec.wy * rec.seenCount) / totW;
+            m.seenCount += rec.seenCount;
+            rec.seenFrames.forEach(f => m.seenFrames.add(f));
+            m.maxConf = Math.max(m.maxConf, rec.maxConf);
+            duplicatesMerged += 1;
+            didMerge = true;
+            break;
+          }
+        }
+        if (!didMerge) mergedVehs.push({ ...rec, seenFrames: new Set(rec.seenFrames) });
+      }
+
+      let unslottedVehicles = 0;
+      for (let i = 0; i < mergedVehs.length; i++) {
+        const vrec = mergedVehs[i];
+        const matchThr = vrec.mode === 'gps_m' ? 1.95 : 48.0;
+        let bestS = null, bestD = matchThr;
+        for (let j = 0; j < mergedSlots.length; j++) {
+          const srec = mergedSlots[j];
+          if (srec.mode !== vrec.mode) continue;
+          const d = Math.hypot(vrec.wx - srec.wx, vrec.wy - srec.wy);
+          if (d < bestD) { bestD = d; bestS = srec; }
+        }
+        if (bestS) {
+          if (bestS.occLogOdds > -1.0 && bestS.occLogOdds <= 0.12 && vrec.seenCount >= minSeen && vrec.maxConf >= 0.65) {
+            bestS.occLogOdds += 0.9;
+          }
+        } else {
+          unslottedVehicles += 1;
+        }
+      }
+
+      let occSlots = 0, revisitChanges = 0, postSum = 0.0, obsSum = 0;
+      for (let i = 0; i < mergedSlots.length; i++) {
+        const rec = mergedSlots[i];
+        const isOccFinal = rec.occLogOdds > 0.08;
+        if (isOccFinal) occSlots += 1;
+        if (rec.initialOcc !== null && rec.initialOcc !== undefined && isOccFinal !== Boolean(rec.initialOcc)) {
+          revisitChanges += 1;
+        }
+        obsSum += rec.seenCount;
+        postSum += 1.0 / (1.0 + Math.exp(-Math.min(6.0, Math.abs(rec.occLogOdds))));
+      }
+      const totSlots = mergedSlots.length;
+      const freeSlots = Math.max(0, totSlots - occSlots);
+      const totVehs = occSlots + unslottedVehicles;
+      const occRate = totSlots > 0 ? +((occSlots / totSlots) * 100.0).toFixed(1) : 0.0;
+      const confPct = totSlots > 0 ? +Math.min(99.5, (postSum / totSlots) * 100.0).toFixed(1) : 0.0;
+      const avgObs = totSlots > 0 ? +(obsSum / totSlots).toFixed(1) : 0.0;
+      return {
+        total_vehicles: totVehs,
+        total_slots: totSlots,
+        occupied_slots: occSlots,
+        free_slots: freeSlots,
+        occupancy_rate_pct: occRate,
+        reasoning: {
+          coord_frame: _patrolLap.lastCoordMode,
+          duplicates_merged: duplicatesMerged,
+          noise_rejected: noiseRejected,
+          transient_filtered: transientFiltered,
+          revisit_state_changes: revisitChanges,
+          unslotted_vehicles: unslottedVehicles,
+          avg_slot_observations: avgObs,
+          confidence_pct: confPct
+        }
+      };
+    }
+
+    function ingestPatrolLapFrame(vehicles, slots, opts = {}) {
+      if (!_patrolLap.active) {
+        startPatrolLap(opts.triggerStart || 'auto_stream', opts.source || '');
+      }
+      _patrolLap.framesScanned += 1;
+
+      const sceneOk = opts.sceneIsParkingLot !== false;
+      const vList = Array.isArray(vehicles) ? vehicles : [];
+      const sList = Array.isArray(slots) ? slots : [];
+      if (!sceneOk) {
+        _patrolLap.prevFrameAnchors = [];
+        _patrolLap.lastScan = { vehicles: 0, total_slots: 0, occupied_slots: 0, free_slots: 0, scene_is_parking_lot: false };
+        renderPatrolLapUI(false);
+        return;
+      }
+
+      const curOcc = sList.filter(s => s.occupancy === 'occupied' || (s.candidate_vehicle_ids || []).length > 0).length;
+      _patrolLap.lastScan = {
+        vehicles: vList.length,
+        total_slots: sList.length,
+        occupied_slots: curOcc,
+        free_slots: Math.max(0, sList.length - curOcc),
+        scene_is_parking_lot: true
+      };
+      _patrolLap.validFrames += 1;
+      const frameIdx = _patrolLap.validFrames;
+      if (vList.length > _patrolLap.peakFrame.vehicles) _patrolLap.peakFrame.vehicles = vList.length;
+      if (sList.length > _patrolLap.peakFrame.total_slots) _patrolLap.peakFrame.total_slots = sList.length;
+
+      const curSlotItems = [];
+      const curAnchors = [];
+      for (let i = 0; i < sList.length; i++) {
+        const s = sList[i];
+        const pts = s.polygon_xy || s.corners || [];
+        if (pts.length < 3) continue;
+        const [cx, cy] = globalPolyCentroid(pts);
+        const sidStr = String(s.slot_id || '');
+        const trkKey = s.track_id != null ? `${appState.streamGeneration}:${s.track_id}` : '';
+        curAnchors.push({ cx, cy, pref: _patrolSlotPrefix(sidStr), trk: trkKey });
+        curSlotItems.push({ raw: s, cx, cy, sidStr, trkKey });
+      }
+
+      const curVehItems = [];
+      for (let i = 0; i < vList.length; i++) {
+        const v = vList[i];
+        const cx = v.center_xy ? Number(v.center_xy[0]) : 0.5 * (Number(v.bbox_xyxy?.[0] || 0) + Number(v.bbox_xyxy?.[2] || 0));
+        const cy = v.center_xy ? Number(v.center_xy[1]) : 0.5 * (Number(v.bbox_xyxy?.[1] || 0) + Number(v.bbox_xyxy?.[3] || 0));
+        const trkKey = v.vehicle_index != null ? `${appState.streamGeneration}:v:${v.vehicle_index}` : '';
+        curVehItems.push({ raw: v, cx, cy, trkKey });
+      }
+
+      if (!_patrolHasValidGps()) {
+        const stepX = Number(opts.camStepDx) || 0.0;
+        const stepY = Number(opts.camStepDy) || 0.0;
+        if (Math.abs(stepX) + Math.abs(stepY) > 0.2) {
+          _patrolLap.worldCamX += stepX;
+          _patrolLap.worldCamY += stepY;
+        } else {
+          const [csDx, csDy] = _patrolEstimateConstellationStep(_patrolLap.prevFrameAnchors, curAnchors);
+          _patrolLap.worldCamX += csDx;
+          _patrolLap.worldCamY += csDy;
+        }
+      }
+      _patrolLap.prevFrameAnchors = curAnchors;
+
+      for (let i = 0; i < curSlotItems.length; i++) {
+        const wc = _patrolToWorldCoords(curSlotItems[i].cx, curSlotItems[i].cy);
+        curSlotItems[i].mode = wc.mode;
+        curSlotItems[i].wx = wc.wx;
+        curSlotItems[i].wy = wc.wy;
+      }
+      for (let i = 0; i < curVehItems.length; i++) {
+        const wc = _patrolToWorldCoords(curVehItems[i].cx, curVehItems[i].cy);
+        curVehItems[i].mode = wc.mode;
+        curVehItems[i].wx = wc.wx;
+        curVehItems[i].wy = wc.wy;
+      }
+
+      // 1-to-1 optimal spatial matching for slots + Bayesian belief update
+      const slotPairs = [];
+      for (let di = 0; di < curSlotItems.length; di++) {
+        const item = curSlotItems[di];
+        const distThr = item.mode === 'gps_m' ? 2.4 : 52.0;
+        const sameIdThr = item.mode === 'gps_m' ? 2.0 : 42.0;
+        for (let ri = 0; ri < _patrolLap.slotRegistry.length; ri++) {
+          const rec = _patrolLap.slotRegistry[ri];
+          if (rec.mode !== item.mode) continue;
+          const d = Math.hypot(item.wx - rec.wx, item.wy - rec.wy);
+          if (item.trkKey && rec.trkKey === item.trkKey && d < distThr * 2.5) slotPairs.push([d * 0.6, di, ri]);
+          else if (item.sidStr && rec.sidStr === item.sidStr && d < sameIdThr) slotPairs.push([d * 0.7, di, ri]);
+          else if (d < distThr) slotPairs.push([d, di, ri]);
+        }
+      }
+      slotPairs.sort((a, b) => a[0] - b[0]);
+      const usedSlotDet = new Set(), usedSlotRec = new Set();
+      for (let k = 0; k < slotPairs.length; k++) {
+        const di = slotPairs[k][1], ri = slotPairs[k][2];
+        if (usedSlotDet.has(di) || usedSlotRec.has(ri)) continue;
+        usedSlotDet.add(di); usedSlotRec.add(ri);
+        const item = curSlotItems[di], s = item.raw, rec = _patrolLap.slotRegistry[ri];
+        const isOcc = (s.occupancy === 'occupied') || ((s.candidate_vehicle_ids || []).length > 0);
+        const confS = Math.min(0.98, Math.max(0.55, Number(s.confidence || s.source_result?.confidence_score || 0.90)));
+        const wEv = 0.65 + 1.15 * (confS - 0.50);
+        const hasLink = Boolean((s.candidate_vehicle_ids && s.candidate_vehicle_ids.length) || (s.vehicle_matches && s.vehicle_matches.length));
+        if (frameIdx - rec.lastFrame >= 6) {
+          rec.occLogOdds *= 0.55;
+          rec.passCount += 1;
+        }
+        rec.occLogOdds = isOcc
+          ? Math.min(6.0, rec.occLogOdds + wEv + (hasLink ? 0.35 : 0.0))
+          : Math.max(-6.0, rec.occLogOdds - wEv);
+        const n = rec.seenCount + 1;
+        rec.seenCount = n;
+        rec.occVotes += isOcc ? 1 : 0;
+        rec.freeVotes += isOcc ? 0 : 1;
+        const alpha = Math.max(0.08, 1.0 / Math.min(n, 12));
+        rec.wx = rec.wx * (1.0 - alpha) + item.wx * alpha;
+        rec.wy = rec.wy * (1.0 - alpha) + item.wy * alpha;
+        rec.lastFrame = frameIdx;
+        if (rec.seenFrames.size < 512) rec.seenFrames.add(frameIdx);
+        if (confS > rec.maxConf) rec.maxConf = confS;
+        if (n === 2 && rec.initialOcc === null) rec.initialOcc = (rec.occLogOdds > 0.08);
+      }
+      for (let di = 0; di < curSlotItems.length; di++) {
+        if (usedSlotDet.has(di)) continue;
+        const item = curSlotItems[di], s = item.raw;
+        const isOcc = (s.occupancy === 'occupied') || ((s.candidate_vehicle_ids || []).length > 0);
+        const confS = Math.min(0.98, Math.max(0.55, Number(s.confidence || s.source_result?.confidence_score || 0.90)));
+        const wEv = 0.65 + 1.15 * (confS - 0.50);
+        const hasLink = Boolean((s.candidate_vehicle_ids && s.candidate_vehicle_ids.length) || (s.vehicle_matches && s.vehicle_matches.length));
+        _patrolLap.slotRegistry.push({
+          mode: item.mode, wx: item.wx, wy: item.wy,
+          seenCount: 1, occVotes: isOcc ? 1 : 0, freeVotes: isOcc ? 0 : 1,
+          occLogOdds: isOcc ? (wEv + (hasLink ? 0.35 : 0.0)) : -wEv,
+          initialOcc: null,
+          maxConf: confS, trkKey: item.trkKey, sidStr: item.sidStr,
+          firstFrame: frameIdx, lastFrame: frameIdx, passCount: 1, seenFrames: new Set([frameIdx])
+        });
+      }
+
+      const curVehLinked = new Set();
+      for (let vi = 0; vi < curVehItems.length; vi++) {
+        const vitem = curVehItems[vi];
+        const linkThr = vitem.mode === 'gps_m' ? 1.95 : 48.0;
+        for (let si = 0; si < curSlotItems.length; si++) {
+          const sitem = curSlotItems[si];
+          if (sitem.mode === vitem.mode && Math.hypot(vitem.wx - sitem.wx, vitem.wy - sitem.wy) <= linkThr) {
+            curVehLinked.add(vi);
+            break;
+          }
+        }
+      }
+
+      // 1-to-1 optimal spatial matching for vehicles
+      const vehPairs = [];
+      for (let di = 0; di < curVehItems.length; di++) {
+        const item = curVehItems[di];
+        const distThr = item.mode === 'gps_m' ? 2.2 : 48.0;
+        for (let ri = 0; ri < _patrolLap.vehicleRegistry.length; ri++) {
+          const rec = _patrolLap.vehicleRegistry[ri];
+          if (rec.mode !== item.mode) continue;
+          const dMean = Math.hypot(item.wx - rec.wx, item.wy - rec.wy);
+          const dLast = Math.hypot(item.wx - rec.lastWx, item.wy - rec.lastWy);
+          const d = Math.min(dMean, dLast);
+          if (item.trkKey && rec.trkKey === item.trkKey && d < distThr * 2.5) vehPairs.push([d * 0.65, di, ri]);
+          else if (d < distThr) vehPairs.push([d, di, ri]);
+        }
+      }
+      vehPairs.sort((a, b) => a[0] - b[0]);
+      const usedVehDet = new Set(), usedVehRec = new Set();
+      for (let k = 0; k < vehPairs.length; k++) {
+        const di = vehPairs[k][1], ri = vehPairs[k][2];
+        if (usedVehDet.has(di) || usedVehRec.has(ri)) continue;
+        usedVehDet.add(di); usedVehRec.add(ri);
+        const item = curVehItems[di], v = item.raw, rec = _patrolLap.vehicleRegistry[ri];
+        const confV = Math.min(0.99, Math.max(0.50, Number(v.confidence || 0.85)));
+        const n = rec.seenCount + 1;
+        rec.seenCount = n;
+        const alpha = Math.max(0.08, 1.0 / Math.min(n, 12));
+        rec.wx = rec.wx * (1.0 - alpha) + item.wx * alpha;
+        rec.wy = rec.wy * (1.0 - alpha) + item.wy * alpha;
+        rec.lastWx = item.wx;
+        rec.lastWy = item.wy;
+        rec.lastFrame = frameIdx;
+        if (curVehLinked.has(di)) rec.linkedSlotHits += 1;
+        if (rec.seenFrames.size < 512) rec.seenFrames.add(frameIdx);
+        if (confV > rec.maxConf) rec.maxConf = confV;
+      }
+      for (let di = 0; di < curVehItems.length; di++) {
+        if (usedVehDet.has(di)) continue;
+        const item = curVehItems[di], v = item.raw;
+        const confV = Math.min(0.99, Math.max(0.50, Number(v.confidence || 0.85)));
+        _patrolLap.vehicleRegistry.push({
+          mode: item.mode, wx: item.wx, wy: item.wy,
+          firstWx: item.wx, firstWy: item.wy, lastWx: item.wx, lastWy: item.wy,
+          seenCount: 1, maxConf: confV, trkKey: item.trkKey,
+          linkedSlotHits: curVehLinked.has(di) ? 1 : 0,
+          firstFrame: frameIdx, lastFrame: frameIdx, seenFrames: new Set([frameIdx])
+        });
+      }
+      renderPatrolLapUI(false);
+    }
+
+    function completePatrolLap(triggerReason = 'manual', opts = {}) {
+      const totals = computePatrolLapTotals();
+      const durSec = _patrolLap.startedPerf > 0
+        ? +Math.max(0, (performance.now() - _patrolLap.startedPerf) / 1000.0).toFixed(1)
+        : 0.0;
+      const nowStr = new Date().toLocaleString('vi-VN');
+      const report = {
+        schema: 'dsmart.uav.patrol_report.v1',
+        lap_id: _patrolLap.lapId || `LAP-${String(Math.max(1, _patrolLap.lapNumber)).padStart(3, '0')}`,
+        lap_number: Math.max(1, _patrolLap.lapNumber),
+        completed_at: nowStr,
+        source: _patrolCurrentSourceLabel(),
+        trigger_reason: String(triggerReason || 'manual'),
+        duration_sec: durSec,
+        frames_scanned: _patrolLap.framesScanned,
+        valid_frames: _patrolLap.validFrames,
+        total_vehicles: totals.total_vehicles,
+        total_slots: totals.total_slots,
+        occupied_slots: totals.occupied_slots,
+        free_slots: totals.free_slots,
+        occupancy_rate_pct: totals.occupancy_rate_pct,
+        last_scan: { ..._patrolLap.lastScan },
+        peak_frame: { ..._patrolLap.peakFrame },
+        aggregation_method: 'spatiotemporal_bayesian_constellation_v2',
+        reasoning: totals.reasoning
+      };
+      _patrolLap.active = false;
+      _patrolLap.latestReport = report;
+      _patrolLap.lastSeenReportKey = `${report.lap_id}|${report.completed_at}`;
+      _patrolLap.reportsHistory.unshift(report);
+      if (_patrolLap.reportsHistory.length > 50) _patrolLap.reportsHistory.length = 50;
+      renderPatrolLapUI(true);
+      renderPatrolReportsTable();
+      showToast(
+        `✅ Báo cáo tổng hợp vòng #${report.lap_number}: Tổng ${report.total_vehicles} xe • Lấp đầy ${report.occupied_slots}/${report.total_slots} ô • Còn trống ${report.free_slots} ô (toàn bãi)`,
+        'success'
+      );
+
+      const tok = appState.user && appState.user.sessionToken;
+      if (tok && !String(tok).startsWith('tok_') && isCurrentUserAdmin()) {
+        fetch((appState.backendUrl || '') + '/api/patrol/complete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': tok },
+          body: JSON.stringify(report)
+        }).then(r => r.ok ? r.json() : null).then(d => {
+          if (d && d.report) {
+            _patrolLap.latestReport = d.report;
+            _patrolLap.reportsHistory[0] = d.report;
+            renderPatrolLapUI(true);
+            renderPatrolReportsTable();
+          }
+        }).catch(() => { });
+      }
+      if (opts && opts.autoStartNext) {
+        startPatrolLap('auto_next_lap', _patrolLap.source);
+      }
+      return report;
+    }
+
+    function syncExternalPatrolReport(rep) {
+      if (!rep || typeof rep !== 'object') return;
+      const key = `${rep.id || ''}|${rep.lap_id || ''}|${rep.completed_at || ''}`;
+      if (!key || key === _patrolLap.lastSeenReportKey) return;
+      _patrolLap.lastSeenReportKey = key;
+      _patrolLap.latestReport = rep;
+      if (!_patrolLap.reportsHistory.some(r => (r.id && rep.id && r.id === rep.id) || (r.lap_id === rep.lap_id && r.completed_at === rep.completed_at))) {
+        _patrolLap.reportsHistory.unshift(rep);
+        if (_patrolLap.reportsHistory.length > 50) _patrolLap.reportsHistory.length = 50;
+      }
+      renderPatrolLapUI(true);
+      renderPatrolReportsTable();
+      showToast(
+        `📋 UAV vừa chốt báo cáo vòng #${rep.lap_number || 1}: Tổng ${rep.total_vehicles} xe • Lấp đầy ${rep.occupied_slots}/${rep.total_slots} ô • Còn trống ${rep.free_slots} ô`,
+        'success'
+      );
+    }
+
+    async function loadBackendPatrolReports() {
+      const tok = appState.user && appState.user.sessionToken;
+      if (!tok || String(tok).startsWith('tok_')) return;
+      try {
+        const resp = await fetch((appState.backendUrl || '') + '/api/patrol/reports', {
+          headers: { 'X-Session-Token': tok }
+        });
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (Array.isArray(data.reports)) {
+          _patrolLap.reportsHistory = data.reports;
+          if (data.reports.length > 0 && !_patrolLap.latestReport) {
+            _patrolLap.latestReport = data.reports[0];
+            _patrolLap.lastSeenReportKey = `${data.reports[0].id || ''}|${data.reports[0].lap_id || ''}|${data.reports[0].completed_at || ''}`;
+          }
+          renderPatrolLapUI(true);
+          renderPatrolReportsTable();
+        }
+      } catch (_) { }
+    }
+
+    function renderPatrolLapUI(force = false) {
+      const nowPerf = performance.now();
+      if (!force && (nowPerf - _patrolLap.lastUiRenderPerf) < 240) return;
+      _patrolLap.lastUiRenderPerf = nowPerf;
+      const badgeEl = document.getElementById('patrolLapStatusBadge');
+      const headEl = document.getElementById('patrolLapHeadline');
+      const metaEl = document.getElementById('patrolLapCompareMeta');
+      const apBannerTxt = document.getElementById('apPatrolReportText');
+      if (!badgeEl && !headEl && !metaEl && !apBannerTxt) return;
+
+      const rep = _patrolLap.latestReport;
+      const showLive = _patrolLap.active && (_patrolLap.framesScanned > 0 || !rep);
+      const dataObj = showLive
+        ? {
+            ...computePatrolLapTotals(),
+            lap_number: Math.max(1, _patrolLap.lapNumber),
+            frames_scanned: _patrolLap.framesScanned,
+            duration_sec: _patrolLap.startedPerf > 0 ? +((nowPerf - _patrolLap.startedPerf) / 1000.0).toFixed(1) : 0,
+            last_scan: _patrolLap.lastScan,
+            trigger_reason: _patrolLap.triggerStart,
+            source: _patrolLap.source
+          }
+        : (rep || {
+            total_vehicles: 0, total_slots: 0, occupied_slots: 0, free_slots: 0, occupancy_rate_pct: 0,
+            lap_number: 0, frames_scanned: 0, duration_sec: 0,
+            last_scan: { vehicles: 0, total_slots: 0, occupied_slots: 0, free_slots: 0 },
+            trigger_reason: 'standby', source: 'uav'
+          });
+
+      _setTextIfChanged('patrolTotalVehicles', String(dataObj.total_vehicles ?? 0));
+      _setTextIfChanged('patrolTotalSlots', String(dataObj.total_slots ?? 0));
+      _setTextIfChanged('patrolOccupiedSlots', String(dataObj.occupied_slots ?? 0));
+      _setTextIfChanged('patrolFreeSlots', String(dataObj.free_slots ?? 0));
+
+      if (badgeEl) {
+        if (showLive) {
+          badgeEl.textContent = `ĐANG CỘNG DỒN VÒNG #${dataObj.lap_number}`;
+          badgeEl.className = 'px-2.5 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-300 font-mono-code text-[11px] font-bold shrink-0';
+        } else if (rep) {
+          badgeEl.textContent = `ĐÃ CHỐT VÒNG #${rep.lap_number || 1}`;
+          badgeEl.className = 'px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 font-mono-code text-[11px] font-bold shrink-0';
+        } else {
+          badgeEl.textContent = 'SẴN SÀNG TUẦN TRA';
+          badgeEl.className = 'px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-300 font-mono-code text-[11px] font-bold shrink-0';
+        }
+      }
+      if (headEl) {
+        if (rep && !showLive) {
+          headEl.textContent = `Báo cáo cuối Vòng #${rep.lap_number || 1}: Tổng ${rep.total_vehicles} xe • Lấp đầy ${rep.occupied_slots}/${rep.total_slots} ô • Còn trống ${rep.free_slots} ô`;
+        } else if (showLive) {
+          headEl.textContent = `Đang quét vòng #${dataObj.lap_number} — Cộng dồn toàn bãi: ${dataObj.total_vehicles} xe • ${dataObj.occupied_slots}/${dataObj.total_slots} lấp đầy • ${dataObj.free_slots} trống`;
+        } else {
+          headEl.textContent = 'Báo cáo tổng hợp toàn bãi (cộng dồn cả vòng UAV, không lấy lần quét cuối)';
+        }
+      }
+      if (metaEl) {
+        const ls = dataObj.last_scan || { vehicles: 0, total_slots: 0, occupied_slots: 0, free_slots: 0 };
+        const rs = dataObj.reasoning;
+        const rsNote = rs
+          ? ` • Suy luận Bayesian (tin cậy ${rs.confidence_pct ?? 0}% • gộp trùng: ${rs.duplicates_merged ?? 0} • lọc nhiễu: ${rs.noise_rejected ?? 0} • lọc xe chạy: ${rs.transient_filtered ?? 0})`
+          : '';
+        metaEl.textContent = `Tổng hợp toàn vòng (không lấy lần quét cuối: ${ls.vehicles ?? 0} xe • ${ls.free_slots ?? 0}/${ls.total_slots ?? 0} trống) • Lấp đầy ${dataObj.occupancy_rate_pct ?? 0}% • ${dataObj.frames_scanned ?? 0} khung (${dataObj.duration_sec ?? 0}s)${rsNote}`;
+      }
+      if (apBannerTxt && rep) {
+        apBannerTxt.textContent = `✅ Đã chốt Vòng #${rep.lap_number || 1} (${rep.completed_at || ''}): Tổng ${rep.total_vehicles} xe • Tổng ${rep.total_slots} ô • Lấp đầy ${rep.occupied_slots} • Còn trống ${rep.free_slots}`;
+      }
+    }
+
+    function exportPatrolReportsToCsvUtf8Bom(reports, filename) {
+      const UTF8_BOM = '\uFEFF';
+      const headers = [
+        'lap_id', 'lap_number', 'completed_at', 'source', 'trigger_reason',
+        'duration_sec', 'frames_scanned', 'total_vehicles', 'total_slots',
+        'occupied_slots', 'free_slots', 'occupancy_rate_pct',
+        'last_scan_vehicles', 'last_scan_total_slots', 'last_scan_occupied', 'last_scan_free'
+      ];
+      const rows = [headers.join(',')];
+      (reports || []).forEach(r => {
+        const ls = r.last_scan || {};
+        rows.push([
+          r.lap_id, r.lap_number, r.completed_at, r.source, r.trigger_reason,
+          r.duration_sec, r.frames_scanned, r.total_vehicles, r.total_slots,
+          r.occupied_slots, r.free_slots, r.occupancy_rate_pct,
+          ls.vehicles ?? 0, ls.total_slots ?? 0, ls.occupied_slots ?? 0, ls.free_slots ?? 0
+        ].map(sanitizeCsvCell).join(','));
+      });
+      downloadBlob(UTF8_BOM + rows.join('\r\n'), filename, 'text/csv;charset=utf-8');
+      showToast(`Đã xuất báo cáo tuần tra ${filename} (UTF-8-BOM)!`, 'success');
+    }
+
+    function renderPatrolReportsTable() {
+      const tbody = document.getElementById('patrolReportsTableBody');
+      if (!tbody) return;
+      const rows = _patrolLap.reportsHistory || [];
+      if (rows.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="10" class="py-4 text-center text-slate-500">Chưa có báo cáo vòng tuần tra UAV nào.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = rows.map((r, idx) => {
+        const ls = r.last_scan || {};
+        return `
+          <tr class="hover:bg-white">
+            <td class="py-2 px-3 font-mono-code text-slate-700">${_patrolEscapeHtml(r.completed_at || '')}</td>
+            <td class="py-2 px-3 font-bold text-sky-700">#${Number(r.lap_number || 1)}</td>
+            <td class="py-2 px-3 text-slate-700 font-mono-code text-[11px]">${_patrolEscapeHtml(r.source || '')} • ${_patrolEscapeHtml(r.trigger_reason || '')}</td>
+            <td class="py-2 px-3 font-mono-code">${Number(r.frames_scanned || 0)} (${Number(r.duration_sec || 0)}s)</td>
+            <td class="py-2 px-3 font-bold text-slate-900">${Number(r.total_vehicles || 0)}</td>
+            <td class="py-2 px-3 font-bold text-sky-700">${Number(r.total_slots || 0)}</td>
+            <td class="py-2 px-3 font-bold text-rose-600">${Number(r.occupied_slots || 0)} (${Number(r.occupancy_rate_pct || 0)}%)</td>
+            <td class="py-2 px-3 font-bold text-emerald-600">${Number(r.free_slots || 0)}</td>
+            <td class="py-2 px-3 font-mono-code text-[11px] text-slate-500">${Number(ls.vehicles || 0)} xe / ${Number(ls.free_slots || 0)} trống</td>
+            <td class="py-2 px-3"><button type="button" data-patrol-csv-idx="${idx}" class="px-2 py-0.5 rounded bg-sky-100 text-sky-700 font-semibold text-[11px] cursor-pointer">CSV</button></td>
+          </tr>`;
+      }).join('');
+      tbody.querySelectorAll('[data-patrol-csv-idx]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const item = _patrolLap.reportsHistory[Number(btn.getAttribute('data-patrol-csv-idx'))];
+          if (item) exportPatrolReportsToCsvUtf8Bom([item], `dsmart_patrol_lap_${item.lap_number || 1}.csv`);
+        });
+      });
+    }
+
+    window.dsmartPatrolStart = startPatrolLap;
+    window.dsmartPatrolComplete = completePatrolLap;
+    window.dsmartSyncPatrolReport = syncExternalPatrolReport;
+    window.dsmartLoadPatrolReports = loadBackendPatrolReports;
+    window.dsmartPatrolHasLiveData = () => Boolean(_patrolLap.active && _patrolLap.validFrames > 0);
+
+    // =========================================================================
+    // 4C. ESP32 + E01-2G4M27SX USB RECEIVER (WEB SERIAL API + SERVER COM FALLBACK)
+    // =========================================================================
+    const _esp32Rf = {
+      connected: false,
+      mode: 'off', // 'off' | 'webserial' | 'server_com'
+      portObj: null,
+      reader: null,
+      pollTimer: null,
+      rxCount: 0,
+      seenKeys: new Set(),
+      liveOverride: null
+    };
+
+    function _updateEsp32RfUiBadge(label, active) {
+      const pill = document.getElementById('esp32RfStatusPill');
+      const btn = document.getElementById('btnConnectEsp32Usb');
+      if (pill) {
+        pill.textContent = label;
+        pill.className = active
+          ? 'px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 font-mono-code text-[10px] font-bold'
+          : 'px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200 font-mono-code text-[10px] font-semibold';
+      }
+      if (btn) {
+        btn.textContent = active ? '🔌 Ngắt ESP32 E01' : '📡 ESP32 E01 (USB)';
+      }
+    }
+
+    async function handleEsp32RfJsonObject(obj) {
+      if (!obj || typeof obj !== 'object') return;
+      if (obj.type === 'status') {
+        if (obj.radio_ready === false) {
+          showToast(`⚠️ ESP32 E01: ${obj.msg || 'Kiểm tra dây SPI & nguồn 3.3V >= 1.5A'}`, 'warning');
+        } else if (obj.msg) {
+          _updateEsp32RfUiBadge(`RF CH108 • RX:${_esp32Rf.rxCount}`, true);
+        }
+        return;
+      }
+      if (obj.crc_ok === false || obj.type === 'error') {
+        _updateEsp32RfUiBadge(`RF CRC ERR (${obj.crc_errors || 1})`, _esp32Rf.connected);
+        return;
+      }
+      const rawType = String(obj.type || '').toLowerCase();
+      if (rawType !== 'live' && rawType !== 'lap' && rawType !== 'lap_complete') return;
+      const isLap = rawType === 'lap' || rawType === 'lap_complete';
+      const lapNo = Math.max(1, Number(obj.lap_number || 1));
+      const seqNo = Number(obj.seq || 0);
+      const dedupKey = `${isLap ? 'lap' : 'live'}:${lapNo}:${seqNo}`;
+      if (isLap && seqNo > 0 && _esp32Rf.seenKeys.has(dedupKey)) return;
+      if (isLap && seqNo > 0) _esp32Rf.seenKeys.add(dedupKey);
+
+      _esp32Rf.rxCount += 1;
+      const occ = Math.max(0, Number(obj.occupied_slots || 0));
+      const totS = Math.max(occ + Math.max(0, Number(obj.free_slots || 0)), Number(obj.total_slots || 0));
+      const freeS = Math.max(0, totS - occ);
+      const totV = Math.max(occ, Number(obj.total_vehicles || 0));
+      const ls = obj.last_scan || { vehicles: 0, free_slots: 0 };
+      const occRate = totS > 0 ? +((occ / totS) * 100.0).toFixed(1) : 0.0;
+      _updateEsp32RfUiBadge(`RF E01 RX:${_esp32Rf.rxCount} • ${totV}xe/${freeS}trống`, true);
+
+      if (isLap) {
+        const rep = {
+          schema: 'dsmart.uav.patrol_report.v1',
+          lap_id: `LAP-${String(lapNo).padStart(3, '0')}-RF`,
+          lap_number: lapNo,
+          completed_at: new Date().toLocaleString('vi-VN'),
+          source: _esp32Rf.mode === 'webserial' ? 'rf_e01://usb_webserial' : 'rf_e01://server_com',
+          trigger_reason: 'esp32_rf_e01_lap_complete',
+          duration_sec: Number(obj.duration_sec || 0),
+          frames_scanned: Number(obj.frames_scanned || 0),
+          total_vehicles: totV,
+          total_slots: totS,
+          occupied_slots: occ,
+          free_slots: freeS,
+          occupancy_rate_pct: occRate,
+          last_scan: {
+            vehicles: Number(ls.vehicles || 0),
+            total_slots: totS,
+            occupied_slots: occ,
+            free_slots: Number(ls.free_slots || 0)
+          }
+        };
+        syncExternalPatrolReport(rep);
+      } else {
+        _patrolLap.active = true;
+        _patrolLap.lapNumber = lapNo;
+        _patrolLap.framesScanned = Math.max(_patrolLap.framesScanned, Number(obj.frames_scanned || 0));
+        _patrolLap.triggerStart = 'esp32_rf_e01_live';
+        _patrolLap.lastScan = {
+          vehicles: Number(ls.vehicles || 0),
+          total_slots: totS,
+          occupied_slots: occ,
+          free_slots: Number(ls.free_slots || 0),
+          scene_is_parking_lot: true
+        };
+        _setTextIfChanged('patrolTotalVehicles', String(totV));
+        _setTextIfChanged('patrolTotalSlots', String(totS));
+        _setTextIfChanged('patrolOccupiedSlots', String(occ));
+        _setTextIfChanged('patrolFreeSlots', String(freeS));
+        const badgeEl = document.getElementById('patrolLapStatusBadge');
+        if (badgeEl) {
+          badgeEl.textContent = `RF E01 VÒNG #${lapNo}`;
+          badgeEl.className = 'px-2.5 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-300 font-mono-code text-[11px] font-bold shrink-0';
+        }
+        const metaEl = document.getElementById('patrolLapCompareMeta');
+        if (metaEl) {
+          metaEl.textContent = `ESP32 E01 Live (không lấy lần quét cuối: ${ls.vehicles ?? 0} xe • ${ls.free_slots ?? 0} trống) • ${obj.frames_scanned || 0} khung • Lấp đầy ${occRate}%`;
+        }
+      }
+
+      const tok = appState.user && appState.user.sessionToken;
+      if (_esp32Rf.mode === 'webserial' && tok && !String(tok).startsWith('tok_') && isCurrentUserAdmin()) {
+        fetch((appState.backendUrl || '') + '/api/rf/ingest_json', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': tok },
+          body: JSON.stringify(obj)
+        }).then(r => r.ok ? r.json() : null).then(d => {
+          if (d && d.latest_patrol_report && isLap) {
+            syncExternalPatrolReport(d.latest_patrol_report);
+          }
+        }).catch(() => { });
+      }
+    }
+
+    async function disconnectEsp32Usb() {
+      _esp32Rf.connected = false;
+      _esp32Rf.mode = 'off';
+      if (_esp32Rf.pollTimer) {
+        clearInterval(_esp32Rf.pollTimer);
+        _esp32Rf.pollTimer = null;
+      }
+      if (_esp32Rf.reader) {
+        try { await _esp32Rf.reader.cancel(); } catch (_) { }
+        _esp32Rf.reader = null;
+      }
+      if (_esp32Rf.portObj) {
+        try { await _esp32Rf.portObj.close(); } catch (_) { }
+        _esp32Rf.portObj = null;
+      }
+      const tok = appState.user && appState.user.sessionToken;
+      if (tok && !String(tok).startsWith('tok_') && isCurrentUserAdmin()) {
+        fetch((appState.backendUrl || '') + '/api/rf/disconnect', {
+          method: 'POST',
+          headers: { 'X-Session-Token': tok }
+        }).catch(() => { });
+      }
+      _updateEsp32RfUiBadge('RF: OFF', false);
+    }
+
+    async function toggleEsp32UsbConnection() {
+      if (!requireAdminControl('kết nối bộ thu RF ESP32 E01-2G4M27SX qua USB')) return;
+      if (_esp32Rf.connected) {
+        await disconnectEsp32Usb();
+        showToast('Đã ngắt kết nối ESP32 E01-2G4M27SX.', 'info');
+        return;
+      }
+
+      if (typeof navigator !== 'undefined' && navigator.serial && typeof navigator.serial.requestPort === 'function') {
+        try {
+          const port = await navigator.serial.requestPort();
+          await port.open({ baudRate: 115200 });
+          _esp32Rf.portObj = port;
+          _esp32Rf.connected = true;
+          _esp32Rf.mode = 'webserial';
+          _updateEsp32RfUiBadge('RF USB LIVE', true);
+          showToast('📡 Đã kết nối ESP32 E01-2G4M27SX qua Web Serial (115200 bps)!', 'success');
+
+          const decoder = new TextDecoderStream();
+          port.readable.pipeTo(decoder.writable).catch(() => { });
+          const reader = decoder.readable.getReader();
+          _esp32Rf.reader = reader;
+          let buf = '';
+          (async () => {
+            try {
+              while (_esp32Rf.connected && _esp32Rf.reader === reader) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                if (!value) continue;
+                buf += value;
+                let nlIdx = buf.indexOf('\n');
+                while (nlIdx >= 0) {
+                  const line = buf.slice(0, nlIdx).trim();
+                  buf = buf.slice(nlIdx + 1);
+                  if (line.startsWith('{') && line.endsWith('}')) {
+                    try { await handleEsp32RfJsonObject(JSON.parse(line)); } catch (_) { }
+                  }
+                  nlIdx = buf.indexOf('\n');
+                }
+              }
+            } catch (_) {
+            } finally {
+              if (_esp32Rf.connected && _esp32Rf.mode === 'webserial') {
+                disconnectEsp32Usb();
+              }
+            }
+          })();
+          return;
+        } catch (err) {
+          if (err && err.name === 'NotFoundError') return;
+        }
+      }
+
+      // Fallback via Backend Server COM (works on HTTP LAN or non-WebSerial browsers)
+      const entered = window.prompt('Nhập cổng COM của ESP32 thu sóng E01 (VD: COM6) hoặc MOCK://E01-DEMO:', 'COM6');
+      if (!entered || !entered.trim()) return;
+      const tok = appState.user && appState.user.sessionToken;
+      try {
+        const resp = await fetch((appState.backendUrl || '') + '/api/rf/connect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Session-Token': tok || '' },
+          body: JSON.stringify({ port: entered.trim(), baud: 115200 })
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+        _esp32Rf.connected = true;
+        _esp32Rf.mode = 'server_com';
+        _updateEsp32RfUiBadge(`RF COM:${entered.trim()}`, true);
+        showToast(`📡 Server đã mở cổng ${entered.trim()} đọc ESP32 E01-2G4M27SX!`, 'success');
+        _esp32Rf.pollTimer = setInterval(async () => {
+          if (!_esp32Rf.connected || _esp32Rf.mode !== 'server_com') return;
+          try {
+            const stR = await fetch((appState.backendUrl || '') + '/api/rf/status', {
+              headers: { 'X-Session-Token': (appState.user && appState.user.sessionToken) || '' }
+            });
+            if (!stR.ok) return;
+            const stData = await stR.json();
+            if (stData.rf && stData.rf.last_packet) {
+              await handleEsp32RfJsonObject(stData.rf.last_packet);
+            }
+            if (stData.latest_patrol_report) {
+              syncExternalPatrolReport(stData.latest_patrol_report);
+            }
+          } catch (_) { }
+        }, 1200);
+      } catch (e2) {
+        showToast(`Không kết nối được ESP32 E01: ${e2.message}`, 'error');
+      }
     }
 
     function globalPolyArea(pts) {
@@ -681,6 +1851,8 @@
                       const nkP = globalFrameToPoly(frK);
                       kSlot.polygon_xy = nkP; kSlot.corners = nkP;
                       keptMeta[j] = { poly: nkP, area: globalPolyArea(nkP), fr: globalPolyFrame(nkP) || frK };
+                    } else {
+                      frC.u0 = Math.max(frC.u0, ku1 + gap);
                     }
                   } else {
                     const nu0 = Math.max(frK.u0, cMaxK + gap);
@@ -689,6 +1861,8 @@
                       const nkP = globalFrameToPoly(frK);
                       kSlot.polygon_xy = nkP; kSlot.corners = nkP;
                       keptMeta[j] = { poly: nkP, area: globalPolyArea(nkP), fr: globalPolyFrame(nkP) || frK };
+                    } else {
+                      frC.u0 = Math.max(frC.u0, ku1 + gap);
                     }
                   }
                 } else {
@@ -714,6 +1888,8 @@
                       const nkP = globalFrameToPoly(frK);
                       kSlot.polygon_xy = nkP; kSlot.corners = nkP;
                       keptMeta[j] = { poly: nkP, area: globalPolyArea(nkP), fr: globalPolyFrame(nkP) || frK };
+                    } else {
+                      frC.u1 = Math.min(frC.u1, ku0 - gap);
                     }
                   } else {
                     const nu1 = Math.min(frK.u1, cMinK - gap);
@@ -722,6 +1898,8 @@
                       const nkP = globalFrameToPoly(frK);
                       kSlot.polygon_xy = nkP; kSlot.corners = nkP;
                       keptMeta[j] = { poly: nkP, area: globalPolyArea(nkP), fr: globalPolyFrame(nkP) || frK };
+                    } else {
+                      frC.u1 = Math.min(frC.u1, ku0 - gap);
                     }
                   }
                 } else {
@@ -911,20 +2089,20 @@
             camDySamples.push(rawDy);
           }
 
-          const predCx = bestT.center_xy[0] + (bestT.vx || 0) * 0.55;
-          const predCy = bestT.center_xy[1] + (bestT.vy || 0) * 0.55;
+          const predCx = bestT.center_xy[0] + (hasFlowStep ? 0 : (bestT.vx || 0) * 0.45);
+          const predCy = bestT.center_xy[1] + (hasFlowStep ? 0 : (bestT.vy || 0) * 0.45);
           const dCent = Math.hypot(ncx - predCx, ncy - predCy);
           const dW = Math.abs((nv.bbox_xyxy[2] - nv.bbox_xyxy[0]) - (bestT.bbox_xyxy[2] - bestT.bbox_xyxy[0]));
           const dH = Math.abs((nv.bbox_xyxy[3] - nv.bbox_xyxy[1]) - (bestT.bbox_xyxy[3] - bestT.bbox_xyxy[1]));
 
-          if (dCent < 0.65 && dW < 1.2 && dH < 1.2) {
-            bestT.vx = (bestT.vx || 0) * 0.4;
-            bestT.vy = (bestT.vy || 0) * 0.4;
-            bestT.confidence = +(bestT.confidence * 0.70 + nv.confidence * 0.30).toFixed(2);
+          if (dCent < 2.2 && dW < 3.0 && dH < 3.0) {
+            bestT.vx = (bestT.vx || 0) * 0.25;
+            bestT.vy = (bestT.vy || 0) * 0.25;
+            bestT.confidence = +(bestT.confidence * 0.72 + nv.confidence * 0.28).toFixed(2);
           } else {
-            const a = dCent <= 2.4
-              ? (0.40 + 0.30 * (dCent / 2.4))
-              : Math.min(1.0, 0.74 + (dCent - 2.4) * 0.032);
+            const a = dCent <= 20.0
+              ? (0.40 + 0.34 * ((dCent - 2.2) / 17.8))
+              : Math.min(0.92, 0.74 + (dCent - 20.0) * 0.015);
             const prevCx = bestT.center_xy[0];
             const prevCy = bestT.center_xy[1];
             bestT.bbox_xyxy = [
@@ -937,9 +2115,9 @@
               +((bestT.bbox_xyxy[0] + bestT.bbox_xyxy[2]) * 0.5).toFixed(1),
               +((bestT.bbox_xyxy[1] + bestT.bbox_xyxy[3]) * 0.5).toFixed(1)
             ];
-            bestT.vx = (bestT.vx || 0) * 0.40 + (bestT.center_xy[0] - prevCx) * 0.60;
-            bestT.vy = (bestT.vy || 0) * 0.40 + (bestT.center_xy[1] - prevCy) * 0.60;
-            bestT.confidence = +(bestT.confidence * 0.40 + nv.confidence * 0.60).toFixed(2);
+            bestT.vx = (bestT.vx || 0) * 0.45 + (bestT.center_xy[0] - prevCx) * 0.55;
+            bestT.vy = (bestT.vy || 0) * 0.45 + (bestT.center_xy[1] - prevCy) * 0.55;
+            bestT.confidence = +(bestT.confidence * 0.45 + nv.confidence * 0.55).toFixed(2);
           }
           bestT.class_name = nv.class_name;
         }
@@ -950,6 +2128,7 @@
         if (!matchedNewV.has(i)) {
           const nv = newVehicles[i];
           const newId = ++_nextVehicleTrackId;
+          matchedVTrackIds.add(newId);
           _vehicleTracks.push({
             id: newId,
             stableIndex: newId,
@@ -982,7 +2161,7 @@
           if (matchedSTrackIds.has(st.id)) continue;
           const trackArea = Math.max(1, globalPolyArea(st.polygon_xy));
           const areaRatio = polyA / trackArea;
-          if (areaRatio < 0.48 || areaRatio > 2.10) continue;
+          if (areaRatio < 0.34 || areaRatio > 2.95) continue;
           const shortSide = Math.sqrt(Math.max(400, Math.min(polyA, trackArea))) * 0.72;
           const stPredCx = st.centroid[0] + (st.cvx || 0) * 0.35;
           const stPredCy = st.centroid[1] + (st.cvy || 0) * 0.35;
@@ -990,9 +2169,9 @@
           const ovA = (pts.length === 4 && st.polygon_xy.length === 4) ? globalConvexClipOverlapArea(pts, st.polygon_xy) : 0;
           const minA = Math.min(polyA, trackArea);
           const ovR = minA > 0 ? (ovA / minA) : 0;
-          const nearMatch = (d < Math.min(44.0, 0.52 * shortSide) && ovR >= 0.06) || (d < 24.0 && st.missed > 0);
+          const nearMatch = (d < Math.min(58.0, 0.72 * shortSide) && ovR >= 0.04) || (d < 32.0 && st.missed > 0);
 
-          if (ovR >= 0.24 || nearMatch) {
+          if (ovR >= 0.18 || nearMatch) {
             const cost = d - ovR * 130.0 + Math.abs(Math.log(areaRatio)) * 24.0;
             if (cost < bestCost) {
               bestCost = cost;
@@ -1036,7 +2215,7 @@
             const bestShortSide = Math.sqrt(Math.max(400, Math.min(polyA, bestArea))) * 0.72;
             const avgCornerDist = bestCostRot * 0.25;
 
-            if (avgCornerDist > Math.max(46.0, 0.75 * bestShortSide)) {
+            if (avgCornerDist > Math.max(68.0, 0.95 * bestShortSide)) {
               bestT.polygon_xy = pts;
               bestT.vx = [0, 0, 0, 0];
               bestT.vy = [0, 0, 0, 0];
@@ -1054,25 +2233,25 @@
                 const vxPrev = bestT.vx[(k + bestRot) % 4] || 0;
                 const vyPrev = bestT.vy[(k + bestRot) % 4] || 0;
 
-                // Blend directly from velocity-predicted point to eliminate steady-state trailing lag
-                const pPredX = pPrev[0] + vxPrev * 0.35;
-                const pPredY = pPrev[1] + vyPrev * 0.35;
+                // Blend from optical-flow-warped vertex (or damped velocity prediction) to eliminate jitter & overshoot
+                const pPredX = hasFlowStep ? pPrev[0] : (pPrev[0] + vxPrev * 0.25);
+                const pPredY = hasFlowStep ? pPrev[1] : (pPrev[1] + vyPrev * 0.25);
                 const dCorner = Math.hypot(pNew[0] - pPredX, pNew[1] - pPredY);
 
                 let sx, sy;
-                if (dCorner < 0.85) {
+                if (dCorner < 2.2) {
                   sx = pPrev[0];
                   sy = pPrev[1];
-                  nextVx[k] = vxPrev * 0.30;
-                  nextVy[k] = vyPrev * 0.30;
+                  nextVx[k] = vxPrev * 0.25;
+                  nextVy[k] = vyPrev * 0.25;
                 } else {
-                  const a = dCorner <= 3.0
-                    ? (0.36 + 0.38 * ((dCorner - 0.85) / 2.15))
-                    : Math.min(1.0, 0.78 + (dCorner - 3.0) * 0.045);
+                  const a = dCorner <= 20.0
+                    ? (0.38 + 0.34 * ((dCorner - 2.2) / 17.8))
+                    : Math.min(0.92, 0.72 + (dCorner - 20.0) * 0.015);
                   sx = +Math.max(0, Math.min(1280, pPredX * (1 - a) + pNew[0] * a)).toFixed(1);
                   sy = +Math.max(0, Math.min(720, pPredY * (1 - a) + pNew[1] * a)).toFixed(1);
-                  nextVx[k] = Math.max(-24, Math.min(24, vxPrev * 0.35 + (sx - pPrev[0]) * 0.65));
-                  nextVy[k] = Math.max(-24, Math.min(24, vyPrev * 0.35 + (sy - pPrev[1]) * 0.65));
+                  nextVx[k] = Math.max(-20, Math.min(20, vxPrev * 0.45 + (sx - pPrev[0]) * 0.55));
+                  nextVy[k] = Math.max(-20, Math.min(20, vyPrev * 0.45 + (sy - pPrev[1]) * 0.55));
                 }
                 smoothedPoly.push([sx, sy]);
               }
@@ -1097,12 +2276,12 @@
           bestT.smoothedOccScore = (bestT.smoothedOccScore || 0) * 0.65 + newOccWeight * 0.35;
 
           if (bestT.occupancy === 'occupied') {
-            if (bestT.freeStreak >= 4 || bestT.smoothedOccScore < 0.26) {
+            if (bestT.freeStreak >= 5 || bestT.smoothedOccScore < 0.22) {
               bestT.occupancy = 'free';
               bestT.candidate_vehicle_ids = [];
             }
           } else {
-            if (bestT.occStreak >= 2 || bestT.smoothedOccScore > 0.58) {
+            if (bestT.occStreak >= 2 || bestT.smoothedOccScore > 0.62) {
               bestT.occupancy = 'occupied';
               bestT.candidate_vehicle_ids = ns.candidate_vehicle_ids || [];
             }
@@ -1145,16 +2324,18 @@
         }
       }
       const panSpeed = Math.max(stepDist, Math.hypot(camDx, camDy));
-      const fastPanNow = panSpeed > 26.0;
+      const fastPanNow = panSpeed > 18.0;
+      const ab = _motionState.activeBounds || [0, 0, 1280, 720];
+      const abMinX = ab[0] + 6, abMinY = ab[1] + 6, abMaxX = ab[2] - 6, abMaxY = ab[3] - 6;
 
       _vehicleTracks = _vehicleTracks.filter(vt => {
-        const maxMiss = vt.hits >= 3 ? (fastPanNow ? 2 : 3) : (vt.hits >= 2 ? (fastPanNow ? 1 : 2) : 0);
-        const inView = vt.center_xy[0] >= 4 && vt.center_xy[0] <= 1276 && vt.center_xy[1] >= 4 && vt.center_xy[1] <= 716;
+        const maxMiss = vt.hits >= 4 ? (fastPanNow ? 1 : 3) : (vt.hits >= 2 ? (fastPanNow ? 1 : 2) : 0);
+        const inView = vt.center_xy[0] >= abMinX && vt.center_xy[0] <= abMaxX && vt.center_xy[1] >= abMinY && vt.center_xy[1] <= abMaxY;
         return vt.missed <= maxMiss && inView;
       });
 
       const activeVehicles = _vehicleTracks
-        .filter(vt => (immediateConfirm || _temporalUpdateCount <= 2 || vt.hits >= 2 || ((vt.confidence || 0) >= 0.85 && vt.missed === 0)))
+        .filter(vt => (immediateConfirm || _temporalUpdateCount <= 2 || vt.hits >= 2 || ((vt.confidence || 0) >= 0.90 && vt.missed === 0)))
         .sort((a, b) => a.id - b.id)
         .map(vt => ({
           vehicle_index: vt.id,
@@ -1195,12 +2376,16 @@
             const d = Math.hypot(scx - st.centroid[0], scy - st.centroid[1]);
             const ovA = (pts.length === 4 && st.polygon_xy.length === 4) ? globalConvexClipOverlapArea(pts, st.polygon_xy) : 0;
             const minA = Math.min(polyA, globalPolyArea(st.polygon_xy));
-            if (d < 36.0 || (minA > 0 && ovA / minA > 0.22) || globalPointInConvexPoly(scx, scy, st.polygon_xy)) {
+            if (d < 44.0 || (minA > 0 && ovA / minA > 0.16) || globalPointInConvexPoly(scx, scy, st.polygon_xy)) {
               dupTrack = st;
               break;
             }
           }
           if (dupTrack) {
+            if (dupTrack.missed > 0) {
+              dupTrack.polygon_xy = pts;
+              dupTrack.centroid = [scx, scy];
+            }
             dupTrack.missed = 0;
             dupTrack.hits += 1;
             continue;
@@ -1232,10 +2417,10 @@
         }
       }
 
-      // Keep confirmed slots across 2-4 missed detections via optical flow while pruning unconfirmed 1-hit ghosts immediately
+      // Keep confirmed slots across missed detections via optical flow while pruning unconfirmed noise rapidly
       _slotTracks = _slotTracks.filter(st => {
-        const maxMiss = st.hits >= 4 ? (fastPanNow ? 2 : 4) : (st.hits >= 2 ? (fastPanNow ? 1 : 2) : 0);
-        const inView = st.centroid[0] >= 4 && st.centroid[0] <= 1276 && st.centroid[1] >= 4 && st.centroid[1] <= 716;
+        const maxMiss = st.hits >= 4 ? (fastPanNow ? 1 : 3) : (st.hits >= 2 ? (fastPanNow ? 1 : 2) : 0);
+        const inView = st.centroid[0] >= abMinX && st.centroid[0] <= abMaxX && st.centroid[1] >= abMinY && st.centroid[1] <= abMaxY;
         return st.missed <= maxMiss && inView;
       });
 
@@ -1265,7 +2450,7 @@
           immediateConfirm ||
           _temporalUpdateCount <= 2 ||
           st.hits >= 2 ||
-          (st.occupancy === 'occupied' && (st.confidence || 0) >= 0.88 && st.missed === 0)
+          (st.occupancy === 'occupied' && (st.confidence || 0) >= 0.85 && st.missed === 0)
         ))
         .sort((a, b) => a.id - b.id);
       const carPrimarySlotTrackId = new Map();
@@ -1338,6 +2523,17 @@
       });
 
       const activeSlots = nonMaxSuppressionSlots(rawActiveSlots, 0.015, 42.0);
+      // Persist separator-trimmed polygons back into _slotTracks so adjacent tracks stay strictly disjoint across frames
+      const trackById = new Map();
+      for (let j = 0; j < _slotTracks.length; j++) trackById.set(_slotTracks[j].id, _slotTracks[j]);
+      for (let sIdx = 0; sIdx < activeSlots.length; sIdx++) {
+        const as = activeSlots[sIdx];
+        const st = trackById.get(as.track_id ?? as.slot_index);
+        if (st && Array.isArray(as.polygon_xy) && as.polygon_xy.length >= 3) {
+          st.polygon_xy = as.polygon_xy;
+          st.centroid = globalPolyCentroid(as.polygon_xy);
+        }
+      }
 
       _prevSmoothedCars = activeVehicles;
       _prevSmoothedSlots = activeSlots;
@@ -1559,6 +2755,7 @@
     let _aiBgWorker = null;
     let _aiWorkerBusy = false;
     let _aiWorkerBusySince = 0;
+    let _aiWorkerReqGen = -1;
 
     function initAiBackgroundWorker() {
       if (_aiBgWorker || typeof Worker === 'undefined' || typeof Blob === 'undefined') return;
@@ -1568,6 +2765,9 @@
         _aiBgWorker = new Worker(URL.createObjectURL(blob));
         _aiBgWorker.onmessage = (ev) => {
           _aiWorkerBusy = false;
+          if (_aiWorkerReqGen !== appState.streamGeneration) {
+            return;
+          }
           const { frameId, timestampMs, sceneEval, vehicles, slots, aiExecMs } = ev.data;
           appState.telemetry.aiExecMs = aiExecMs;
           // If backend PyTorch Dual-YOLO26n is actively driving detections, NEVER let JS worker fight/overwrite it!
@@ -1591,6 +2791,7 @@
               vehicles: [],
               slots: []
             };
+            ingestPatrolLapFrame([], [], { sceneIsParkingLot: false });
           } else {
             const smoothed = smoothDetectionsTemporally(vehicles, slots);
             appState.dynamicVideoDetections = {
@@ -1601,7 +2802,9 @@
               vehicles: smoothed.vehicles,
               slots: smoothed.slots
             };
+            ingestPatrolLapFrame(smoothed.vehicles, smoothed.slots, { sceneIsParkingLot: true });
           }
+          _detRenderVersion += 1;
           invalidatePacketCache();
           if (isAiCurrentlyActive()) {
             appState.telemetry.processedFrames += 1;
@@ -1635,11 +2838,37 @@
           vehicles: [],
           slots: []
         };
+        _detRenderVersion += 1;
         updateAiControlBadgesUI();
         return;
       }
 
       const isKnownTestVideoName = false;
+
+      const activeTokenFast = appState.user && appState.user.sessionToken;
+      if (asyncWorkerMode && appState.backendConnected && activeTokenFast && offscreen) {
+        const nowFast = performance.now();
+        const minInferGapMs = appState.isHeavyVideoMode ? 180 : 120;
+        if (_backendInferInFlight && (nowFast - _lastBackInferLaunchPerf) > 5200) {
+          if (_backendInferAbort) {
+            try { _backendInferAbort.abort(); } catch (_) { }
+            _backendInferAbort = null;
+          }
+          _backendInferInFlight = false;
+        }
+        if (_backendInferInFlight || (nowFast - _lastBackInferLaunchPerf) < minInferGapMs) {
+          return;
+        }
+        const backendWarmNow = (_lastBackendResultMs > 0) && ((nowFast - _lastBackendResultMs) < 6500);
+        const inHeadStart = (_lastBackendResultMs === 0) && appState.isStreaming && appState.activeSourceType !== 'uploaded_image' && ((nowFast - _videoLoadedPerfMs) < 4500);
+        if (backendWarmNow || inHeadStart) {
+          if (backendWarmNow) {
+            _backendAuthoritativeUntil = Math.max(_backendAuthoritativeUntil, nowFast + 6500);
+          }
+          syncFrameWithBackendYoloModel(frameId, timestampMs, sourceEl);
+          return;
+        }
+      }
 
       // If in async worker mode and worker is still busy with previous frame, return immediately BEFORE getImageData GPU readback!
       if (asyncWorkerMode && _aiBgWorker && _aiWorkerBusy) {
@@ -1655,24 +2884,53 @@
       if (!_offscreenCtx) {
         _offscreenCtx = offscreen.getContext('2d', { willReadFrequently: true });
       }
+      if (asyncWorkerMode && _aiBgWorker && sourceEl.tagName === 'VIDEO' && typeof createImageBitmap === 'function') {
+        _aiWorkerBusy = true;
+        _aiWorkerBusySince = performance.now();
+        _aiWorkerReqGen = appState.streamGeneration;
+        createImageBitmap(sourceEl, { resizeWidth: ow, resizeHeight: oh, resizeQuality: 'low' })
+          .then((bmp) => {
+            try {
+              if (_aiWorkerReqGen !== appState.streamGeneration || !_aiBgWorker) {
+                _aiWorkerBusy = false;
+                return;
+              }
+              _offscreenCtx.drawImage(bmp, 0, 0, ow, oh);
+              if (appState.backendConnected && activeTokenFast && !_backendInferInFlight) {
+                syncFrameWithBackendYoloModel(frameId, timestampMs);
+              }
+              const asyncImgData = _offscreenCtx.getImageData(0, 0, ow, oh).data;
+              const tBuf = asyncImgData.buffer;
+              _aiBgWorker.postMessage({
+                frameId,
+                timestampMs,
+                ow,
+                oh,
+                autoSceneGuard: Boolean(appState.aiControl.autoSceneGuard),
+                isUploadedMedia: (appState.activeSourceType === 'uploaded_video' || appState.activeSourceType === 'uploaded_image'),
+                buf: tBuf
+              }, [tBuf]);
+            } catch (_) {
+              _aiWorkerBusy = false;
+            } finally {
+              if (bmp && typeof bmp.close === 'function') {
+                try { bmp.close(); } catch (_) { }
+              }
+            }
+          })
+          .catch(() => {
+            _aiWorkerBusy = false;
+          });
+        return;
+      }
       try {
         _offscreenCtx.drawImage(sourceEl, 0, 0, ow, oh);
       } catch (e) {
         return;
       }
 
-      // Fast path when Backend PyTorch Dual-YOLO26n is connected:
-      // Skip CPU getImageData() completely and never run JS Web Worker alongside Backend YOLO (eliminates 2-detector tug-of-war flicker!)
-      const activeTokenFast = appState.user && appState.user.sessionToken;
+      // Fast path fallback when worker or non-warm backend sync needs triggering
       if (asyncWorkerMode && appState.backendConnected && activeTokenFast && offscreen) {
-        const backendWarmNow = (performance.now() - _lastBackendResultMs) < 2600;
-        if (backendWarmNow) {
-          _backendAuthoritativeUntil = Math.max(_backendAuthoritativeUntil, performance.now() + 1800);
-          syncFrameWithBackendYoloModel(frameId, timestampMs);
-          return;
-        }
-        // Bootstrap: backend chưa trả kết quả nào cho nguồn này -> gửi yêu cầu ngay VÀ cho Worker JS hiện khung tức thì
-        // (Worker tự bị bỏ qua ngay khi backend trả kết quả đầu tiên nên không bị giằng co).
         syncFrameWithBackendYoloModel(frameId, timestampMs);
       }
 
@@ -1686,6 +2944,7 @@
       if (asyncWorkerMode && _aiBgWorker) {
         _aiWorkerBusy = true;
         _aiWorkerBusySince = performance.now();
+        _aiWorkerReqGen = appState.streamGeneration;
         const isUploadedMedia = (appState.activeSourceType === 'uploaded_video' || appState.activeSourceType === 'uploaded_image');
         const transferBuf = imgData.buffer;
         _aiBgWorker.postMessage({
@@ -1716,6 +2975,8 @@
           vehicles: [],
           slots: []
         };
+        ingestPatrolLapFrame([], [], { sceneIsParkingLot: false });
+        _detRenderVersion += 1;
         return;
       }
 
@@ -1733,6 +2994,8 @@
         vehicles: smoothed.vehicles,
         slots: smoothed.slots
       };
+      ingestPatrolLapFrame(smoothed.vehicles, smoothed.slots, { sceneIsParkingLot: true });
+      _detRenderVersion += 1;
       const activeToken = appState.user && appState.user.sessionToken;
       if (appState.backendConnected && activeToken && offscreen) {
         syncFrameWithBackendYoloModel(frameId, timestampMs);
@@ -1744,8 +3007,12 @@
     let _lastBackendSyncFrameKey = '';
     let _backendSyncSeq = 0;
     let _lastBackendResultMs = 0;
+    let _lastBackInferLaunchPerf = 0;
+    let _videoLoadedPerfMs = 0;
     let _backendAuthoritativeUntil = 0;
     let _inferSyncCanvas = null;
+    let _backendUploadOc = null;
+    let _backendUploadCtx = null;
     let _reauthInFlight = false;
     let _preferRawInferEndpoint = true;
 
@@ -1765,11 +3032,13 @@
 
     async function _ensureBackendSessionUpgraded() {
       if (_reauthInFlight || !appState.user || !appState.user.authenticated) return false;
+      // Security policy: never silently re-authenticate or cache Admin credentials/sessions in browser storage
+      if (appState.user.role === 'admin') return false;
       _reauthInFlight = true;
       try {
-        const uname = appState.user.username || 'admin_nitro';
+        const uname = appState.user.username || '';
         const acc = (appState.accountsDb && appState.accountsDb[uname]) || null;
-        const pwd = acc ? acc.password : (uname === 'admin_nitro' ? 'admin123' : (uname === 'operator1' ? 'viewer123' : ''));
+        const pwd = acc ? acc.password : (uname === 'operator1' ? 'viewer123' : '');
         if (!pwd) return false;
         const baseUrl = appState.backendUrl || '';
         const resp = await fetch(`${baseUrl}/api/auth/login`, {
@@ -1779,11 +3048,14 @@
         });
         if (resp.ok) {
           const data = await resp.json();
+          if (data && data.user && data.user.role === 'admin') return false;
           appState.backendConnected = true;
           appState.telemetry.backendConnected = true;
           appState.user.sessionToken = data.token;
           appState.user.role = data.user.role;
-          try { localStorage.setItem('dsmart_auth_session', JSON.stringify(appState.user)); } catch (_) { }
+          if (document.getElementById('chkRememberSession')?.checked) {
+            try { localStorage.setItem('dsmart_auth_session', JSON.stringify(appState.user)); } catch (_) { }
+          }
           return true;
         }
       } catch (_) {
@@ -1793,7 +3065,7 @@
       return false;
     }
 
-    async function syncFrameWithBackendYoloModel(frameId, timestampMs) {
+    async function syncFrameWithBackendYoloModel(frameId, timestampMs, directSourceEl = null) {
       const offscreenEl = document.getElementById('offscreenAnalysisCanvas');
       let activeToken = appState.user && appState.user.sessionToken;
       if (_backendInferInFlight || !appState.backendConnected || !activeToken || !offscreenEl) return;
@@ -1808,6 +3080,7 @@
       const syncKey = `${appState.activeSourceType}|${appState.streamId}|${frameId}`;
       if (syncKey === _lastBackendSyncFrameKey && appState.activeSourceType !== 'uploaded_image') return;
       _backendInferInFlight = true;
+      _lastBackInferLaunchPerf = performance.now();
       _lastBackendSyncFrameKey = syncKey;
       const reqSeq = ++_backendSyncSeq;
       const reqStreamId = appState.streamId;
@@ -1817,28 +3090,63 @@
       }
       const inferAc = new AbortController();
       _backendInferAbort = inferAc;
+      const reqTimeoutId = setTimeout(() => { try { inferAc.abort(); } catch (_) { } }, 4500);
       try {
-        if (!_inferSyncCanvas) {
-          _inferSyncCanvas = document.createElement('canvas');
-          _inferSyncCanvas.width = 640;
-          _inferSyncCanvas.height = 360;
+        let uploadCanvas = directSourceEl ? null : offscreenEl;
+        let jpgBlobPromise = null;
+        if (directSourceEl) {
+          if (typeof OffscreenCanvas === 'function') {
+            if (!_backendUploadOc) {
+              _backendUploadOc = new OffscreenCanvas(640, 360);
+              _backendUploadCtx = _backendUploadOc.getContext('2d', { willReadFrequently: false });
+            }
+            if (_backendUploadCtx) {
+              _backendUploadCtx.drawImage(directSourceEl, 0, 0, 640, 360);
+              if (_preferRawInferEndpoint && typeof _backendUploadOc.convertToBlob === 'function') {
+                jpgBlobPromise = _backendUploadOc.convertToBlob({ type: 'image/jpeg', quality: 0.55 }).catch(() => null);
+              }
+              uploadCanvas = _backendUploadOc;
+            }
+          }
+          if (!uploadCanvas) {
+            if (!_offscreenCtx) {
+              _offscreenCtx = offscreenEl.getContext('2d', { willReadFrequently: true });
+            }
+            _offscreenCtx.drawImage(directSourceEl, 0, 0, offscreenEl.width, offscreenEl.height);
+            uploadCanvas = offscreenEl;
+          }
         }
-        const sctx = _inferSyncCanvas.getContext('2d', { willReadFrequently: false });
-        sctx.drawImage(offscreenEl, 0, 0, 640, 360);
-        // Snapshot exact 64x36 luma at capture time t_cap so we can compensate any camera motion during HTTP roundtrip!
-        const reqCapLuma = new Uint8Array(MOTION_W * MOTION_H);
-        const hasReqCap = _captureLuma64x36(_inferSyncCanvas, reqCapLuma);
+        if (uploadCanvas && !jpgBlobPromise && (uploadCanvas.width !== 640 || uploadCanvas.height !== 360)) {
+          if (!_inferSyncCanvas) {
+            _inferSyncCanvas = document.createElement('canvas');
+            _inferSyncCanvas.width = 640;
+            _inferSyncCanvas.height = 360;
+          }
+          const sctx = _inferSyncCanvas.getContext('2d', { willReadFrequently: false });
+          sctx.drawImage(uploadCanvas, 0, 0, 640, 360);
+          uploadCanvas = _inferSyncCanvas;
+        }
+        // Snapshot motion luma at capture time t_cap (reuse already-sampled video motion buffer to skip duplicate readback)
+        let hasReqCap = false;
+        if (_motionState.hasPrev && reqSourceType !== 'uploaded_image') {
+          _reqCapLumaBuf.set(_motionState.curLuma);
+          hasReqCap = true;
+        } else {
+          hasReqCap = _captureLuma64x36(uploadCanvas, _reqCapLumaBuf);
+        }
         const baseUrl = appState.backendUrl || '';
 
         async function _postInferWithToken(tokVal) {
           if (_preferRawInferEndpoint) {
-            const jpgBlob = await _canvasToJpegBlob(_inferSyncCanvas, 0.68);
+            const jpgBlob = jpgBlobPromise ? await jpgBlobPromise : await _canvasToJpegBlob(uploadCanvas, 0.62);
+            if (reqSeq !== _backendSyncSeq || inferAc.signal.aborted) return null;
             if (jpgBlob) {
               const rawRes = await fetch(`${baseUrl}/api/frame/infer_dual_raw`, {
                 method: 'POST',
                 headers: {
                   'Content-Type': 'image/jpeg',
-                  'X-Session-Token': tokVal
+                  'X-Session-Token': tokVal,
+                  'X-Infer-Latest': (reqSourceType !== 'uploaded_image' ? '1' : '0')
                 },
                 signal: inferAc.signal,
                 body: jpgBlob
@@ -1849,7 +3157,20 @@
               _preferRawInferEndpoint = false;
             }
           }
-          const jpegDataUrl = _inferSyncCanvas.toDataURL('image/jpeg', 0.72);
+          let dataUrlSrc = uploadCanvas;
+          if (!dataUrlSrc || typeof dataUrlSrc.toDataURL !== 'function') {
+            if (!_inferSyncCanvas) {
+              _inferSyncCanvas = document.createElement('canvas');
+              _inferSyncCanvas.width = 640;
+              _inferSyncCanvas.height = 360;
+            }
+            const fctx = _inferSyncCanvas.getContext('2d', { willReadFrequently: false });
+            if (directSourceEl) fctx.drawImage(directSourceEl, 0, 0, 640, 360);
+            else if (uploadCanvas) fctx.drawImage(uploadCanvas, 0, 0, 640, 360);
+            dataUrlSrc = _inferSyncCanvas;
+          }
+          if (reqSeq !== _backendSyncSeq || inferAc.signal.aborted) return null;
+          const jpegDataUrl = dataUrlSrc.toDataURL('image/jpeg', 0.72);
           return fetch(`${baseUrl}/api/frame/infer_dual`, {
             method: 'POST',
             headers: {
@@ -1862,6 +3183,7 @@
         }
 
         let res = await _postInferWithToken(activeToken);
+        if (!res) return;
         if (res.status === 401) {
           const okUp = await _ensureBackendSessionUpgraded();
           if (okUp) {
@@ -1872,6 +3194,9 @@
         }
         if (res.ok) {
           const data = await res.json();
+          if (data && data.status === 'superseded') {
+            return;
+          }
           // Reject stale / out-of-order HTTP responses ONLY when older than curFrame (NEVER deadlock when video advances > 24 frames!)
           if (reqSeq !== _backendSyncSeq || reqStreamId !== appState.streamId || reqSourceType !== appState.activeSourceType) {
             return;
@@ -1884,29 +3209,30 @@
             // User seeked video backwards -> reset temporal state cleanly
             resetTemporalTracking();
           }
-          // Compensate camera motion that occurred between capture time (t_cap) and response arrival (t_now), or discard if scene cut happened!
+          // Compensate camera motion that occurred between capture time (t_cap) and response arrival (t_now)
           let roundtripDx = 0.0, roundtripDy = 0.0;
           if (hasReqCap && _motionState.hasPrev && reqSourceType !== 'uploaded_image') {
-            const rtShift = _estimateShift64x36(reqCapLuma, _motionState.curLuma, 14, 9);
-            if (rtShift.isSceneCut) {
-              return;
+            const rtShift = _estimateShift64x36(_reqCapLumaBuf, _motionState.curLuma, 12, 9);
+            if (!rtShift.isSceneCut && rtShift.bestMad <= 28.0) {
+              roundtripDx = rtShift.dx1280;
+              roundtripDy = rtShift.dy1280;
+            } else if (rtShift.bestMad > 34.0) {
+              resetTemporalTracking(false);
             }
-            roundtripDx = rtShift.dx1280;
-            roundtripDy = rtShift.dy1280;
           }
           let detStepDx = 0.0, detStepDy = 0.0;
           if (_motionState.hasPrevDet && _motionState.hasPrev && reqSourceType !== 'uploaded_image') {
-            const detShift = _estimateShift64x36(_motionState.prevDetLuma, _motionState.curLuma, 16, 10);
-            if (detShift.isSceneCut) {
-              resetTemporalTracking();
-            } else {
+            const detShift = _estimateShift64x36(_motionState.prevDetLuma, _motionState.curLuma, 12, 9);
+            if (detShift.bestMad > 34.0) {
+              resetTemporalTracking(false);
+            } else if (!detShift.isSceneCut) {
               detStepDx = detShift.dx1280;
               detStepDy = detShift.dy1280;
             }
           }
           if (data && data.status === 'ok' && Array.isArray(data.vehicles) && Array.isArray(data.slots)) {
             _lastBackendResultMs = performance.now();
-            _backendAuthoritativeUntil = _lastBackendResultMs + 2600;
+            _backendAuthoritativeUntil = _lastBackendResultMs + 6500;
             if (data.scene_guard && typeof data.scene_guard.is_parking_lot === 'boolean') {
               appState.aiControl.sceneIsParkingLot = Boolean(data.scene_guard.is_parking_lot);
               appState.aiControl.sceneConfidence = Number(data.scene_guard.confidence || 0.9);
@@ -1914,25 +3240,46 @@
               updateAiControlBadgesUI();
             }
             if (appState.aiControl.autoSceneGuard && data.scene_guard && data.scene_guard.is_parking_lot === false) {
-              resetTemporalTracking();
-              appState.dynamicVideoDetections = {
-                frame_id: frameId,
-                timestamp_ms: Number(timestampMs.toFixed(1)),
-                width: 1280,
-                height: 720,
-                vehicles: [],
-                slots: [],
-                model_engine: data.model_engine || 'pytorch_dual_yolo26n_v3'
-              };
-              invalidatePacketCache();
+              _sceneGuardFalseStreak += 1;
+              const isStaticNow = (reqSourceType === 'uploaded_image' || !appState.isStreaming || appState.userPausedVideo);
+              if (isStaticNow || _sceneGuardFalseStreak >= 3) {
+                resetTemporalTracking();
+                appState.dynamicVideoDetections = {
+                  frame_id: frameId,
+                  timestamp_ms: Number(timestampMs.toFixed(1)),
+                  width: 1280,
+                  height: 720,
+                  vehicles: [],
+                  slots: [],
+                  model_engine: data.model_engine || 'pytorch_dual_yolo26n_v3'
+                };
+                ingestPatrolLapFrame([], [], { sceneIsParkingLot: false });
+                _detRenderVersion += 1;
+                invalidatePacketCache();
+              }
               return;
             }
+            _sceneGuardFalseStreak = 0;
             const scaleX = 1280.0 / Math.max(1, Number(data.width) || 1280);
             const scaleY = 720.0 / Math.max(1, Number(data.height) || 720);
+            if (Array.isArray(data.active_bounds) && data.active_bounds.length === 4) {
+              _motionState.activeBounds = [
+                Math.max(0.0, Number(data.active_bounds[0]) * scaleX),
+                Math.max(0.0, Number(data.active_bounds[1]) * scaleY),
+                Math.min(1280.0, Number(data.active_bounds[2]) * scaleX),
+                Math.min(720.0, Number(data.active_bounds[3]) * scaleY)
+              ];
+            }
+            const abX0 = _motionState.activeBounds ? _motionState.activeBounds[0] : 0.0;
+            const abY0 = _motionState.activeBounds ? _motionState.activeBounds[1] : 0.0;
+            const abX1 = _motionState.activeBounds ? _motionState.activeBounds[2] : 1280.0;
+            const abY1 = _motionState.activeBounds ? _motionState.activeBounds[3] : 720.0;
             const srvVehicles = data.vehicles.map((v, idx) => {
               const bx = v.bbox_xyxy || [0, 0, 0, 0];
-              const x1 = Math.round(bx[0] * scaleX + roundtripDx), y1 = Math.round(bx[1] * scaleY + roundtripDy);
-              const x2 = Math.round(bx[2] * scaleX + roundtripDx), y2 = Math.round(bx[3] * scaleY + roundtripDy);
+              const x1 = Math.max(abX0, Math.min(abX1, Math.round(bx[0] * scaleX + roundtripDx)));
+              const y1 = Math.max(abY0, Math.min(abY1, Math.round(bx[1] * scaleY + roundtripDy)));
+              const x2 = Math.max(abX0, Math.min(abX1, Math.round(bx[2] * scaleX + roundtripDx)));
+              const y2 = Math.max(abY0, Math.min(abY1, Math.round(bx[3] * scaleY + roundtripDy)));
               return {
                 vehicle_index: idx,
                 class_id: 0,
@@ -1944,7 +3291,10 @@
             });
             const srvSlots = data.slots.map((s, sIdx) => {
               const rawPoly = s.polygon_xy || s.corners || [];
-              const poly = rawPoly.map(p => [Number((p[0] * scaleX + roundtripDx).toFixed(1)), Number((p[1] * scaleY + roundtripDy).toFixed(1))]);
+              const poly = rawPoly.map(p => [
+                Number(Math.max(abX0, Math.min(abX1, p[0] * scaleX + roundtripDx)).toFixed(1)),
+                Number(Math.max(abY0, Math.min(abY1, p[1] * scaleY + roundtripDy)).toFixed(1))
+              ]);
               return {
                 ...s,
                 slot_index: sIdx,
@@ -1960,6 +3310,7 @@
               immediateConfirm: immediateConfirmNow
             });
             if (_motionState.hasPrev && reqSourceType !== 'uploaded_image') {
+              _bakeLiveOffsetIntoDisp();
               _motionState.detAnchorLuma.set(_motionState.curLuma);
               _motionState.hasAnchor = true;
               _motionState.prevDetLuma.set(_motionState.curLuma);
@@ -1976,19 +3327,28 @@
               slots: smoothedSrv.slots,
               model_engine: data.model_engine || 'pytorch_dual_yolo26n_v3'
             };
+            ingestPatrolLapFrame(smoothedSrv.vehicles, smoothedSrv.slots, {
+              camStepDx: detStepDx,
+              camStepDy: detStepDy,
+              sceneIsParkingLot: true
+            });
+            _detRenderVersion += 1;
             invalidatePacketCache();
             if (!appState.isStreaming || appState.userPausedVideo || reqSourceType === 'uploaded_image') {
               refreshUI(true);
             }
           }
         }
-      } catch (_) {
-        _backendAuthoritativeUntil = 0;
+      } catch (err) {
+        if (_backendInferAbort === inferAc && reqSeq === _backendSyncSeq && !(err && err.name === 'AbortError')) {
+          _backendAuthoritativeUntil = 0;
+        }
       } finally {
+        clearTimeout(reqTimeoutId);
         if (_backendInferAbort === inferAc) {
           _backendInferAbort = null;
+          _backendInferInFlight = false;
         }
-        _backendInferInFlight = false;
       }
     }
 
@@ -2201,16 +3561,19 @@
       const canvas = document.getElementById('dualViewportCanvas');
       if (!canvas) return;
       if (!_mainCanvasCtx) {
-        _mainCanvasCtx = canvas.getContext('2d', { alpha: false, desynchronized: true }) || canvas.getContext('2d', { alpha: false });
+        _mainCanvasCtx = canvas.getContext('2d', { alpha: true });
       }
       const ctx = _mainCanvasCtx;
       let pkt = buildActiveReviewPacket();
       const scaleX = canvas.width / (pkt.width || 1280);
       const scaleY = canvas.height / (pkt.height || 720);
 
-      // 1. Draw Active Visual Source
+      // 1. Draw Active Visual Source (Zero-Copy Native Hardware Compositor Layer for live <video>)
       let drawn = false;
+      let nativeCompositorActive = false;
       const camTransform = (appState.extCamConfig && appState.extCamConfig.transform) || 'none';
+      const upVidEl = document.getElementById('uploadedVideoElement');
+      const uavVidEl = document.getElementById('uavLiveVideoElement');
       if (camTransform !== 'none') {
         ctx.save();
         if (camTransform === 'mirror') {
@@ -2223,44 +3586,65 @@
       }
 
       if (appState.activeSourceType === 'uav_usb') {
-        const uavVid = document.getElementById('uavLiveVideoElement');
-        if (uavVid && uavVid.readyState >= 2) {
-          ctx.drawImage(uavVid, 0, 0, canvas.width, canvas.height);
+        if (uavVidEl && uavVidEl.readyState >= 2) {
+          if (camTransform === 'none') {
+            nativeCompositorActive = true;
+            if (uavVidEl.style.opacity !== '1') uavVidEl.style.opacity = '1';
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+          } else {
+            ctx.fillStyle = '#0f172a';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(uavVidEl, 0, 0, canvas.width, canvas.height);
+          }
           drawn = true;
         }
       } else if (appState.activeSourceType === 'uav_rtsp' && appState.extCamConfig.mjpegLoaded) {
         const mjpegImg = document.getElementById('externalMjpegStreamElement');
         if (mjpegImg && mjpegImg.complete && mjpegImg.naturalWidth > 0) {
+          ctx.fillStyle = '#0f172a';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
           ctx.drawImage(mjpegImg, 0, 0, canvas.width, canvas.height);
           drawn = true;
         }
       } else if (appState.activeSourceType === 'uploaded_video') {
         if (appState.apvVirtualPlayer && appState.apvVirtualPlayer.active && appState.apvVirtualPlayer.currentBitmap) {
+          ctx.fillStyle = '#0f172a';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
           ctx.drawImage(appState.apvVirtualPlayer.currentBitmap, 0, 0, canvas.width, canvas.height);
           drawn = true;
         } else {
-          const upVid = document.getElementById('uploadedVideoElement');
-          if (upVid && (upVid.readyState >= 2 || upVid.videoWidth > 0)) {
-            try {
-              ctx.drawImage(upVid, 0, 0, canvas.width, canvas.height);
+          if (upVidEl && (upVidEl.readyState >= 2 || upVidEl.videoWidth > 0)) {
+            if (camTransform === 'none') {
+              nativeCompositorActive = true;
+              if (upVidEl.style.opacity !== '1') upVidEl.style.opacity = '1';
+              ctx.clearRect(0, 0, canvas.width, canvas.height);
               drawn = true;
-            } catch (_) { }
+            } else {
+              try {
+                ctx.fillStyle = '#0f172a';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.drawImage(upVidEl, 0, 0, canvas.width, canvas.height);
+                drawn = true;
+              } catch (_) { }
+            }
           }
           if (!drawn) {
             ctx.fillStyle = '#f4f9ff';
             ctx.fillRect(0, 0, canvas.width, canvas.height);
             ctx.textAlign = 'center';
             ctx.fillStyle = '#0284c7';
-            ctx.font = '700 20px "Be Vietnam Pro", sans-serif';
+            ctx.font = '700 20px "Plus Jakarta Sans", "Inter", sans-serif';
             ctx.fillText(`🎬 ĐANG NẠP & GIẢI MÃ VIDEO: ${appState.uploadedVideoFileName || 'video'}...`, canvas.width * 0.5, canvas.height * 0.48);
             ctx.fillStyle = '#475569';
-            ctx.font = '500 14px "Be Vietnam Pro", sans-serif';
+            ctx.font = '500 14px "Inter", sans-serif';
             ctx.fillText('Vui lòng chờ trong giây lát để trình duyệt khởi tạo bộ giải mã khung hình phần cứng.', canvas.width * 0.5, canvas.height * 0.54);
             ctx.textAlign = 'left';
             drawn = true;
           }
         }
       } else if (appState.activeSourceType === 'uploaded_image' && appState.customUploadedImage) {
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
         ctx.drawImage(appState.customUploadedImage, 0, 0, canvas.width, canvas.height);
         drawn = true;
       } else if (appState.activeSourceType === 'k230_stream_and_telemetry') {
@@ -2394,11 +3778,11 @@
 
             ctx.textAlign = 'center';
             ctx.fillStyle = '#b45309';
-            ctx.font = '700 19px "Be Vietnam Pro", sans-serif';
+            ctx.font = '700 19px "Plus Jakarta Sans", "Inter", sans-serif';
             ctx.fillText('⏳ CHƯA NHẬN ĐƯỢC TÍN HIỆU TỪ BO MẠCH CANMV K230 MINI (0 GÓI TIN)', canvas.width * 0.5, cardY + 52);
 
             ctx.fillStyle = '#334155';
-            ctx.font = '500 13.5px "Be Vietnam Pro", sans-serif';
+            ctx.font = '500 13.5px "Inter", sans-serif';
             ctx.fillText('Hệ thống không tự sinh dữ liệu giả khi chưa kết nối phần cứng. Để gửi dữ liệu vào đây:', canvas.width * 0.5, cardY + 88);
 
             ctx.font = '600 12.5px "JetBrains Mono", monospace';
@@ -2407,7 +3791,7 @@
             ctx.fillStyle = '#059669';
             ctx.fillText('Cách 2 (Test từ Terminal): python k230_mini_cam_streamer.py --simulate --mode telemetry_only', canvas.width * 0.5, cardY + 166);
             ctx.fillStyle = '#64748b';
-            ctx.font = '500 12px "Be Vietnam Pro", sans-serif';
+            ctx.font = '500 12px "Inter", sans-serif';
             ctx.fillText('Hoặc chọn [+ Tải Video (.apv/.mp4)] / [Mở Camera USB] ở thanh công cụ phía trên để phân tích nguồn khác.', canvas.width * 0.5, cardY + 208);
             ctx.textAlign = 'left';
           }
@@ -2445,11 +3829,11 @@
 
         ctx.textAlign = 'center';
         ctx.fillStyle = '#0f172a';
-        ctx.font = '700 20px "Be Vietnam Pro", sans-serif';
+        ctx.font = '700 20px "Plus Jakarta Sans", "Inter", sans-serif';
         ctx.fillText('BÀN ĐIỀU PHỐI QUANG HỌC & EDGE AI BÃI ĐỖ XE (STANDBY)', canvas.width * 0.5, cardY + 50);
 
         ctx.fillStyle = '#475569';
-        ctx.font = '500 13.5px "Be Vietnam Pro", sans-serif';
+        ctx.font = '500 13.5px "Inter", sans-serif';
         ctx.fillText('Chọn nguồn phát bên dưới hoặc ở thanh điều hướng trái để kích hoạt nhận diện 60 FPS:', canvas.width * 0.5, cardY + 84);
 
         ctx.font = '600 13px "JetBrains Mono", monospace';
@@ -2460,7 +3844,7 @@
         ctx.fillStyle = '#0284c7';
         ctx.fillText('3. [+ Tải Video (.apv/.mp4/.webm) hoặc Ảnh Frame] — Kiểm duyệt & xuất báo cáo chuẩn UTF-8-BOM', canvas.width * 0.5, cardY + 194);
         ctx.fillStyle = '#64748b';
-        ctx.font = '500 12px "Be Vietnam Pro", sans-serif';
+        ctx.font = '500 12px "Inter", sans-serif';
         ctx.fillText('Mẹo: Bạn cũng có thể kéo-thả trực tiếp file Video (.apv, .mp4) hoặc Ảnh (.jpg, .png) vào khung này.', canvas.width * 0.5, cardY + 232);
         ctx.textAlign = 'left';
       }
@@ -2468,47 +3852,86 @@
       if (camTransform !== 'none') {
         ctx.restore();
       }
+      if (!nativeCompositorActive || appState.activeSourceType !== 'uploaded_video') {
+        if (upVidEl && upVidEl.style.opacity !== '0.005') upVidEl.style.opacity = '0.005';
+      }
+      if (!nativeCompositorActive || appState.activeSourceType !== 'uav_usb') {
+        if (uavVidEl && uavVidEl.style.opacity !== '0.005') uavVidEl.style.opacity = '0.005';
+      }
 
-      // Live 60 FPS Camera-Motion Optical Tracking & Instant Scene-Cut Wipe (< 0.10 ms)
+      // Live 60 FPS Camera-Motion Optical Tracking & Debounced Scene-Cut Wipe (Async for <video> so 0 GPU stalls!)
       const isMotionTrackableMedia = (
         appState.activeSourceType === 'uploaded_video' ||
         appState.activeSourceType === 'uav_usb' ||
         appState.activeSourceType === 'uav_rtsp' ||
         (appState.activeSourceType === 'k230_stream_and_telemetry' && Boolean(appState.k230EdgeState && (appState.k230EdgeState.liveVideoFrame || appState.k230EdgeState.liveBitmap)))
       );
-      if (drawn && isMotionTrackableMedia && _captureLuma64x36(canvas, _motionState.curLuma)) {
-        if (_motionState.hasPrev) {
-          const fStep = _estimateShift64x36(_motionState.prevLuma, _motionState.curLuma, 12, 8);
-          if (fStep.isSceneCut) {
-            // Video scene cut / camera jump detected! Wipe old boxes immediately so 0 ghosts appear on the new shot!
-            ++_backendSyncSeq;
-            _backendInferInFlight = false;
-            resetTemporalTracking();
-            _motionState.prevLuma.set(_motionState.curLuma);
-            _motionState.hasPrev = true;
-            appState.dynamicVideoDetections = {
-              frame_id: (appState.dynamicVideoDetections?.frame_id || 0) + 1,
-              timestamp_ms: appState.dynamicVideoDetections?.timestamp_ms || 0,
-              width: 1280,
-              height: 720,
-              vehicles: [],
-              slots: []
-            };
-            invalidatePacketCache();
-            pkt = buildActiveReviewPacket();
-          } else if (_motionState.hasAnchor) {
-            const aShift = _estimateShift64x36(_motionState.detAnchorLuma, _motionState.curLuma, 14, 9);
-            if (aShift.isSceneCut) {
-              _motionState.liveDx1280 = 0.0;
-              _motionState.liveDy1280 = 0.0;
-            } else {
-              _motionState.liveDx1280 = aShift.dx1280;
-              _motionState.liveDy1280 = aShift.dy1280;
-            }
+      let shouldRunMotionNow = drawn && isMotionTrackableMedia;
+      let motionSampleSrc = null;
+      const nowMotionPerf = performance.now();
+      if (shouldRunMotionNow && appState.activeSourceType === 'uploaded_video') {
+        const hasAnyVideoTrack = Boolean(
+          _slotTracks.length > 0 || _vehicleTracks.length > 0 || _backendInferInFlight ||
+          (pkt.detections.slots && pkt.detections.slots.length > 0) ||
+          (pkt.detections.vehicles && pkt.detections.vehicles.length > 0)
+        );
+        const apvA = appState.apvVirtualPlayer;
+        if (apvA && apvA.active) {
+          const apvKey = `apv:${apvA.currentFrameIdx}`;
+          if (!hasAnyVideoTrack || apvKey === _motionState.lastMotionFrameKey) shouldRunMotionNow = false;
+          else {
+            _motionState.lastMotionFrameKey = apvKey;
+            motionSampleSrc = apvA.currentBitmap;
+          }
+        } else if (upVidEl) {
+          const vidKey = upVidEl._rvfcInstalled ? `rvfc:${upVidEl._rvfcSeq || 0}` : `v:${(upVidEl.currentTime || 0).toFixed(2)}`;
+          if (!hasAnyVideoTrack || vidKey === _motionState.lastMotionFrameKey || (nowMotionPerf - (_motionState.lastMotionCapturePerf || 0) < 34)) {
+            shouldRunMotionNow = false;
+          } else {
+            _motionState.lastMotionFrameKey = vidKey;
+            _motionState.lastMotionCapturePerf = nowMotionPerf;
+            if (camTransform === 'none' && upVidEl.readyState >= 2) motionSampleSrc = upVidEl;
           }
         }
-        _motionState.prevLuma.set(_motionState.curLuma);
-        _motionState.hasPrev = true;
+      } else if (shouldRunMotionNow && appState.activeSourceType === 'k230_stream_and_telemetry') {
+        const hasAnyK230Det = Boolean(
+          _slotTracks.length > 0 || _vehicleTracks.length > 0 ||
+          (pkt.detections.slots && pkt.detections.slots.length > 0) ||
+          (pkt.detections.vehicles && pkt.detections.vehicles.length > 0)
+        );
+        if (!hasAnyK230Det || (nowMotionPerf - (_motionState.lastMotionCapturePerf || 0) < 32)) {
+          shouldRunMotionNow = false;
+        } else {
+          _motionState.lastMotionCapturePerf = nowMotionPerf;
+          motionSampleSrc = appState.k230EdgeState.liveVideoFrame || appState.k230EdgeState.liveBitmap;
+        }
+      } else if (shouldRunMotionNow && appState.activeSourceType === 'uav_usb' && camTransform === 'none') {
+        if (nowMotionPerf - (_motionState.lastMotionCapturePerf || 0) < 32) {
+          shouldRunMotionNow = false;
+        } else if (uavVidEl && uavVidEl.readyState >= 2) {
+          _motionState.lastMotionCapturePerf = nowMotionPerf;
+          motionSampleSrc = uavVidEl;
+        }
+      } else if (shouldRunMotionNow && appState.activeSourceType === 'uav_rtsp') {
+        if (nowMotionPerf - (_motionState.lastMotionCapturePerf || 0) < 32) {
+          shouldRunMotionNow = false;
+        } else {
+          const mjpegEl = document.getElementById('externalMjpegStreamElement');
+          if (mjpegEl && mjpegEl.complete && mjpegEl.naturalWidth > 0) {
+            _motionState.lastMotionCapturePerf = nowMotionPerf;
+            motionSampleSrc = mjpegEl;
+          }
+        }
+      }
+
+      if (shouldRunMotionNow && motionSampleSrc) {
+        if (motionSampleSrc.tagName === 'VIDEO') {
+          _scheduleAsyncVideoMotionSample(motionSampleSrc);
+        } else if (_captureLuma64x36(motionSampleSrc, _motionState.curLuma)) {
+          if (_applyMotionLumaStep()) {
+            pkt = buildActiveReviewPacket();
+          }
+        }
       } else if (!isMotionTrackableMedia) {
         _motionState.liveDx1280 = 0.0;
         _motionState.liveDy1280 = 0.0;
@@ -2529,12 +3952,17 @@
       const dtMs = _dispInterpolation.lastFramePerf ? Math.min(60, Math.max(4, nowPerf - _dispInterpolation.lastFramePerf)) : 16.6;
       _dispInterpolation.lastFramePerf = nowPerf;
       const isLivePlaying = Boolean(appState.isStreaming && !appState.userPausedVideo);
-      const lerpBase = isLivePlaying ? (1.0 - Math.exp(-36.0 * (dtMs / 1000.0))) : 1.0;
+      const lerpBase = isLivePlaying ? (1.0 - Math.exp(-28.0 * (dtMs / 1000.0))) : 1.0;
       const liveOffX = _motionState.liveDx1280 * scaleX;
       const liveOffY = _motionState.liveDy1280 * scaleY;
+      const bMinX = ((_motionState.activeBounds ? _motionState.activeBounds[0] : 0.0)) * scaleX;
+      const bMinY = ((_motionState.activeBounds ? _motionState.activeBounds[1] : 0.0)) * scaleY;
+      const bMaxX = ((_motionState.activeBounds ? _motionState.activeBounds[2] : 1280.0)) * scaleX;
+      const bMaxY = ((_motionState.activeBounds ? _motionState.activeBounds[3] : 720.0)) * scaleY;
 
       const slotsList = pkt.detections.slots;
       const carsList = pkt.detections.vehicles;
+      let anyDispMoved = false;
 
       // Update Sub-Frame Display Interpolation for Cars (with live camera-shift lock!)
       for (let i = 0; i < carsList.length; i++) {
@@ -2550,18 +3978,20 @@
         if (!disp || !isLivePlaying) {
           disp = { x1: tx1, y1: ty1, w: tw, h: th, cx: tcx, cy: tcy, lastSeen: nowPerf };
           _dispInterpolation.cars.set(car.vehicle_index, disp);
+          anyDispMoved = true;
         } else {
           disp.lastSeen = nowPerf;
           const dC = Math.hypot(tcx - disp.cx, tcy - disp.cy);
           const dSz = Math.abs(tw - disp.w) + Math.abs(th - disp.h);
-          if (dC > 0.35 || dSz > 0.5) {
-            const aUse = dC > 18.0 ? 1.0 : lerpBase;
+          if (dC > 0.65 || dSz > 0.9) {
+            const aUse = dC > 90.0 ? 1.0 : lerpBase;
             disp.x1 += (tx1 - disp.x1) * aUse;
             disp.y1 += (ty1 - disp.y1) * aUse;
             disp.w += (tw - disp.w) * aUse;
             disp.h += (th - disp.h) * aUse;
             disp.cx += (tcx - disp.cx) * aUse;
             disp.cy += (tcy - disp.cy) * aUse;
+            anyDispMoved = true;
           }
         }
       }
@@ -2578,6 +4008,7 @@
         if (!disp || disp.pts.length !== targetPts.length || !isLivePlaying) {
           disp = { pts: targetPts.map(p => [...p]), lastSeen: nowPerf };
           _dispInterpolation.slots.set(slotKey, disp);
+          anyDispMoved = true;
         } else {
           disp.lastSeen = nowPerf;
           let bestRot = 0;
@@ -2598,25 +4029,33 @@
           for (let k = 0; k < targetPts.length; k++) {
             const tk = targetPts[(k + bestRot) % targetPts.length];
             const dCorn = Math.hypot(tk[0] - disp.pts[k][0], tk[1] - disp.pts[k][1]);
-            if (dCorn > 0.35) {
-              const aUse = dCorn > 20.0 ? 1.0 : lerpBase;
+            if (dCorn > 0.75) {
+              const aUse = dCorn > 90.0 ? 1.0 : lerpBase;
               disp.pts[k][0] += (tk[0] - disp.pts[k][0]) * aUse;
               disp.pts[k][1] += (tk[1] - disp.pts[k][1]) * aUse;
+              anyDispMoved = true;
             }
           }
         }
       }
 
-      // Prune stale display interpolation entries (> 1100ms unseen)
+      // Prune stale display interpolation entries (> 450ms unseen)
       for (const [k, v] of _dispInterpolation.cars) {
-        if (nowPerf - v.lastSeen > 1100) _dispInterpolation.cars.delete(k);
+        if (nowPerf - v.lastSeen > 450) {
+          _dispInterpolation.cars.delete(k);
+          anyDispMoved = true;
+        }
       }
       for (const [k, v] of _dispInterpolation.slots) {
-        if (nowPerf - v.lastSeen > 1100) _dispInterpolation.slots.delete(k);
+        if (nowPerf - v.lastSeen > 450) {
+          _dispInterpolation.slots.delete(k);
+          anyDispMoved = true;
+        }
       }
+      _lastRenderHadDispMotion = anyDispMoved;
 
-      const pathsKey = `${_packetCacheKey}|${appState.hoveredSlotIndex}|${appState.lockedSlotIndex}|${appState.hoveredVehicleIndex}|${liveOffX.toFixed(1)}|${liveOffY.toFixed(1)}`;
-      const needRebuild = isLivePlaying || !_cachedCanvasPaths || (_canvasPathsKey !== pathsKey);
+      const pathsKey = `${_packetCacheKey}|${appState.hoveredSlotIndex}|${appState.lockedSlotIndex}|${appState.hoveredVehicleIndex}|${Math.round(liveOffX * 4)}|${Math.round(liveOffY * 4)}`;
+      const needRebuild = !_cachedCanvasPaths || (_canvasPathsKey !== pathsKey) || anyDispMoved;
 
       if (needRebuild) {
         _canvasPathsKey = pathsKey;
@@ -2634,11 +4073,14 @@
             const disp = _dispInterpolation.slots.get(slot.track_id ?? slot.slot_index);
             const rawPts = (disp && disp.pts) ? disp.pts : (slot.corners || slot.polygon_xy || []).map(p => [p[0] * scaleX, p[1] * scaleY]);
             if (rawPts.length < 3) continue;
-            const p0x = rawPts[0][0] + liveOffX, p0y = rawPts[0][1] + liveOffY;
-            const p1x = rawPts[1][0] + liveOffX, p1y = rawPts[1][1] + liveOffY;
-            const p2x = rawPts[2][0] + liveOffX, p2y = rawPts[2][1] + liveOffY;
-            const p3x = (rawPts.length > 3 ? rawPts[3][0] : rawPts[0][0]) + liveOffX;
-            const p3y = (rawPts.length > 3 ? rawPts[3][1] : rawPts[0][1]) + liveOffY;
+            const p0x = Math.max(bMinX, Math.min(bMaxX, rawPts[0][0] + liveOffX));
+            const p0y = Math.max(bMinY, Math.min(bMaxY, rawPts[0][1] + liveOffY));
+            const p1x = Math.max(bMinX, Math.min(bMaxX, rawPts[1][0] + liveOffX));
+            const p1y = Math.max(bMinY, Math.min(bMaxY, rawPts[1][1] + liveOffY));
+            const p2x = Math.max(bMinX, Math.min(bMaxX, rawPts[2][0] + liveOffX));
+            const p2y = Math.max(bMinY, Math.min(bMaxY, rawPts[2][1] + liveOffY));
+            const p3x = Math.max(bMinX, Math.min(bMaxX, (rawPts.length > 3 ? rawPts[3][0] : rawPts[0][0]) + liveOffX));
+            const p3y = Math.max(bMinY, Math.min(bMaxY, (rawPts.length > 3 ? rawPts[3][1] : rawPts[0][1]) + liveOffY));
 
             const isHoveredOrLocked = (appState.hoveredSlotIndex === slot.slot_index) || (appState.lockedSlotIndex === slot.slot_index);
             if (isHoveredOrLocked) {
@@ -2745,21 +4187,33 @@
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         if (!cp.isDenseSlots) {
-          ctx.font = '700 11px "JetBrains Mono", monospace';
           for (let idx = 0; idx < slotsList.length; idx++) {
             const slot = slotsList[idx];
             if (cp.hoveredSlotObj && cp.hoveredSlotObj.slot.slot_index === slot.slot_index) continue;
             const disp = _dispInterpolation.slots.get(slot.track_id ?? slot.slot_index);
             const rawPts = (disp && disp.pts) ? disp.pts : (slot.corners || slot.polygon_xy || []).map(p => [p[0] * scaleX, p[1] * scaleY]);
             if (rawPts.length < 3) continue;
-            const avgX = ((rawPts[0][0] + rawPts[1][0] + rawPts[2][0] + (rawPts[3] ? rawPts[3][0] : rawPts[0][0])) * 0.25) + liveOffX;
+            const x0p = Math.max(bMinX, Math.min(bMaxX, rawPts[0][0] + liveOffX));
+            const x1p = Math.max(bMinX, Math.min(bMaxX, rawPts[1][0] + liveOffX));
+            const x2p = Math.max(bMinX, Math.min(bMaxX, rawPts[2][0] + liveOffX));
+            const x3p = Math.max(bMinX, Math.min(bMaxX, (rawPts[3] ? rawPts[3][0] : rawPts[0][0]) + liveOffX));
+            const y0p = Math.max(bMinY, Math.min(bMaxY, rawPts[0][1] + liveOffY));
+            const y1p = Math.max(bMinY, Math.min(bMaxY, rawPts[1][1] + liveOffY));
+            const y2p = Math.max(bMinY, Math.min(bMaxY, rawPts[2][1] + liveOffY));
+            const y3p = Math.max(bMinY, Math.min(bMaxY, (rawPts[3] ? rawPts[3][1] : rawPts[0][1]) + liveOffY));
+            const slotVisW = Math.max(x0p, x1p, x2p, x3p) - Math.min(x0p, x1p, x2p, x3p);
+            const avgX = (x0p + x1p + x2p + x3p) * 0.25;
             const staggerY = ((slot.slot_index % 3) - 1) * 20;
-            const avgY = ((rawPts[0][1] + rawPts[1][1] + rawPts[2][1] + (rawPts[3] ? rawPts[3][1] : rawPts[0][1])) * 0.25) + staggerY + liveOffY;
+            const avgY = ((y0p + y1p + y2p + y3p) * 0.25) + staggerY;
             const isAmbig = Boolean(slot.association_ambiguous);
             const hasCand = slot.occupancy === 'occupied' || (slot.occupancy !== 'free' && (slot.candidate_vehicle_ids || []).length > 0);
-            const stateShort = isAmbig ? 'Cần KT' : (hasCand ? 'Có xe' : 'Trống');
-            const labelText = `Slot #${slot.slot_index} • ${stateShort}`;
-            const textW = labelText.length * 6.8 + 12;
+            const isCompact = slotVisW < 118;
+            const stateShort = isCompact
+              ? (isAmbig ? 'KT' : (hasCand ? 'Xe' : 'Trống'))
+              : (isAmbig ? 'Cần KT' : (hasCand ? 'Có xe' : 'Trống'));
+            const labelText = isCompact ? `#${slot.slot_index}•${stateShort}` : `Slot #${slot.slot_index} • ${stateShort}`;
+            ctx.font = isCompact ? '700 10px "JetBrains Mono", monospace' : '700 11px "JetBrains Mono", monospace';
+            const textW = labelText.length * (isCompact ? 6.2 : 6.8) + 10;
             ctx.fillStyle = 'rgba(2, 6, 23, 0.90)';
             ctx.fillRect(avgX - textW * 0.5, avgY - 10, textW, 20);
             ctx.strokeStyle = isAmbig ? '#f59e0b' : (hasCand ? '#ef4444' : '#22c55e');
@@ -2955,7 +4409,7 @@
         32
       );
 
-      ctx.font = '600 11.5px "Be Vietnam Pro", sans-serif';
+      ctx.font = '600 11.5px "Inter", sans-serif';
       ctx.fillStyle = '#0369a1';
       ctx.fillText(
         `${pkt.ui_badges.slot_branch_notice} • Xe: ${pkt.counts.vehicles ?? 'ERR'} • Ô đỗ: ${pkt.counts.visible_slots ?? 'ERR'}`,
@@ -3064,10 +4518,13 @@
       if (el && el.textContent !== txt) el.textContent = txt;
     }
 
-    function refreshUI(forceFullDom = false) {
+    function refreshUI(forceFullDom = false, opts = {}) {
       try {
         ensureSlotTableDelegation();
-        invalidatePacketCache();
+        const skipCanvas = Boolean(opts && opts.skipCanvas);
+        if (forceFullDom || !skipCanvas) {
+          invalidatePacketCache();
+        }
         const pkt = buildActiveReviewPacket();
 
         const slotModeBadge = document.getElementById('slotModeHeaderBadge');
@@ -3126,38 +4583,48 @@
         const btnAutoOcc = document.getElementById('btnToggleAutoConfirmOccupancy');
         if (btnAutoOcc) {
           if (appState.occupancyConfirm.autoConfirm) {
-            btnAutoOcc.textContent = '✅ Tự động Xác nhận Có xe / Trống: ĐANG BẬT';
-            btnAutoOcc.className = 'px-2.5 py-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-800 border border-emerald-300 text-xs font-semibold transition';
+            _setTextIfChanged('btnToggleAutoConfirmOccupancy', '✅ Tự động Xác nhận Có xe / Trống: ĐANG BẬT');
+            const clsAuto = 'px-2.5 py-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-800 border border-emerald-300 text-xs font-semibold transition';
+            if (btnAutoOcc.className !== clsAuto) btnAutoOcc.className = clsAuto;
           } else {
-            btnAutoOcc.textContent = '⏸ Tự động Xác nhận: ĐANG TẮT (Duyệt tay)';
-            btnAutoOcc.className = 'px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-800 border border-amber-300 text-xs font-semibold transition';
+            _setTextIfChanged('btnToggleAutoConfirmOccupancy', '⏸ Tự động Xác nhận: ĐANG TẮT (Duyệt tay)');
+            const clsMan = 'px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-800 border border-amber-300 text-xs font-semibold transition';
+            if (btnAutoOcc.className !== clsMan) btnAutoOcc.className = clsMan;
           }
         }
 
         const carBadge = document.getElementById('cardCarBranchBadge');
-        carBadge.textContent = `cars: ${pkt.health.cars.status}`;
-        carBadge.className = pkt.health.cars.status === 'ok'
-          ? 'px-2 py-0.5 text-[10px] font-mono-code rounded bg-emerald-50 text-emerald-700 border border-emerald-300'
-          : 'px-2 py-0.5 text-[10px] font-mono-code rounded bg-rose-100 text-rose-700 border border-rose-300';
+        if (carBadge) {
+          _setTextIfChanged('cardCarBranchBadge', `cars: ${pkt.health.cars.status}`);
+          const nextCarCls = pkt.health.cars.status === 'ok'
+            ? 'px-2 py-0.5 text-[11px] font-mono-code rounded bg-emerald-50 text-emerald-700 border border-emerald-300'
+            : 'px-2 py-0.5 text-[11px] font-mono-code rounded bg-rose-100 text-rose-700 border border-rose-300';
+          if (carBadge.className !== nextCarCls) carBadge.className = nextCarCls;
+        }
 
         const slotBadge = document.getElementById('cardSlotBranchBadge');
-        slotBadge.textContent = pkt.health.slots.status === 'ok'
-          ? `mode: ${pkt.health.slots.mode}`
-          : `slots: ${pkt.health.slots.status}`;
-        slotBadge.className = pkt.health.slots.status === 'ok'
-          ? 'px-2 py-0.5 text-[10px] font-mono-code rounded bg-amber-50 text-amber-700 border border-amber-300'
-          : 'px-2 py-0.5 text-[10px] font-mono-code rounded bg-rose-100 text-rose-700 border border-rose-300';
+        if (slotBadge) {
+          _setTextIfChanged('cardSlotBranchBadge', pkt.health.slots.status === 'ok'
+            ? `mode: ${pkt.health.slots.mode}`
+            : `slots: ${pkt.health.slots.status}`);
+          const nextSlotCls = pkt.health.slots.status === 'ok'
+            ? 'px-2 py-0.5 text-[11px] font-mono-code rounded bg-amber-50 text-amber-700 border border-amber-300'
+            : 'px-2 py-0.5 text-[11px] font-mono-code rounded bg-rose-100 text-rose-700 border border-rose-300';
+          if (slotBadge.className !== nextSlotCls) slotBadge.className = nextSlotCls;
+        }
 
         const vpStatus = document.getElementById('viewportStatusBadge');
-        vpStatus.textContent = `STATUS: ${pkt.status.toUpperCase()}`;
-        vpStatus.className = pkt.status === 'ok'
-          ? 'px-2.5 py-0.5 rounded-full text-xs font-mono-code font-bold bg-emerald-100 text-emerald-700 border border-emerald-300'
-          : (pkt.status === 'degraded'
-            ? 'px-2.5 py-0.5 rounded-full text-xs font-mono-code font-bold bg-amber-100 text-amber-700 border border-amber-300'
-            : 'px-2.5 py-0.5 rounded-full text-xs font-mono-code font-bold bg-rose-100 text-rose-700 border border-rose-300');
+        if (vpStatus) {
+          _setTextIfChanged('viewportStatusBadge', `STATUS: ${pkt.status.toUpperCase()}`);
+          const nextVpCls = pkt.status === 'ok'
+            ? 'px-2.5 py-0.5 rounded-full text-xs font-mono-code font-bold bg-emerald-100 text-emerald-700 border border-emerald-300'
+            : (pkt.status === 'degraded'
+              ? 'px-2.5 py-0.5 rounded-full text-xs font-mono-code font-bold bg-amber-100 text-amber-700 border border-amber-300'
+              : 'px-2.5 py-0.5 rounded-full text-xs font-mono-code font-bold bg-rose-100 text-rose-700 border border-rose-300');
+          if (vpStatus.className !== nextVpCls) vpStatus.className = nextVpCls;
+        }
 
-        document.getElementById('viewportStreamMeta').textContent =
-          `stream_id: ${pkt.stream_id} • frame_id: ${pkt.frame_id} • ts: ${pkt.timestamp_ms.toFixed(1)} ms`;
+        _setTextIfChanged('viewportStreamMeta', `stream_id: ${pkt.stream_id} • frame_id: ${pkt.frame_id} • ts: ${pkt.timestamp_ms.toFixed(1)} ms`);
 
         let activeSourceText = 'standby://waiting_for_uav_usb_or_video';
         if (appState.activeSourceType === 'uploaded_video' && appState.uploadedVideoFileName) {
@@ -3169,17 +4636,16 @@
         } else if (appState.activeSourceType === 'uav_rtsp') {
           activeSourceText = appState.uavState.rawUrl;
         }
-        document.getElementById('sanitizedSourcePill').textContent =
-          `source: ${sanitizeSourceUrl(activeSourceText)}`;
+        _setTextIfChanged('sanitizedSourcePill', `source: ${sanitizeSourceUrl(activeSourceText)}`);
 
-        document.getElementById('telemetryProcessed').textContent = String(appState.telemetry.processedFrames);
-        document.getElementById('telemetryDropped').textContent = String(appState.telemetry.droppedFrames);
-        document.getElementById('telemetryLatency').textContent = `${appState.telemetry.latencyMs.toFixed(1)} ms`;
+        _setTextIfChanged('telemetryProcessed', String(appState.telemetry.processedFrames));
+        _setTextIfChanged('telemetryDropped', String(appState.telemetry.droppedFrames));
+        _setTextIfChanged('telemetryLatency', `${appState.telemetry.latencyMs.toFixed(1)} ms`);
 
-        // Smart Table Rebuild: debounce 1050ms during live playback & use stabilized counts so chips/table never flash
+        // Smart Table Rebuild: debounce 1500ms during live playback & use stabilized counts so chips/table never flash
         const tableSig = `${pkt.health.slots.status}|${dispVis}|${dispOcc}|${dispFree}|${appState.lockedSlotIndex}|${appState.occupancyConfirm.autoConfirm}`;
         const nowTablePerf = performance.now();
-        const allowTableRebuild = forceFullDom || !appState.isStreaming || (nowTablePerf - _lastTableUpdatePerf >= 1050);
+        const allowTableRebuild = forceFullDom || !appState.isStreaming || (nowTablePerf - _lastTableUpdatePerf >= 1500);
         if (allowTableRebuild && (forceFullDom || tableSig !== _lastTableSignature)) {
           _lastTableUpdatePerf = nowTablePerf;
           _lastTableSignature = tableSig;
@@ -3198,7 +4664,7 @@
                   ? 'bg-rose-600 text-white border border-rose-700'
                   : (isFree ? 'bg-[#0095da] text-white border border-[#00529b]' : 'bg-amber-500 text-white border border-amber-600');
                 const stateText = isOcc ? 'CÓ XE' : (isFree ? 'TRỐNG' : 'CHỜ');
-                return `<button type="button" onclick="appState.lockedSlotIndex=(appState.lockedSlotIndex===${sIdx}?null:${sIdx});renderCurrentFrameToCanvas();" class="dsmart-bay-chip ${bgCls}" title="Nhấn để khóa/mở tiêu điểm Ô P-${String(sIdx + 1).padStart(2, '0')}"><span class="w-4 h-4 rounded-full bg-white text-[#00529b] text-[10px] font-black flex items-center justify-center">P</span><span>P-${String(sIdx + 1).padStart(2, '0')} (${stateText})</span></button>`;
+                return `<button type="button" onclick="appState.lockedSlotIndex=(appState.lockedSlotIndex===${sIdx}?null:${sIdx});renderCurrentFrameToCanvas();" class="dsmart-bay-chip ${bgCls}" title="Nhấn để khóa/mở tiêu điểm Ô P-${String(sIdx + 1).padStart(2, '0')}"><span class="w-4 h-4 rounded-full bg-white text-[#00529b] text-[11px] font-black flex items-center justify-center">P</span><span>P-${String(sIdx + 1).padStart(2, '0')} (${stateText})</span></button>`;
               }).join('');
             }
           }
@@ -3245,8 +4711,8 @@
                 <td class="py-2 px-3">
                   <div class="flex flex-wrap items-center gap-1.5">
                     ${statusBadge}
-                    <button type="button" data-slot-confirm="${slot.slot_index}" data-slot-state="occupied" class="btn-slot-confirm px-1.5 py-0.5 rounded text-[10px] font-semibold border transition ${slot.occupancy === 'occupied' ? 'bg-sky-600 text-white border-sky-600' : 'bg-white hover:bg-sky-50 text-sky-700 border-slate-300'}">🚗 Có xe</button>
-                    <button type="button" data-slot-confirm="${slot.slot_index}" data-slot-state="free" class="btn-slot-confirm px-1.5 py-0.5 rounded text-[10px] font-semibold border transition ${slot.occupancy === 'free' ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white hover:bg-emerald-50 text-emerald-700 border-slate-300'}">✅ Trống</button>
+                    <button type="button" data-slot-confirm="${slot.slot_index}" data-slot-state="occupied" class="btn-slot-confirm px-2 py-0.5 rounded text-[11px] font-semibold border transition ${slot.occupancy === 'occupied' ? 'bg-sky-600 text-white border-sky-600' : 'bg-white hover:bg-sky-50 text-sky-700 border-slate-300'}">🚗 Có xe</button>
+                    <button type="button" data-slot-confirm="${slot.slot_index}" data-slot-state="free" class="btn-slot-confirm px-2 py-0.5 rounded text-[11px] font-semibold border transition ${slot.occupancy === 'free' ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white hover:bg-emerald-50 text-emerald-700 border-slate-300'}">✅ Trống</button>
                   </div>
                 </td>
               </tr>`;
@@ -3258,23 +4724,25 @@
         // Skip heavy JSON.stringify when rawPacketJsonViewer is hidden (e.g. while watching live Dashboard!)
         const nowPerf = performance.now();
         const jsonEl = document.getElementById('rawPacketJsonViewer');
-        const jsonVisible = Boolean(jsonEl && jsonEl.offsetParent !== null);
+        const jsonVisible = Boolean(jsonEl && !jsonEl.closest('.hidden'));
         if (jsonEl && (forceFullDom || (jsonVisible && (!appState.isStreaming || (nowPerf - _lastJsonUpdatePerf >= 1200))))) {
           _lastJsonUpdatePerf = nowPerf;
           jsonEl.textContent = JSON.stringify(pkt, null, 2);
         }
 
-        const tRender0 = performance.now();
-        renderCurrentFrameToCanvas();
-        const dtRender = performance.now() - tRender0;
-        if (!appState.isStreaming) {
-          appState.telemetry.renderExecMs = +dtRender.toFixed(2);
-          appState.telemetry.latencyMs = +(appState.telemetry.aiExecMs + dtRender).toFixed(2);
-          const latEl = document.getElementById('telemetryLatency');
-          if (latEl) {
-            latEl.textContent = isAiCurrentlyActive()
-              ? `${appState.telemetry.latencyMs.toFixed(2)} ms`
-              : `${appState.telemetry.latencyMs.toFixed(2)} ms (AI Tắt)`;
+        if (!skipCanvas) {
+          const tRender0 = performance.now();
+          renderCurrentFrameToCanvas();
+          const dtRender = performance.now() - tRender0;
+          if (!appState.isStreaming) {
+            appState.telemetry.renderExecMs = +dtRender.toFixed(2);
+            appState.telemetry.latencyMs = +(appState.telemetry.aiExecMs + dtRender).toFixed(2);
+            const latEl = document.getElementById('telemetryLatency');
+            if (latEl) {
+              latEl.textContent = isAiCurrentlyActive()
+                ? `${appState.telemetry.latencyMs.toFixed(2)} ms`
+                : `${appState.telemetry.latencyMs.toFixed(2)} ms (AI Tắt)`;
+            }
           }
         }
       } catch (err) {
@@ -3330,7 +4798,7 @@
             <div class="font-semibold text-slate-900 truncate">${escapeHtml(cam.name)}</div>
             <div class="font-mono-code text-[11px] text-sky-700 truncate">${escapeHtml(cam.sanitizedUrl)}</div>
           </div>
-          <span class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-mono-code text-[10px] shrink-0">
+          <span class="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-mono-code text-[11px] shrink-0">
             SAFE
           </span>
         `;
@@ -3589,6 +5057,14 @@
         clearInterval(appState.k230PollTimer);
         appState.k230PollTimer = null;
       }
+      if (_k230PollAbort) {
+        try { _k230PollAbort.abort(); } catch (_) { }
+        _k230PollAbort = null;
+      }
+      if (_k230CtrlAbort) {
+        try { _k230CtrlAbort.abort(); } catch (_) { }
+        _k230CtrlAbort = null;
+      }
       if (typeof stopK230BitmapStreamReader === 'function') {
         stopK230BitmapStreamReader();
       }
@@ -3603,15 +5079,26 @@
       _lastBackendSyncFrameKey = '';
       _backendAuthoritativeUntil = 0;
 
-      if (!opts.keepUsbStream && appState.uavState && appState.uavState.mediaStream) {
-        try {
-          appState.uavState.mediaStream.getTracks().forEach(t => { try { t.stop(); } catch (_) { } });
-        } catch (_) { }
-        appState.uavState.mediaStream = null;
-        const uavVid = document.getElementById('uavLiveVideoElement');
-        if (uavVid) {
-          try { uavVid.pause(); } catch (_) { }
-          uavVid.srcObject = null;
+      if (!opts.keepUsbStream) {
+        if (
+          appState.activeSourceType === 'k230_stream_and_telemetry' ||
+          appState.activeSourceType === 'k230_edge_telemetry' ||
+          appState.activeSourceType === 'uav_rtsp' ||
+          appState.activeSourceType === 'uav_usb'
+        ) {
+          appState.uavState.connected = false;
+        }
+        if (appState.uavState && appState.uavState.mediaStream) {
+          try {
+            appState.uavState.mediaStream.getTracks().forEach(t => { try { t.stop(); } catch (_) { } });
+          } catch (_) { }
+          appState.uavState.mediaStream = null;
+          const uavVid = document.getElementById('uavLiveVideoElement');
+          if (uavVid) {
+            uavVid.style.opacity = '0.005';
+            try { uavVid.pause(); } catch (_) { }
+            uavVid.srcObject = null;
+          }
         }
       }
 
@@ -3621,6 +5108,17 @@
           try { upVid.pause(); } catch (_) { }
         }
         if (!opts.keepUploadedVideo) {
+          upVid.style.opacity = '0.005';
+          if (upVid._readyKickTimer) {
+            clearTimeout(upVid._readyKickTimer);
+            upVid._readyKickTimer = null;
+          }
+          if (upVid._rvfcId && typeof upVid.cancelVideoFrameCallback === 'function') {
+            try { upVid.cancelVideoFrameCallback(upVid._rvfcId); } catch (_) { }
+          }
+          upVid._rvfcId = null;
+          upVid._rvfcInstalled = false;
+          upVid._rvfcSeq = 0;
           upVid.onloadedmetadata = null;
           upVid.onloadeddata = null;
           upVid.oncanplay = null;
@@ -3659,7 +5157,13 @@
       const upVid = document.getElementById('uploadedVideoElement');
       if (!upVid) return;
       let lastAnalyzedVideoSec = -999;
+      let lastObservedVideoSec = -1;
+      let lastDrawnMediaKey = '';
+      let lastDrawnDetVer = -1;
+      let lastDrawnHoverKey = '';
       let lastRenderPerf = 0;
+      let lastInterpDrawPerf = 0;
+      let domRefreshScheduled = false;
       let lastScrubberPerf = 0;
       appState.telemetry.lastFramePerfMs = 0;
 
@@ -3677,6 +5181,12 @@
           }
         } else {
           if (upVid.ended) {
+            if (_patrolLap.active && _patrolLap.validFrames >= 2) {
+              completePatrolLap('video_full_lap_complete', { autoStartNext: true });
+            }
+            clearAllOverlayAndTrackingState({ resetTrackIds: false });
+            lastAnalyzedVideoSec = -999;
+            lastObservedVideoSec = 0;
             try { upVid.currentTime = 0; upVid.play().catch(() => { }); } catch (_) { }
           } else if (upVid.paused) {
             if (appState.userPausedVideo) {
@@ -3693,10 +5203,10 @@
             return;
           }
         }
-        const targetFps = Number(appState.telemetry.targetFps) || 60;
-        if (targetFps < 60) {
-          const minInterval = 1000.0 / (targetFps + 2);
-          if (nowPerf - lastRenderPerf < minInterval) {
+        const capFps = Math.min(60, Math.max(15, Number(appState.telemetry.targetFps) || 60));
+        if (capFps < 55) {
+          const minInterval = (1000.0 / capFps) - 1.5;
+          if (lastRenderPerf > 0 && (nowPerf - lastRenderPerf) < minInterval) {
             appState.videoRafId = requestAnimationFrame(tick);
             return;
           }
@@ -3710,23 +5220,39 @@
         let activeMediaSource = upVid;
         if (isApvVirtual) {
           const effFps = Math.max(1, (apv.fps || 30) * (apv.playbackRate || 1.0));
-          const stepMs = 1000.0 / effFps;
-          if (!apv.lastStepPerf) apv.lastStepPerf = nowPerf;
-          if (nowPerf - apv.lastStepPerf >= stepMs) {
-            const nextCand = (apv.currentFrameIdx + 1) % Math.max(1, apv.totalFrames);
-            // Advance frame when next frame is cached OR no display frame decode is currently blocked
-            if (apv.bitmapCache.has(nextCand) || !apv.decodingDisplayFrame || (nowPerf - (apv.decodeStartPerf || 0) > 220)) {
-              apv.lastStepPerf = nowPerf;
-              apv.currentFrameIdx = nextCand;
-              syncApvVirtualFrame(apv.currentFrameIdx);
+          const totalF = Math.max(1, apv.totalFrames);
+          if (!apv.playOriginPerf) {
+            apv.playOriginPerf = nowPerf;
+            apv.playOriginFrame = apv.currentFrameIdx || 0;
+          }
+          const elapsedSec = Math.max(0, (nowPerf - apv.playOriginPerf) / 1000.0);
+          const targetIdx = (apv.playOriginFrame + Math.floor(elapsedSec * effFps)) % totalF;
+          if (targetIdx !== apv.currentFrameIdx) {
+            if (targetIdx < apv.currentFrameIdx && (apv.currentFrameIdx - targetIdx) > 5) {
+              if (_patrolLap.active && _patrolLap.validFrames >= 2) {
+                completePatrolLap('video_full_lap_complete', { autoStartNext: true });
+              }
+              clearAllOverlayAndTrackingState({ resetTrackIds: false });
+              lastAnalyzedVideoSec = -999;
             }
+            apv.currentFrameIdx = targetIdx;
+            apv.lastStepPerf = nowPerf;
+            syncApvVirtualFrame(apv.currentFrameIdx);
           }
           fid = apv.currentFrameIdx;
-          durSec = Math.max(0.1, apv.totalFrames / Math.max(1, apv.fps || 30));
+          durSec = Math.max(0.1, totalF / Math.max(1, apv.fps || 30));
           curSec = fid / Math.max(1, apv.fps || 30);
           activeMediaSource = apv.currentBitmap || upVid;
         } else {
           curSec = upVid.currentTime || 0;
+          if (lastObservedVideoSec > 0.5 && curSec < lastObservedVideoSec - 0.5) {
+            if (_patrolLap.active && _patrolLap.validFrames >= 2) {
+              completePatrolLap('video_full_lap_complete', { autoStartNext: true });
+            }
+            clearAllOverlayAndTrackingState({ resetTrackIds: false });
+            lastAnalyzedVideoSec = -999;
+          }
+          lastObservedVideoSec = curSec;
           durSec = upVid.duration || 12;
           fid = Math.round(curSec * 30);
         }
@@ -3745,31 +5271,70 @@
           }
         }
 
-        // Decouple AI Analysis from DOM Refresh so they never execute in the same 16.6ms frame budget!
-        // Enhanced AI rate for smooth, responsive detection tracking (16-30 FPS inference)
-        const aiIntervalSec = appState.isHeavyVideoMode ? 0.06 : (appState.telemetry.turboFpsBoost ? 0.04 : 0.033);
-        let ranAiThisFrame = false;
-        if (Math.abs(curSec - lastAnalyzedVideoSec) >= aiIntervalSec || lastAnalyzedVideoSec < 0) {
+        // Native <video> uses Chrome's DWM hardware compositor directly; overlay canvas only repaints on overlay/motion/first-frame changes!
+        const tRender0 = performance.now();
+        const domIntervalMs = appState.telemetry.turboFpsBoost ? 550 : 450;
+        const needAiNow = Math.abs(curSec - lastAnalyzedVideoSec) >= (appState.isHeavyVideoMode ? 0.038 : 0.028) || lastAnalyzedVideoSec < 0;
+        const mediaKey = isApvVirtual
+          ? ('apv:' + fid)
+          : (upVid._rvfcInstalled ? ('rvfc:' + (upVid._rvfcSeq || 0)) : ('v:' + curSec.toFixed(2)));
+        const hoverKey = `${appState.hoveredSlotIndex}|${appState.lockedSlotIndex}|${appState.hoveredVehicleIndex}`;
+        const camTf = (appState.extCamConfig && appState.extCamConfig.transform) || 'none';
+        const isNativeHwVideo = Boolean(!isApvVirtual && camTf === 'none' && upVid.readyState >= 2);
+        const hasNewVideoFrame = (mediaKey !== lastDrawnMediaKey);
+        const needCanvasDraw = isNativeHwVideo
+          ? (
+            !lastDrawnMediaKey ||
+            _motionState.dirty ||
+            _detRenderVersion !== lastDrawnDetVer ||
+            hoverKey !== lastDrawnHoverKey ||
+            (_lastRenderHadDispMotion && (nowPerf - lastInterpDrawPerf) >= 15.0)
+          )
+          : (
+            hasNewVideoFrame ||
+            _motionState.dirty ||
+            _detRenderVersion !== lastDrawnDetVer ||
+            hoverKey !== lastDrawnHoverKey ||
+            (_lastRenderHadDispMotion && (nowPerf - lastInterpDrawPerf) >= 15.0)
+          );
+        if (needCanvasDraw) {
+          _motionState.dirty = false;
+          renderCurrentFrameToCanvas();
+          lastDrawnMediaKey = mediaKey;
+          lastDrawnDetVer = _detRenderVersion;
+          lastDrawnHoverKey = hoverKey;
+          if (!hasNewVideoFrame) lastInterpDrawPerf = nowPerf;
+        } else if (isNativeHwVideo && hasNewVideoFrame) {
+          lastDrawnMediaKey = mediaKey;
+          const hasTrack = Boolean(_slotTracks.length > 0 || _vehicleTracks.length > 0 || _backendInferInFlight);
+          if (hasTrack && (nowPerf - (_motionState.lastMotionCapturePerf || 0) >= 34)) {
+            _motionState.lastMotionCapturePerf = nowPerf;
+            _scheduleAsyncVideoMotionSample(upVid);
+          }
+        }
+        appState.telemetry.renderExecMs = +(performance.now() - tRender0).toFixed(2);
+
+        if (!needAiNow && !domRefreshScheduled && (nowPerf - appState.telemetry.lastDomRefreshMs >= domIntervalMs)) {
+          appState.telemetry.lastDomRefreshMs = nowPerf;
+          domRefreshScheduled = true;
+          setTimeout(() => {
+            domRefreshScheduled = false;
+            if (appState.activeSourceType === 'uploaded_video') {
+              refreshUI(false, { skipCanvas: true });
+            }
+          }, 0);
+        }
+
+        if (needAiNow) {
           const tAi0 = performance.now();
           lastAnalyzedVideoSec = curSec;
           initAiBackgroundWorker();
           analyzeMediaSourceFrame(activeMediaSource, fid, tsMs, true);
           appState.telemetry.aiExecMs = +(performance.now() - tAi0).toFixed(2);
-          ranAiThisFrame = true;
           if (isAiCurrentlyActive()) {
             appState.telemetry.processedFrames += 1;
           }
         }
-
-        const tRender0 = performance.now();
-        const domIntervalMs = appState.telemetry.turboFpsBoost ? 380 : 280;
-        if (!ranAiThisFrame && (nowPerf - appState.telemetry.lastDomRefreshMs >= domIntervalMs)) {
-          appState.telemetry.lastDomRefreshMs = nowPerf;
-          refreshUI(false);
-        } else {
-          renderCurrentFrameToCanvas();
-        }
-        appState.telemetry.renderExecMs = +(performance.now() - tRender0).toFixed(2);
         appState.telemetry.latencyMs = +(appState.telemetry.aiExecMs + appState.telemetry.renderExecMs).toFixed(2);
         updateFastFpsHudDOM(appState.dynamicVideoDetections);
         appState.videoRafId = requestAnimationFrame(tick);
@@ -3810,22 +5375,10 @@
         appState.uavState.pitchDeg = -26.0 + Math.cos(frameCounter * 0.03) * 0.9;
 
         const aiInterval = appState.telemetry.turboFpsBoost ? 120 : 40;
-        let ranAiThisFrame = false;
-        if (frameCounter === 1 || (nowPerf - lastAiPerf >= aiInterval)) {
-          const tAi0 = performance.now();
-          lastAiPerf = nowPerf;
-          initAiBackgroundWorker();
-          analyzeMediaSourceFrame(uavVid, frameCounter, tsMs, true);
-          appState.telemetry.aiExecMs = +(performance.now() - tAi0).toFixed(2);
-          ranAiThisFrame = true;
-          if (isAiCurrentlyActive()) {
-            appState.telemetry.processedFrames += 1;
-          }
-        }
-
+        const needUavAi = frameCounter === 1 || (nowPerf - lastAiPerf >= aiInterval);
         const tRender0 = performance.now();
-        const domIntervalUavMs = appState.telemetry.turboFpsBoost ? 380 : 280;
-        if (!ranAiThisFrame && (nowPerf - appState.telemetry.lastDomRefreshMs >= domIntervalUavMs)) {
+        const domIntervalUavMs = appState.telemetry.turboFpsBoost ? 550 : 450;
+        if (!needUavAi && (nowPerf - appState.telemetry.lastDomRefreshMs >= domIntervalUavMs)) {
           appState.telemetry.lastDomRefreshMs = nowPerf;
           updateUavTelemetryUI();
           refreshUI(false);
@@ -3833,6 +5386,17 @@
           renderCurrentFrameToCanvas();
         }
         appState.telemetry.renderExecMs = +(performance.now() - tRender0).toFixed(2);
+
+        if (needUavAi) {
+          const tAi0 = performance.now();
+          lastAiPerf = nowPerf;
+          initAiBackgroundWorker();
+          analyzeMediaSourceFrame(uavVid, frameCounter, tsMs, true);
+          appState.telemetry.aiExecMs = +(performance.now() - tAi0).toFixed(2);
+          if (isAiCurrentlyActive()) {
+            appState.telemetry.processedFrames += 1;
+          }
+        }
         appState.telemetry.latencyMs = +(appState.telemetry.aiExecMs + appState.telemetry.renderExecMs).toFixed(2);
         updateFastFpsHudDOM(appState.dynamicVideoDetections);
         appState.videoRafId = requestAnimationFrame(tickUav);
@@ -4109,9 +5673,12 @@
     let _k230H264StreamGen = 0;
     let _k230CanvasDirty = false;
     let _lastK230UiSig = '';
+    let _k230PollAbort = null;
+    let _k230CtrlAbort = null;
 
     function stopK230WebCodecsH264Stream() {
       _k230H264StreamGen += 1;
+      _k230CanvasDirty = false;
       if (_k230H264Ws) {
         const wsRef = _k230H264Ws;
         _k230H264Ws = null;
@@ -4294,7 +5861,12 @@
         appState.k230EdgeState.mjpegBound = false;
       }
       const im = document.getElementById('externalMjpegStreamElement');
-      if (im) { im.removeAttribute('src'); }
+      if (im) {
+        im.onload = null;
+        im.onerror = null;
+        im.src = '';
+        im.removeAttribute('src');
+      }
       if (appState.extCamConfig) appState.extCamConfig.mjpegLoaded = false;
     }
 
@@ -4592,19 +6164,23 @@
           : `K230 SceneGuard: Đã lọc cảnh ngoài bãi đỗ (${tp.scene_guard.reason || 'indoor'})`;
         updateAiControlBadgesUI();
         if (appState.aiControl.autoSceneGuard && !isPark) {
-          resetTemporalTracking();
-          appState.dynamicVideoDetections = {
-            frame_id: tp.frame_id || 1,
-            timestamp_ms: tp.timestamp_ms || Date.now(),
-            width: 1280,
-            height: 720,
-            vehicles: [],
-            slots: [],
-            model_engine: 'k230_dual_kpu_digital_telemetry'
-          };
-          invalidatePacketCache();
+          _k230SceneGuardFalseStreak += 1;
+          if (_k230SceneGuardFalseStreak >= 3) {
+            resetTemporalTracking();
+            appState.dynamicVideoDetections = {
+              frame_id: tp.frame_id || 1,
+              timestamp_ms: tp.timestamp_ms || Date.now(),
+              width: 1280,
+              height: 720,
+              vehicles: [],
+              slots: [],
+              model_engine: 'k230_dual_kpu_digital_telemetry'
+            };
+            invalidatePacketCache();
+          }
           return;
         }
+        _k230SceneGuardFalseStreak = 0;
       } else {
         appState.k230EdgeState.hasSceneGuard = false;
         appState.aiControl.sceneIsParkingLot = true;
@@ -4671,7 +6247,7 @@
       let k230StepDx = 0.0, k230StepDy = 0.0;
       const hasK230VideoNow = Boolean(appState.k230EdgeState && (appState.k230EdgeState.liveVideoFrame || appState.k230EdgeState.liveBitmap));
       if (!isSimRail && hasK230VideoNow && _motionState.hasPrev && _motionState.hasPrevDet) {
-        const kShift = _estimateShift64x36(_motionState.prevDetLuma, _motionState.curLuma, 16, 10);
+        const kShift = _estimateShift64x36(_motionState.prevDetLuma, _motionState.curLuma, 11, 7);
         if (!kShift.isSceneCut) {
           k230StepDx = kShift.dx1280;
           k230StepDy = kShift.dy1280;
@@ -4683,6 +6259,7 @@
         immediateConfirm: Boolean(isSimRail || !appState.isStreaming || appState.userPausedVideo)
       });
       if (_motionState.hasPrev && hasK230VideoNow) {
+        _bakeLiveOffsetIntoDisp();
         _motionState.detAnchorLuma.set(_motionState.curLuma);
         _motionState.hasAnchor = true;
         _motionState.prevDetLuma.set(_motionState.curLuma);
@@ -4699,6 +6276,13 @@
         slots: smoothedK230.slots,
         model_engine: 'k230_dual_kpu_digital_telemetry'
       };
+      ingestPatrolLapFrame(smoothedK230.vehicles, smoothedK230.slots, {
+        camStepDx: k230StepDx,
+        camStepDy: k230StepDy,
+        sceneIsParkingLot: true,
+        source: `k230://${(appState.k230EdgeState && appState.k230EdgeState.boardId) || 'canmv-k230-mini-01'}`
+      });
+      _detRenderVersion += 1;
       appState.telemetry.aiExecMs = Number((tp.kpu_metrics && tp.kpu_metrics.kpu_inference_ms) || 7.8);
       invalidatePacketCache();
     }
@@ -4706,7 +6290,7 @@
     function startK230DualStreamAndTelemetryMode(customStreamUrl = '') {
       if (!requireAdminControl('bật chế độ Luồng Kép CanMV K230 Mini (RTSP H.264 Video + Dữ liệu số)')) return;
       stopVideoAndUavLoops();
-      resetTemporalTracking();
+      clearAllOverlayAndTrackingState({ resetTrackIds: true });
       appState.userPausedVideo = false;
       const closeBtn = document.getElementById('btnCloseUploadedVideo');
       if (closeBtn) closeBtn.classList.add('hidden');
@@ -4740,10 +6324,21 @@
 
       if (hasCustomRtsp) {
         _k230Ctl.rtspUrl = cleanCustom;
+        if (_k230CtrlAbort) {
+          try { _k230CtrlAbort.abort(); } catch (_) { }
+        }
+        const ctrlAc = new AbortController();
+        _k230CtrlAbort = ctrlAc;
         _k230AuthedFetch('/api/k230/control', {
           method: 'POST',
+          signal: ctrlAc.signal,
           body: JSON.stringify({ stream_enabled: true, rtsp_url: cleanCustom })
-        }).then(r => r.ok ? r.json() : null).then(d => { if (d && d.control) syncK230ControlFromServer(d.control); }).catch(() => { });
+        }).then(r => r.ok ? r.json() : null).then(d => {
+          if (appState.streamGeneration !== mySessionGen || appState.activeSourceType !== 'k230_stream_and_telemetry') return;
+          if (d && d.control) syncK230ControlFromServer(d.control);
+        }).catch(() => { }).finally(() => {
+          if (_k230CtrlAbort === ctrlAc) _k230CtrlAbort = null;
+        });
       }
 
       if (hasDirectHttp && _k230Ctl.stream) {
@@ -4779,21 +6374,28 @@
         if (pollBusy || !appState.isStreaming || appState.activeSourceType !== 'k230_stream_and_telemetry' || appState.streamGeneration !== mySessionGen) return;
         pollBusy = true;
         let received = false;
+        const pollAc = new AbortController();
+        _k230PollAbort = pollAc;
+        const pollTid = setTimeout(() => { try { pollAc.abort(); } catch (_) { } }, 3500);
         try {
           let tok = (appState.user && appState.user.sessionToken) || '';
           if (String(tok).startsWith('tok_')) {
             await _ensureBackendSessionUpgraded();
             tok = (appState.user && appState.user.sessionToken) || '';
           }
-          if (appState.streamGeneration !== mySessionGen || appState.activeSourceType !== 'k230_stream_and_telemetry') return;
+          if (appState.streamGeneration !== mySessionGen || appState.activeSourceType !== 'k230_stream_and_telemetry' || pollAc.signal.aborted) return;
           let resp = await fetch('/api/k230/telemetry/latest', {
-            headers: { 'X-Session-Token': tok }
+            headers: { 'X-Session-Token': tok },
+            signal: pollAc.signal
           });
           if (resp.status === 401) {
             const okUp = await _ensureBackendSessionUpgraded();
             if (okUp) {
               tok = appState.user.sessionToken;
-              resp = await fetch('/api/k230/telemetry/latest', { headers: { 'X-Session-Token': tok } });
+              resp = await fetch('/api/k230/telemetry/latest', {
+                headers: { 'X-Session-Token': tok },
+                signal: pollAc.signal
+              });
             }
           }
           if (appState.streamGeneration !== mySessionGen || appState.activeSourceType !== 'k230_stream_and_telemetry') return;
@@ -4801,6 +6403,7 @@
             const data = await resp.json();
             if (appState.streamGeneration !== mySessionGen || appState.activeSourceType !== 'k230_stream_and_telemetry') return;
             if (data.control) syncK230ControlFromServer(data.control);
+            if (data.latest_patrol_report) syncExternalPatrolReport(data.latest_patrol_report);
             if (data.rtsp_url && !hasDirectHttp) {
               const fnEl = document.getElementById('uploadedVideoFileName');
               if (fnEl) {
@@ -4827,7 +6430,13 @@
             if (_k230Ctl.telemetry && data.status === 'ok' && data.telemetry_packet) {
               appState.k230EdgeState.hardwareConnected = true;
               appState.k230EdgeState.boardId = data.telemetry_packet.board_id || 'canmv-k230-mini-01';
-              applyK230EdgeTelemetryPacketToState(data.telemetry_packet, data.event_snapshot_jpeg_base64 || '');
+              const rxCnt = Number(data.received_count || 0);
+              const tpFid = Number(data.telemetry_packet.frame_id || 0);
+              if (rxCnt !== _lastK230RxCount || tpFid !== _lastK230TpFrameId || Boolean(data.event_snapshot_jpeg_base64)) {
+                _lastK230RxCount = rxCnt;
+                _lastK230TpFrameId = tpFid;
+                applyK230EdgeTelemetryPacketToState(data.telemetry_packet, data.event_snapshot_jpeg_base64 || '');
+              }
               const cts = data.telemetry_packet.counts || {};
               const protoBadge = (data.stream_transport === 'cloud_h264_push') ? 'CLOUD H.264' : (data.rtsp_connected ? 'RTSP H.264' : 'STREAM');
               document.getElementById('activeMediaModeBadge').textContent =
@@ -4840,12 +6449,12 @@
               received = true;
             }
           }
-          if (!received && hasDirectHttp) {
+          if (!received && hasDirectHttp && !pollAc.signal.aborted) {
             const baseBoardUrl = cleanCustom.replace(/\/stream\.mjpeg.*$/i, '').replace(/\/video.*$/i, '');
-            const directResp = await fetch(`${baseBoardUrl}/telemetry`).catch(() => null);
-            if (directResp && directResp.ok && appState.streamGeneration === mySessionGen) {
+            const directResp = await fetch(`${baseBoardUrl}/telemetry`, { signal: pollAc.signal }).catch(() => null);
+            if (directResp && directResp.ok && appState.streamGeneration === mySessionGen && appState.activeSourceType === 'k230_stream_and_telemetry') {
               const tpDirect = await directResp.json();
-              if (tpDirect && Array.isArray(tpDirect.slots)) {
+              if (tpDirect && Array.isArray(tpDirect.slots) && appState.streamGeneration === mySessionGen && appState.activeSourceType === 'k230_stream_and_telemetry') {
                 appState.k230EdgeState.hardwareConnected = true;
                 appState.k230EdgeState.boardId = tpDirect.board_id || 'canmv-k230-direct';
                 applyK230EdgeTelemetryPacketToState(tpDirect, '');
@@ -4855,10 +6464,12 @@
           }
         } catch (_) {
         } finally {
+          clearTimeout(pollTid);
+          if (_k230PollAbort === pollAc) _k230PollAbort = null;
           pollBusy = false;
         }
 
-        if (appState.streamGeneration === mySessionGen && !received && !appState.extCamConfig.mjpegLoaded && !(appState.k230EdgeState && (appState.k230EdgeState.liveVideoFrame || appState.k230EdgeState.liveBitmap))) {
+        if (appState.streamGeneration === mySessionGen && appState.activeSourceType === 'k230_stream_and_telemetry' && !received && !appState.extCamConfig.mjpegLoaded && !(appState.k230EdgeState && (appState.k230EdgeState.liveVideoFrame || appState.k230EdgeState.liveBitmap))) {
           appState.k230EdgeState.hardwareConnected = false;
         }
       }
@@ -4872,7 +6483,7 @@
     function startK230EdgeTelemetryMode(sourceUri = 'k230://edge_telemetry') {
       if (!requireAdminControl('bật chế độ CanMV K230 Mini Edge AI Telemetry')) return;
       stopVideoAndUavLoops();
-      resetTemporalTracking();
+      clearAllOverlayAndTrackingState({ resetTrackIds: true });
       appState.activeSourceType = 'k230_edge_telemetry';
       appState.isStreaming = true;
       appState.uavState.connected = true;
@@ -4880,7 +6491,8 @@
       appState.uavState.rawUrl = sourceUri;
       appState.uavState.sanitizedUrl = sourceUri;
       appState.streamGeneration += 1;
-      appState.streamId = `k230-edge-s${appState.streamGeneration}`;
+      const mySessionGen = appState.streamGeneration;
+      appState.streamId = `k230-edge-s${mySessionGen}`;
 
       document.getElementById('activeMediaModeBadge').textContent = 'CHẾ ĐỘ: K230 MINI EDGE AI (CHỈ NHẬN TÍN HIỆU JSON TELEMETRY)';
       document.getElementById('uploadedVideoFileName').textContent = 'CanMV K230 Mini • KPU Interleaved (Car 30FPS + Slot 0.33Hz)';
@@ -4906,19 +6518,34 @@
 
       if (appState.k230PollTimer) clearInterval(appState.k230PollTimer);
 
+      let edgePollBusy = false;
       async function pollK230EdgeTelemetry() {
-        if (!appState.isStreaming || appState.activeSourceType !== 'k230_edge_telemetry') return;
+        if (edgePollBusy || !appState.isStreaming || appState.activeSourceType !== 'k230_edge_telemetry' || appState.streamGeneration !== mySessionGen) return;
+        edgePollBusy = true;
         let receivedFromServer = false;
+        const pollAc = new AbortController();
+        _k230PollAbort = pollAc;
+        const pollTid = setTimeout(() => { try { pollAc.abort(); } catch (_) { } }, 3500);
         try {
           const resp = await fetch('/api/k230/telemetry/latest', {
-            headers: { 'X-Session-Token': (appState.user && appState.user.sessionToken) || '' }
+            headers: { 'X-Session-Token': (appState.user && appState.user.sessionToken) || '' },
+            signal: pollAc.signal
           });
+          if (appState.streamGeneration !== mySessionGen || appState.activeSourceType !== 'k230_edge_telemetry') return;
           if (resp.ok) {
             const data = await resp.json();
+            if (appState.streamGeneration !== mySessionGen || appState.activeSourceType !== 'k230_edge_telemetry') return;
+            if (data.latest_patrol_report) syncExternalPatrolReport(data.latest_patrol_report);
             if (_k230Ctl.telemetry && data.status === 'ok' && data.telemetry_packet) {
               appState.k230EdgeState.hardwareConnected = true;
               appState.k230EdgeState.boardId = data.telemetry_packet.board_id || 'canmv-k230-mini-01';
-              applyK230EdgeTelemetryPacketToState(data.telemetry_packet, data.event_snapshot_jpeg_base64 || '');
+              const rxCnt = Number(data.received_count || 0);
+              const tpFid = Number(data.telemetry_packet.frame_id || 0);
+              if (rxCnt !== _lastK230RxCount || tpFid !== _lastK230TpFrameId || Boolean(data.event_snapshot_jpeg_base64)) {
+                _lastK230RxCount = rxCnt;
+                _lastK230TpFrameId = tpFid;
+                applyK230EdgeTelemetryPacketToState(data.telemetry_packet, data.event_snapshot_jpeg_base64 || '');
+              }
               document.getElementById('activeMediaModeBadge').textContent = `CHẾ ĐỘ: K230 MINI ĐANG TRUYỀN (${appState.k230EdgeState.boardId})`;
               const pillEl = document.getElementById('workerStatePill');
               if (pillEl) {
@@ -4928,7 +6555,14 @@
               receivedFromServer = true;
             }
           }
-        } catch (_) { }
+        } catch (_) {
+        } finally {
+          clearTimeout(pollTid);
+          if (_k230PollAbort === pollAc) _k230PollAbort = null;
+          edgePollBusy = false;
+        }
+
+        if (appState.streamGeneration !== mySessionGen || appState.activeSourceType !== 'k230_edge_telemetry') return;
 
         // Strictly honest when K230 hardware has not sent any packet: 0 cars, 0 slots!
         if (!receivedFromServer) {
@@ -5001,6 +6635,7 @@
     async function connectUsbUavCamera(forceUsbOnly = false) {
       if (!requireAdminControl('kết nối Camera USB / CanMV K230 Mini')) return;
       stopStreamSession('Đang khởi tạo kết nối tốc độ cao cho Camera USB / CanMV K230 Mini...');
+      clearAllOverlayAndTrackingState({ resetTrackIds: true });
       const sel = document.getElementById('uavUsbDeviceSelect');
       let selectedDeviceId = sel ? sel.value : 'k230_auto';
       if (forceUsbOnly === true && (selectedDeviceId === 'k230_stream_and_telemetry' || selectedDeviceId === 'k230_edge_telemetry')) {
@@ -5179,6 +6814,7 @@
         appState.activeSourceType = 'uav_rtsp';
         appState.streamGeneration += 1;
         appState.streamId = `ext-cam-s${appState.streamGeneration}`;
+        clearAllOverlayAndTrackingState({ resetTrackIds: true });
 
         const isK230 = rawUrl.includes('192.168.137.') || rawUrl.includes(':8080') || rawUrl.includes(':8554');
         document.getElementById('activeMediaModeBadge').textContent = isK230
@@ -5231,6 +6867,7 @@
         appState.dynamicVideoDetections.slots = [];
       }
       stopStreamSession('Đã ngắt kết nối Camera UAV / USB và giải phóng tài nguyên luồng.');
+      clearAllOverlayAndTrackingState({ resetTrackIds: true });
       document.getElementById('activeMediaModeBadge').textContent = 'CHẾ ĐỘ: CHỜ KẾT NỐI NGUỒN (STANDBY)';
       document.getElementById('uploadedVideoFileName').textContent = 'Chưa kết nối — Hãy tải Video/Ảnh từ máy hoặc mở Camera UAV / USB bên dưới';
       updateUavTelemetryUI();
@@ -5247,6 +6884,9 @@
       apv.paused = true;
       apv.decodingDisplayFrame = false;
       apv.decodeStartPerf = 0;
+      apv.lastStepPerf = 0;
+      apv.playOriginPerf = 0;
+      apv.playOriginFrame = 0;
       apv.serverSessionId = null;
       if (apv.bitmapCache && apv.bitmapCache.size > 0) {
         for (const bmp of apv.bitmapCache.values()) {
@@ -5274,7 +6914,7 @@
       if (apv.prefetchInFlight.has(idx)) {
         return Promise.resolve(null);
       }
-      if (!isDisplayFrame && apv.prefetchInFlight.size >= 3) {
+      if (!isDisplayFrame && apv.prefetchInFlight.size >= 4) {
         return Promise.resolve(null);
       }
       apv.prefetchInFlight.add(idx);
@@ -5306,7 +6946,7 @@
           }
           return null;
         }
-        while (apv.bitmapCache.size >= 12) {
+        while (apv.bitmapCache.size >= 16) {
           let evicted = false;
           for (const oldKey of apv.bitmapCache.keys()) {
             if (oldKey !== apv.currentFrameIdx && Math.abs(oldKey - idx) > 4) {
@@ -5380,8 +7020,8 @@
         });
       }
 
-      // Prefetch next 2 frames in background
-      for (let look = 1; look <= 2; look++) {
+      // Prefetch next 4 frames in background
+      for (let look = 1; look <= 4; look++) {
         if (apv.totalFrames <= 1) break;
         const nextIdx = (clampedIdx + look) % apv.totalFrames;
         if (!apv.bitmapCache.has(nextIdx)) {
@@ -5586,6 +7226,7 @@
       showToast(`Đang nạp toàn bộ luồng khung hình cho "${file.name}" (${sizeMb} MB)...`, 'info');
 
       const scanRes = await scanApvJpegSpansChunked(file, true);
+      if (appState.streamGeneration !== curGen) return;
       if (scanRes.spans.length > 0) {
         apv.active = true;
         apv.file = file;
@@ -5595,11 +7236,14 @@
         apv.currentFrameIdx = 0;
         apv.playbackRate = Number(document.getElementById('videoPlaybackSpeedSelect').value || 1.0);
         apv.paused = false;
+        apv.playOriginPerf = performance.now();
+        apv.playOriginFrame = 0;
         appState.userPausedVideo = false;
 
         let firstBmp = null;
         while (apv.frameSpans.length > 0 && !firstBmp) {
           firstBmp = await decodeApvSingleFrameBitmap(0, true);
+          if (appState.streamGeneration !== curGen) return;
           if (!firstBmp) {
             apv.frameSpans.shift();
             apv.totalFrames = apv.frameSpans.length;
@@ -5665,6 +7309,7 @@
             });
             if (openResp.ok) {
               const sData = await openResp.json();
+              if (appState.streamGeneration !== curGen) return;
               if (sData.total_frames > 0) {
                 apv.active = true;
                 apv.serverSessionId = sData.session_id;
@@ -5673,8 +7318,11 @@
                 apv.currentFrameIdx = 0;
                 apv.playbackRate = Number(document.getElementById('videoPlaybackSpeedSelect').value || 1.0);
                 apv.paused = false;
+                apv.playOriginPerf = performance.now();
+                apv.playOriginFrame = 0;
                 appState.userPausedVideo = false;
                 const firstBmp = await decodeApvSingleFrameBitmap(0, true);
+                if (appState.streamGeneration !== curGen) return;
                 if (firstBmp) {
                   apv.currentBitmap = firstBmp;
                   const dur = Math.max(0.1, apv.totalFrames / apv.fps);
@@ -5704,7 +7352,8 @@
 
     async function handleVideoFileUpload(file) {
       if (!file) return;
-      if (!appState.user || !appState.user.authenticated) { authenticateUserSession('admin_nitro', 'admin123', 'admin'); updateHeaderUserChip(); }
+      if (!requireAdminControl('tải và phân tích video')) return;
+      appState.userPausedVideo = false;
       stopStreamSession('Đang khởi tạo bộ phát Streaming Tiết kiệm RAM cho video...');
       resetApvVirtualPlayer();
       if (appState.uploadedVideoObjectUrl) {
@@ -5712,9 +7361,15 @@
         appState.uploadedVideoObjectUrl = null;
       }
 
-      _prevSmoothedCars = [];
-      _prevSmoothedSlots = [];
-      invalidatePacketCache();
+      appState.streamGeneration += 1;
+      const uploadGen = appState.streamGeneration;
+      appState.streamId = `vid-s${uploadGen}`;
+      clearAllOverlayAndTrackingState({ resetTrackIds: true });
+      startPatrolLap('video_upload', `video://${file.name}`);
+      appState.uploadedVideoFileName = file.name;
+      appState.activeSourceType = 'uploaded_video';
+      _videoLoadedPerfMs = performance.now();
+      renderCurrentFrameToCanvas();
 
       const fileSizeMb = file.size / (1024 * 1024);
       const isHeavyVideo = fileSizeMb >= 60.0;
@@ -5728,19 +7383,31 @@
         _offscreenCtx = null;
       }
 
-      appState.uploadedVideoFileName = file.name;
-      appState.activeSourceType = 'uploaded_video';
-      _lastBackendResultMs = 0;
-      _backendAuthoritativeUntil = 0;
-      _lastBackendSyncFrameKey = '';
-      appState.streamGeneration += 1;
-      appState.streamId = `vid-s${appState.streamGeneration}`;
-
       const sniffed = await sniffAndNormalizeApvBlob(file);
+      if (appState.streamGeneration !== uploadGen) return;
       const objUrl = URL.createObjectURL(sniffed.blob);
       appState.uploadedVideoObjectUrl = objUrl;
 
       const upVid = document.getElementById('uploadedVideoElement');
+      if (upVid._rvfcId && typeof upVid.cancelVideoFrameCallback === 'function') {
+        try { upVid.cancelVideoFrameCallback(upVid._rvfcId); } catch (_) { }
+        upVid._rvfcId = null;
+      }
+      upVid._rvfcInstalled = false;
+      upVid._rvfcSeq = 0;
+      if (typeof upVid.requestVideoFrameCallback === 'function') {
+        upVid._rvfcInstalled = true;
+        const _onVideoFrameCb = () => {
+          if (appState.streamGeneration !== uploadGen || appState.activeSourceType !== 'uploaded_video') {
+            upVid._rvfcInstalled = false;
+            upVid._rvfcId = null;
+            return;
+          }
+          upVid._rvfcSeq = (upVid._rvfcSeq || 0) + 1;
+          upVid._rvfcId = upVid.requestVideoFrameCallback(_onVideoFrameCb);
+        };
+        upVid._rvfcId = upVid.requestVideoFrameCallback(_onVideoFrameCb);
+      }
       // Clear old listeners first so resetting src never fires a stale onerror handler!
       upVid.onloadedmetadata = null;
       upVid.onloadeddata = null;
@@ -5769,9 +7436,32 @@
 
       let videoInitialized = false;
       function onVideoReadyToPlay() {
-        if (videoInitialized || appState.activeSourceType !== 'uploaded_video') return;
+        if (videoInitialized || appState.activeSourceType !== 'uploaded_video' || appState.streamGeneration !== uploadGen) return;
         if (upVid.readyState < 1) return;
+        if (upVid.readyState < 2) {
+          if (!appState.userPausedVideo) {
+            upVid.play().catch(() => { });
+          }
+          if (!upVid._readyKickTimer) {
+            upVid._readyKickTimer = setTimeout(() => {
+              upVid._readyKickTimer = null;
+              if (!videoInitialized && appState.activeSourceType === 'uploaded_video' && appState.streamGeneration === uploadGen) {
+                try { if (upVid.readyState >= 1 && (upVid.currentTime || 0) < 0.01) upVid.currentTime = 0.01; } catch (_) { }
+                onVideoReadyToPlay();
+              }
+            }, 900);
+          }
+          return;
+        }
+        if (upVid._readyKickTimer) {
+          clearTimeout(upVid._readyKickTimer);
+          upVid._readyKickTimer = null;
+        }
         videoInitialized = true;
+        _videoLoadedPerfMs = performance.now();
+        const readyRate = Number(document.getElementById('videoPlaybackSpeedSelect')?.value || 1.0);
+        upVid.defaultPlaybackRate = readyRate;
+        upVid.playbackRate = readyRate;
 
         const dur = (isFinite(upVid.duration) && upVid.duration > 0) ? upVid.duration : 12.0;
         const vw = upVid.videoWidth || 1280;
@@ -5790,6 +7480,7 @@
         initAiBackgroundWorker();
         appState.userPausedVideo = false;
         upVid.play().then(() => {
+          if (appState.streamGeneration !== uploadGen || appState.activeSourceType !== 'uploaded_video') return;
           upVid.onerror = null;
           appState.isStreaming = true;
           const playBtn = document.getElementById('btnVideoPlayPause');
@@ -5798,9 +7489,11 @@
           refreshUI(true);
           startVideoPlaybackLoop();
         }).catch(() => {
+          if (appState.streamGeneration !== uploadGen || appState.activeSourceType !== 'uploaded_video') return;
           // If autoplay was blocked or video is paused, seek to 0.01s to force frame decode and render
           try { upVid.currentTime = 0.01; } catch (_) { }
           requestAnimationFrame(() => {
+            if (appState.streamGeneration !== uploadGen || appState.activeSourceType !== 'uploaded_video') return;
             analyzeMediaSourceFrame(upVid, 0, 0.0, true);
             refreshUI(true);
           });
@@ -5816,7 +7509,7 @@
       upVid.oncanplay = onVideoReadyToPlay;
 
       upVid.onseeked = () => {
-        resetTemporalTracking();
+        clearAllOverlayAndTrackingState({ resetTrackIds: false });
         if (appState.activeSourceType !== 'uploaded_video') return;
         if (_seekRafPending) return;
         _seekRafPending = true;
@@ -5846,7 +7539,9 @@
       upVid.muted = true;
       upVid.playsInline = true;
       upVid.preload = 'auto';
-      upVid.playbackRate = Number(document.getElementById('videoPlaybackSpeedSelect').value || 1.0);
+      const initRate = Number(document.getElementById('videoPlaybackSpeedSelect').value || 1.0);
+      upVid.defaultPlaybackRate = initRate;
+      upVid.playbackRate = initRate;
       upVid.src = objUrl;
       upVid.load();
     }
@@ -5895,6 +7590,9 @@
         'btnConnectUavUsb',
         'btnConnectUavRtsp',
         'btnDisconnectUavStream',
+        'btnConnectEsp32Usb',
+        'btnPatrolStartLap',
+        'btnPatrolCompleteLap',
         'extCamResolutionSelect',
         'extCamTransformSelect',
         'btnSaveConfigTransactional',
@@ -5993,33 +7691,48 @@
       }, 1500);
     }
 
+    function _clearAuthInputs() {
+      ['gatewayUsernameInput', 'gatewayPasswordInput', 'loginUsernameInput', 'loginPasswordInput'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
+      });
+      const gwPwd = document.getElementById('gatewayPasswordInput');
+      if (gwPwd) gwPwd.type = 'password';
+    }
+
     function updateHeaderUserChip() {
       const dot = document.getElementById('userOnlineDot');
+      const avatarEl = document.getElementById('userAvatarLetter');
       const nameEl = document.getElementById('userDisplayName');
       const roleEl = document.getElementById('userRoleBadge');
       const bannerEl = document.getElementById('loggedOutBanner');
 
       if (!appState.user.authenticated) {
-        dot.className = 'w-2 h-2 rounded-full bg-rose-500';
-        nameEl.textContent = 'Chưa đăng nhập';
-        roleEl.textContent = 'GUEST';
-        roleEl.className = 'px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 font-mono-code text-[10px] uppercase font-bold';
-        bannerEl.classList.remove('hidden');
+        if (dot) dot.className = 'w-2 h-2 rounded-full bg-rose-500';
+        if (avatarEl) avatarEl.textContent = '?';
+        if (nameEl) nameEl.textContent = 'Chưa đăng nhập';
+        if (roleEl) {
+          roleEl.textContent = 'GUEST';
+          roleEl.className = 'px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 font-mono-code text-[11px] uppercase font-bold';
+        }
+        if (bannerEl) bannerEl.classList.remove('hidden');
       } else {
-        dot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse-subtle';
-        nameEl.textContent = appState.user.username;
-        roleEl.textContent = appState.user.role.toUpperCase();
-        roleEl.className = appState.user.role === 'admin'
-          ? 'px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-mono-code text-[10px] uppercase font-bold'
-          : 'px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 font-mono-code text-[10px] uppercase font-bold';
-        bannerEl.classList.add('hidden');
+        const isAdm = appState.user.role === 'admin';
+        if (dot) dot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse-subtle';
+        if (avatarEl) avatarEl.textContent = (appState.user.username || 'U').trim().charAt(0).toUpperCase() || 'U';
+        if (nameEl) nameEl.textContent = isAdm ? 'Quản trị viên (Admin)' : appState.user.username;
+        if (roleEl) {
+          roleEl.textContent = appState.user.role.toUpperCase();
+          roleEl.className = isAdm
+            ? 'px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-mono-code text-[11px] uppercase font-bold'
+            : 'px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 font-mono-code text-[11px] uppercase font-bold';
+        }
+        if (bannerEl) bannerEl.classList.add('hidden');
       }
 
       const accListEl = document.getElementById('gatewayAccountListText');
       if (accListEl) {
-        accListEl.textContent = Object.entries(appState.accountsDb)
-          .map(([u, info]) => `${u} (${info.role})`)
-          .join(', ');
+        accListEl.textContent = 'Phiên Quản trị viên (Admin) không lưu tự động trên trình duyệt';
       }
       applyRoleControlLockUI();
     }
@@ -6038,6 +7751,7 @@
       const gateway = document.getElementById('authGatewayScreen');
       const box = document.getElementById('authGatewayFeedbackBox');
       if (box) box.classList.add('hidden');
+      _clearAuthInputs();
       if (gateway) {
         gateway.classList.remove('hidden');
         gateway.style.removeProperty('display');
@@ -6056,38 +7770,28 @@
     function authenticateUserSession(username, password, fallbackRole = null) {
       const uname = (username || '').trim();
       const pwd = password || '';
-      if (!uname) {
-        appState.user = {
-          authenticated: true,
-          username: 'admin_nitro',
-          role: 'admin',
-          sessionToken: generateSecureToken()
-        };
-        updateHeaderUserChip();
-        return { ok: true, user: appState.user };
+      if (!uname || !pwd) {
+        return { ok: false, error: 'Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.' };
       }
 
       const lowerUname = uname.toLowerCase();
+      // Security policy: never grant Admin privileges offline without backend server verification
       let role = null;
-      if (lowerUname === 'admin_nitro' || lowerUname === 'admin') {
-        if (!pwd || pwd === 'admin123' || pwd === 'admin') {
-          role = 'admin';
-        }
-      } else if (lowerUname === 'operator1' || lowerUname === 'viewer' || lowerUname === 'user') {
-        if (!pwd || pwd === 'viewer123' || pwd === 'user123' || pwd === '123456') {
+      if (lowerUname === 'operator1' || lowerUname === 'viewer' || lowerUname === 'user') {
+        if (pwd === 'viewer123' || pwd === 'user123' || pwd === '123456') {
           role = 'viewer';
         }
       } else if (appState.accountsDb[uname]) {
-        if (!pwd || appState.accountsDb[uname].password === pwd) {
+        if (appState.accountsDb[uname].role !== 'admin' && appState.accountsDb[uname].password === pwd) {
           role = appState.accountsDb[uname].role;
         }
-      } else {
-        role = fallbackRole || (lowerUname.includes('admin') ? 'admin' : 'viewer');
-        appState.accountsDb[uname] = { password: pwd || '123456', role };
+      } else if (fallbackRole && fallbackRole !== 'admin' && !lowerUname.includes('admin')) {
+        role = 'viewer';
+        appState.accountsDb[uname] = { password: pwd, role: 'viewer' };
       }
 
       if (!role) {
-        return { ok: false, error: 'Sai tên đăng nhập hoặc mật khẩu.' };
+        return { ok: false, error: 'Sai tên đăng nhập hoặc mật khẩu (hoặc chưa kết nối máy chủ xác thực Admin).' };
       }
 
       appState.user = {
@@ -6370,8 +8074,8 @@
         if (!appState.user || !appState.user.authenticated) return;
         stopVideoAndUavLoops();
         resetApvVirtualPlayer();
+        clearAllOverlayAndTrackingState({ resetTrackIds: true });
         appState.activeSourceType = 'standby';
-        appState.dynamicVideoDetections = { frame_id: 0, timestamp_ms: 0.0, width: 1280, height: 720, vehicles: [], slots: [] };
         document.getElementById('btnCloseUploadedVideo').classList.add('hidden');
         document.getElementById('activeMediaModeBadge').textContent = 'CHẾ ĐỘ: CHỜ KẾT NỐI NGUỒN (STANDBY)';
         document.getElementById('uploadedVideoFileName').textContent = 'Chưa kết nối — Hãy tải Video/Ảnh từ máy hoặc mở Camera UAV / USB bên dưới';
@@ -6389,6 +8093,8 @@
             apv.paused = !apv.paused;
             if (!apv.paused) {
               apv.lastStepPerf = performance.now();
+              apv.playOriginPerf = apv.lastStepPerf;
+              apv.playOriginFrame = apv.currentFrameIdx || 0;
               document.getElementById('btnVideoPlayPause').textContent = '⏸ Tạm dừng';
               startVideoPlaybackLoop();
             } else {
@@ -6478,7 +8184,10 @@
           if (apv && apv.active && apv.totalFrames > 0) {
             appState.streamGeneration += 1;
             appState.streamId = `vid-seek-s${appState.streamGeneration}`;
+            clearAllOverlayAndTrackingState({ resetTrackIds: false });
             const targetIdx = Math.min(apv.totalFrames - 1, Math.max(0, Math.round((val / 1000.0) * (apv.totalFrames - 1))));
+            apv.playOriginPerf = performance.now();
+            apv.playOriginFrame = targetIdx;
             const durSec = Math.max(0.1, apv.totalFrames / Math.max(1, apv.fps || 30));
             const curSec = targetIdx / Math.max(1, apv.fps || 30);
             document.getElementById('videoTimeDisplay').textContent = `${formatSeconds(curSec)} / ${formatSeconds(durSec)}`;
@@ -6489,6 +8198,7 @@
           if (upVid && upVid.duration) {
             appState.streamGeneration += 1;
             appState.streamId = `vid-seek-s${appState.streamGeneration}`;
+            clearAllOverlayAndTrackingState({ resetTrackIds: false });
             upVid.currentTime = (val / 1000.0) * upVid.duration;
           }
         }
@@ -6498,8 +8208,15 @@
         if (!appState.user || !appState.user.authenticated) return;
         const rate = Number(e.target.value) || 1.0;
         const upVid = document.getElementById('uploadedVideoElement');
-        if (upVid) upVid.playbackRate = rate;
-        if (appState.apvVirtualPlayer) appState.apvVirtualPlayer.playbackRate = rate;
+        if (upVid) {
+          upVid.defaultPlaybackRate = rate;
+          upVid.playbackRate = rate;
+        }
+        if (appState.apvVirtualPlayer) {
+          appState.apvVirtualPlayer.playbackRate = rate;
+          appState.apvVirtualPlayer.playOriginPerf = performance.now();
+          appState.apvVirtualPlayer.playOriginFrame = appState.apvVirtualPlayer.currentFrameIdx || 0;
+        }
         showToast(`Đã đặt tốc độ phát video: ${rate}x`, 'info');
       });
 
@@ -6837,6 +8554,7 @@
         if (!file) return;
         if (!appState.user || !appState.user.authenticated) { e.target.value = ''; return; }
         stopVideoAndUavLoops();
+        clearAllOverlayAndTrackingState({ resetTrackIds: true });
         const reader = new FileReader();
         reader.onload = (ev) => {
           const img = new Image();
@@ -6913,9 +8631,71 @@
         exportPacketsToCsvUtf8Bom(packets, `dsmart_history_report_${Date.now()}.csv`);
       });
 
+      const btnEsp32Usb = document.getElementById('btnConnectEsp32Usb');
+      if (btnEsp32Usb) {
+        btnEsp32Usb.addEventListener('click', toggleEsp32UsbConnection);
+      }
+
+      const btnPatrolStart = document.getElementById('btnPatrolStartLap');
+      if (btnPatrolStart) {
+        btnPatrolStart.addEventListener('click', () => {
+          if (!requireAdminControl('bắt đầu vòng tuần tra UAV mới')) return;
+          startPatrolLap('manual_reset');
+          showToast(`🛫 Đã mở vòng tuần tra #${_patrolLap.lapNumber} — Bắt đầu cộng dồn toàn bãi!`, 'info');
+        });
+      }
+      const btnPatrolComplete = document.getElementById('btnPatrolCompleteLap');
+      if (btnPatrolComplete) {
+        btnPatrolComplete.addEventListener('click', () => {
+          if (!requireAdminControl('chốt báo cáo tổng hợp vòng UAV')) return;
+          completePatrolLap('manual_confirm');
+        });
+      }
+      const btnExportPatrolCsv = document.getElementById('btnExportPatrolReportCsv');
+      if (btnExportPatrolCsv) {
+        btnExportPatrolCsv.addEventListener('click', () => {
+          const rep = _patrolLap.latestReport || completePatrolLap('manual_export');
+          exportPatrolReportsToCsvUtf8Bom([rep], `dsmart_patrol_lap_${rep.lap_number || 1}.csv`);
+        });
+      }
+      const btnExportPatrolJson = document.getElementById('btnExportPatrolReportJson');
+      if (btnExportPatrolJson) {
+        btnExportPatrolJson.addEventListener('click', () => {
+          const rep = _patrolLap.latestReport || completePatrolLap('manual_export');
+          downloadBlob(JSON.stringify(rep, null, 2), `dsmart_patrol_lap_${rep.lap_number || 1}.json`, 'application/json;charset=utf-8');
+          showToast('Đã xuất báo cáo tổng hợp tuần tra (.json)!', 'success');
+        });
+      }
+      const btnExportAllPatrolCsv = document.getElementById('btnExportAllPatrolReportsCsv');
+      if (btnExportAllPatrolCsv) {
+        btnExportAllPatrolCsv.addEventListener('click', () => {
+          const list = _patrolLap.reportsHistory || [];
+          if (!list.length) { showToast('Chưa có báo cáo tuần tra nào để xuất.', 'warning'); return; }
+          exportPatrolReportsToCsvUtf8Bom(list, `dsmart_all_patrol_reports_${Date.now()}.csv`);
+        });
+      }
+
       document.getElementById('btnExportJpeg').addEventListener('click', () => {
         const canvas = document.getElementById('dualViewportCanvas');
-        canvas.toBlob((blob) => {
+        const outCanvas = document.createElement('canvas');
+        outCanvas.width = canvas.width || 1280;
+        outCanvas.height = canvas.height || 720;
+        const octx = outCanvas.getContext('2d');
+        octx.fillStyle = '#0f172a';
+        octx.fillRect(0, 0, outCanvas.width, outCanvas.height);
+        if (appState.activeSourceType === 'uploaded_video' && !(appState.apvVirtualPlayer && appState.apvVirtualPlayer.active)) {
+          const upVid = document.getElementById('uploadedVideoElement');
+          if (upVid && upVid.readyState >= 2) {
+            try { octx.drawImage(upVid, 0, 0, outCanvas.width, outCanvas.height); } catch (_) { }
+          }
+        } else if (appState.activeSourceType === 'uav_usb') {
+          const uavVid = document.getElementById('uavLiveVideoElement');
+          if (uavVid && uavVid.readyState >= 2) {
+            try { octx.drawImage(uavVid, 0, 0, outCanvas.width, outCanvas.height); } catch (_) { }
+          }
+        }
+        octx.drawImage(canvas, 0, 0, outCanvas.width, outCanvas.height);
+        outCanvas.toBlob((blob) => {
           if (blob) {
             const pkt = buildActiveReviewPacket();
             downloadBlob(blob, `dsmart_annotated_${pkt.stream_id}_f${pkt.frame_id}.jpg`, 'image/jpeg');
@@ -7102,31 +8882,44 @@
       // 15. Authentication Gateway & Login Modal Controls
       const loginModal = document.getElementById('loginModal');
       document.getElementById('btnOpenLoginModal').addEventListener('click', () => {
+        _clearAuthInputs();
         loginModal.classList.remove('hidden');
       });
       document.getElementById('btnCloseLoginModal').addEventListener('click', () => {
+        _clearAuthInputs();
         loginModal.classList.add('hidden');
       });
       document.getElementById('btnCancelLogin').addEventListener('click', () => {
+        _clearAuthInputs();
         loginModal.classList.add('hidden');
       });
 
-      document.getElementById('btnModalQuickAdmin').addEventListener('click', () => {
-        document.getElementById('loginUsernameInput').value = 'admin_nitro';
-        document.getElementById('loginPasswordInput').value = 'admin123';
-        document.getElementById('loginRoleSelect').value = 'admin';
-      });
-      document.getElementById('btnModalQuickViewer').addEventListener('click', () => {
-        document.getElementById('loginUsernameInput').value = 'operator1';
-        document.getElementById('loginPasswordInput').value = 'viewer123';
-        document.getElementById('loginRoleSelect').value = 'viewer';
-      });
+      const btnModalQuickAdmin = document.getElementById('btnModalQuickAdmin');
+      if (btnModalQuickAdmin) btnModalQuickAdmin.classList.add('hidden');
+      const btnModalQuickViewer = document.getElementById('btnModalQuickViewer');
+      if (btnModalQuickViewer) btnModalQuickViewer.classList.add('hidden');
+
+      function _persistSessionIfAllowed() {
+        try {
+          if (appState.user && appState.user.role === 'admin') {
+            localStorage.removeItem('dsmart_auth_session');
+            sessionStorage.removeItem('dsmart_auth_session');
+            return;
+          }
+          const rememberEl = document.getElementById('chkRememberSession');
+          if (rememberEl && rememberEl.checked && appState.user && appState.user.authenticated) {
+            localStorage.setItem('dsmart_auth_session', JSON.stringify(appState.user));
+          } else {
+            localStorage.removeItem('dsmart_auth_session');
+          }
+        } catch (_) { }
+      }
 
       async function performServerOrLocalLogin(uname, pwd) {
-        const cleanUname = (uname || '').trim() || 'operator1';
+        const cleanUname = (uname || '').trim();
         const cleanPwd = pwd || '';
-        if (appState.cloudMode && !cleanPwd) {
-          return { ok: false, error: 'Môi trường Deploy Cloud yêu cầu nhập mật khẩu hợp lệ.' };
+        if (!cleanUname || !cleanPwd) {
+          return { ok: false, error: 'Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.' };
         }
         try {
           const resp = await fetch('/api/auth/login', {
@@ -7144,9 +8937,11 @@
               role: data.user.role,
               sessionToken: data.token
             };
-            try { localStorage.setItem('dsmart_auth_session', JSON.stringify(appState.user)); } catch (_) { }
+            _persistSessionIfAllowed();
+            _clearAuthInputs();
             updateHeaderUserChip();
             startViewerRemoteSyncLoop();
+            loadBackendPatrolReports();
             return { ok: true, user: appState.user };
           } else if (resp.status === 401 || resp.status === 429) {
             const errData = await resp.json().catch(() => ({}));
@@ -7155,7 +8950,8 @@
             }
             const localFallback = authenticateUserSession(cleanUname, cleanPwd);
             if (localFallback.ok) {
-              try { localStorage.setItem('dsmart_auth_session', JSON.stringify(appState.user)); } catch (_) { }
+              _persistSessionIfAllowed();
+              _clearAuthInputs();
               startViewerRemoteSyncLoop();
               return localFallback;
             }
@@ -7167,14 +8963,15 @@
         }
         const res = authenticateUserSession(cleanUname, cleanPwd);
         if (res.ok) {
-          try { localStorage.setItem('dsmart_auth_session', JSON.stringify(appState.user)); } catch (_) { }
+          _persistSessionIfAllowed();
+          _clearAuthInputs();
           startViewerRemoteSyncLoop();
         }
         return res;
       }
 
       document.getElementById('btnConfirmLogin').addEventListener('click', async () => {
-        const uname = document.getElementById('loginUsernameInput').value.trim() || 'operator1';
+        const uname = document.getElementById('loginUsernameInput').value.trim();
         const pwd = document.getElementById('loginPasswordInput').value;
         const res = await performServerOrLocalLogin(uname, pwd);
         if (!res.ok) {
@@ -7183,7 +8980,12 @@
         }
         loginModal.classList.add('hidden');
         closeAuthGateway();
-        showToast(`Đã đăng nhập phiên mới: ${appState.user.username} (${appState.user.role === 'admin' ? 'TOÀN QUYỀN ĐIỀU KHIỂN ADMIN' : 'CHẾ ĐỘ CHỈ XEM VIEWER'})`, 'success');
+        showToast(
+          appState.user.role === 'admin'
+            ? 'Đã đăng nhập phiên Quản trị viên (ADMIN — không lưu mật khẩu trên trình duyệt).'
+            : `Đã đăng nhập phiên mới: ${appState.user.username} (CHẾ ĐỘ CHỈ XEM VIEWER)`,
+          'success'
+        );
       });
 
       document.getElementById('btnLockScreenGateway').addEventListener('click', () => {
@@ -7196,7 +8998,11 @@
 
       document.getElementById('btnLogoutAction').addEventListener('click', async () => {
         const wasAdmin = isCurrentUserAdmin();
-        try { localStorage.removeItem('dsmart_auth_session'); } catch (_) { }
+        try {
+          localStorage.removeItem('dsmart_auth_session');
+          sessionStorage.removeItem('dsmart_auth_session');
+        } catch (_) { }
+        _clearAuthInputs();
         if (appState.user.sessionToken) {
           try {
             await fetch('/api/auth/logout', {
@@ -7239,12 +9045,17 @@
         pwdInput.type = pwdInput.type === 'password' ? 'text' : 'password';
       });
 
-      async function enterRealtimeViewerImmediately(scrollTargetId = null, asViewerOnly = false) {
+      async function enterRealtimeViewerImmediately(scrollTargetId = null, asViewerOnly = true) {
         tabLoginBtn.click();
-        const targetUser = asViewerOnly ? 'operator1' : 'admin_nitro';
-        const targetPass = asViewerOnly ? 'viewer123' : 'admin123';
-        document.getElementById('gatewayUsernameInput').value = targetUser;
-        document.getElementById('gatewayPasswordInput').value = targetPass;
+        if (!asViewerOnly) {
+          _clearAuthInputs();
+          const uInput = document.getElementById('gatewayUsernameInput');
+          if (uInput) uInput.focus();
+          showGatewayFeedback('Vui lòng nhập tài khoản và mật khẩu Quản trị viên để đăng nhập (không tự lưu phiên Admin).', false);
+          return;
+        }
+        const targetUser = 'operator1';
+        const targetPass = 'viewer123';
         const res = await performServerOrLocalLogin(targetUser, targetPass);
         if (res.ok) {
           closeAuthGateway();
@@ -7258,14 +9069,9 @@
             const targetEl = document.getElementById(scrollTargetId);
             if (targetEl) targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
           }
-          showToast(
-            asViewerOnly
-              ? '👁️ Đã vào màn hình Giám sát Thời gian thực (Chế độ Xem - operator1)!'
-              : '🔓 Đã vào Bàn Điều Phối Thời gian thực (Toàn quyền Tải Video, Mở Camera & K230)!',
-            'success'
-          );
+          showToast('👁️ Đã vào màn hình Giám sát Thời gian thực (Chế độ Xem - operator1)!', 'success');
         } else {
-          showGatewayFeedback(res.error || 'Không thể đăng nhập nhanh.', true);
+          showGatewayFeedback(res.error || 'Không thể vào chế độ Xem nhanh.', true);
         }
       }
 
@@ -7280,21 +9086,33 @@
       const btnTopRealtime = document.getElementById('btnTopNavRealtime');
       if (btnTopRealtime) {
         btnTopRealtime.addEventListener('click', () => {
-          enterRealtimeViewerImmediately();
+          if (appState.user && appState.user.authenticated) {
+            closeAuthGateway();
+            switchTab('dashboard');
+            return;
+          }
+          enterRealtimeViewerImmediately(null, !appState.cloudMode);
         });
       }
 
       const btnTopK230 = document.getElementById('btnTopNavK230Station');
       if (btnTopK230) {
         btnTopK230.addEventListener('click', () => {
-          enterRealtimeViewerImmediately('uavConnectionPanel');
+          if (appState.user && appState.user.authenticated) {
+            closeAuthGateway();
+            switchTab('dashboard');
+            const targetEl = document.getElementById('uavConnectionPanel');
+            if (targetEl) targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            return;
+          }
+          enterRealtimeViewerImmediately('uavConnectionPanel', !appState.cloudMode);
         });
       }
 
       async function handleGatewayLoginSubmit(e) {
         if (e && e.preventDefault) e.preventDefault();
-        const uname = (document.getElementById('gatewayUsernameInput')?.value || '').trim() || 'admin_nitro';
-        const pwd = document.getElementById('gatewayPasswordInput')?.value || 'admin123';
+        const uname = (document.getElementById('gatewayUsernameInput')?.value || '').trim();
+        const pwd = document.getElementById('gatewayPasswordInput')?.value || '';
         const res = await performServerOrLocalLogin(uname, pwd);
         if (!res.ok) {
           showGatewayFeedback(res.error, true);
@@ -7303,7 +9121,7 @@
         closeAuthGateway();
         showToast(
           appState.user.role === 'admin'
-            ? `🔓 Đăng nhập ADMIN thành công (${appState.user.username}): Bạn có toàn quyền điều khiển Camera/Video/AI!`
+            ? '🔓 Đăng nhập ADMIN thành công: Phiên quản trị chỉ giữ tạm trong RAM cho đến khi đóng tab hoặc đăng xuất.'
             : `👁️ Đăng nhập VIEWER thành công (${appState.user.username}): Chế độ Chỉ Xem (chỉ Admin mới được điều khiển).`,
           'success'
         );
@@ -7348,13 +9166,17 @@
           });
           if (resp.ok) {
             const data = await resp.json();
-            appState.accountsDb[uname] = { password: pwd, role: data.user.role };
+            if (data.user.role !== 'admin') {
+              appState.accountsDb[uname] = { password: pwd, role: data.user.role };
+            }
             appState.user = {
               authenticated: true,
               username: data.user.username,
               role: data.user.role,
               sessionToken: data.token
             };
+            _persistSessionIfAllowed();
+            _clearAuthInputs();
             updateHeaderUserChip();
             startViewerRemoteSyncLoop();
             closeAuthGateway();
@@ -7369,15 +9191,16 @@
           }
         } catch (_) { }
 
-        if (appState.accountsDb[uname]) {
-          showGatewayFeedback(`Tài khoản "${uname}" đã tồn tại! Hãy chọn tên khác.`, true);
+        if (appState.accountsDb[uname] || role === 'admin') {
+          showGatewayFeedback(role === 'admin' ? 'Cần kết nối máy chủ xác thực để tạo tài khoản Admin.' : `Tài khoản "${uname}" đã tồn tại! Hãy chọn tên khác.`, true);
           return;
         }
-        appState.accountsDb[uname] = { password: pwd, role };
-        authenticateUserSession(uname, pwd, role);
+        appState.accountsDb[uname] = { password: pwd, role: 'viewer' };
+        authenticateUserSession(uname, pwd, 'viewer');
+        _clearAuthInputs();
         startViewerRemoteSyncLoop();
         closeAuthGateway();
-        showToast(`Đã tạo tài khoản "${uname}" (${role.toUpperCase()}) & đăng nhập thành công!`, 'success');
+        showToast(`Đã tạo tài khoản "${uname}" (VIEWER) & đăng nhập thành công!`, 'success');
       });
 
       // 16. Initialize Preloaded Images, History Seed, and First UI Render
@@ -7385,22 +9208,27 @@
       initPreloadedImages();
       syncPublicAccessInfoFromServer();
 
-      // Check preserved authentication session & silently upgrade local/expired token against Server SQLite sessions
+      // Never auto-restore Admin sessions from browser storage; purge any stale Admin session immediately
       try {
         const savedSession = localStorage.getItem('dsmart_auth_session');
         if (savedSession) {
           const sess = JSON.parse(savedSession);
-          if (sess && sess.authenticated && sess.username) {
+          if (sess && sess.role === 'admin') {
+            localStorage.removeItem('dsmart_auth_session');
+          } else if (sess && sess.authenticated && sess.username) {
             appState.user = sess;
             closeAuthGateway();
             _ensureBackendSessionUpgraded();
           }
         }
       } catch (_) { }
+      _clearAuthInputs();
 
       renderConfiguredCameras();
       updateHeaderUserChip();
       updateUavTelemetryUI();
+      loadBackendPatrolReports();
+      renderPatrolLapUI(true);
       refreshUI();
 
       // Interactive Liquid Glass Specular Light Tracking (Lightweight, zero-allocation pointer sheen)

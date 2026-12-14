@@ -82,6 +82,8 @@ from web_integration_service import (
     validate_safe_source_path,
 )
 from ardupilot_mavlink_service import ArduPilotMavlinkService, list_serial_ports
+from esp32_rf_serial_service import Esp32RfSerialService
+from patrol_lap_aggregator import PatrolLapManager
 
 ROOT = _PROJECT_ROOT
 _TORCH_INFER_LOCK = threading.Lock()
@@ -89,6 +91,8 @@ _TORCH_INFER_LOCK = threading.Lock()
 # (đã làm nóng sẵn) giúp mọi khung hình — kể cả khung đầu tiên — đều nhanh như nhau.
 from concurrent.futures import ThreadPoolExecutor as _TPE
 _INFER_EXEC = _TPE(max_workers=1, thread_name_prefix="dsmart-infer")
+_INFER_LATEST_LOCK = threading.Lock()
+_INFER_LIVE_SEQ = 0
 _PRELOAD_STATE: Dict[str, Any] = {"started": False, "ready": False, "ms": 0.0, "device": "cpu", "error": ""}
 _INFER_FRAME_SEQ = 0
 
@@ -362,6 +366,31 @@ class DSmartParkDatabase:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS patrol_reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    lap_id TEXT NOT NULL,
+                    lap_number INTEGER NOT NULL,
+                    completed_at TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    trigger_reason TEXT NOT NULL,
+                    duration_sec REAL NOT NULL,
+                    frames_scanned INTEGER NOT NULL,
+                    total_vehicles INTEGER NOT NULL,
+                    total_slots INTEGER NOT NULL,
+                    occupied_slots INTEGER NOT NULL,
+                    free_slots INTEGER NOT NULL,
+                    occupancy_rate_pct REAL NOT NULL,
+                    last_scan_vehicles INTEGER NOT NULL,
+                    last_scan_slots INTEGER NOT NULL,
+                    last_scan_occupied INTEGER NOT NULL,
+                    last_scan_free INTEGER NOT NULL,
+                    report_json TEXT NOT NULL
+                )
+                """
+            )
             admin_user = os.environ.get("DSMART_ADMIN_USER", "admin_nitro").strip() or "admin_nitro"
             admin_env_pwd = os.environ.get("DSMART_ADMIN_PASSWORD")
             admin_pwd = admin_env_pwd if admin_env_pwd else "admin123"
@@ -534,6 +563,104 @@ class DSmartParkDatabase:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def save_patrol_report(self, username: str, report: Dict[str, Any]) -> Dict[str, Any]:
+        last_scan = report.get("last_scan") if isinstance(report.get("last_scan"), dict) else {}
+        lap_id = str(report.get("lap_id") or f"LAP-{int(datetime.now().timestamp())}")
+        lap_num = int(report.get("lap_number") or 1)
+        completed_at = str(report.get("completed_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        source = sanitize_source_url(str(report.get("source") or "uav"))
+        trigger_reason = str(report.get("trigger_reason") or "manual")
+        duration_sec = round(max(0.0, float(report.get("duration_sec") or 0.0)), 1)
+        frames_scanned = max(0, int(report.get("frames_scanned") or 0))
+        total_vehicles = max(0, int(report.get("total_vehicles") or 0))
+        total_slots = max(0, int(report.get("total_slots") or 0))
+        occupied_slots = max(0, int(report.get("occupied_slots") or 0))
+        free_slots = max(0, int(report.get("free_slots") or 0))
+        occ_rate = float(report.get("occupancy_rate_pct") or 0.0)
+        ls_veh = max(0, int(last_scan.get("vehicles") or 0))
+        ls_slots = max(0, int(last_scan.get("total_slots") or 0))
+        ls_occ = max(0, int(last_scan.get("occupied_slots") or 0))
+        ls_free = max(0, int(last_scan.get("free_slots") or 0))
+        norm_report = dict(report)
+        norm_report["source"] = source
+        norm_report["completed_at"] = completed_at
+        norm_report["lap_id"] = lap_id
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO patrol_reports (
+                    lap_id, lap_number, completed_at, username, source, trigger_reason,
+                    duration_sec, frames_scanned, total_vehicles, total_slots,
+                    occupied_slots, free_slots, occupancy_rate_pct,
+                    last_scan_vehicles, last_scan_slots, last_scan_occupied,
+                    last_scan_free, report_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    lap_id,
+                    lap_num,
+                    completed_at,
+                    str(username or "system"),
+                    source,
+                    trigger_reason,
+                    duration_sec,
+                    frames_scanned,
+                    total_vehicles,
+                    total_slots,
+                    occupied_slots,
+                    free_slots,
+                    occ_rate,
+                    ls_veh,
+                    ls_slots,
+                    ls_occ,
+                    ls_free,
+                    json.dumps(norm_report, ensure_ascii=False, allow_nan=False),
+                ),
+            )
+            conn.commit()
+            rec_id = cur.lastrowid
+        norm_report["id"] = rec_id
+        norm_report["username"] = str(username or "system")
+        return norm_report
+
+    def list_patrol_reports(self, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, lap_id, lap_number, completed_at, username, source,
+                       trigger_reason, duration_sec, frames_scanned,
+                       total_vehicles, total_slots, occupied_slots, free_slots,
+                       occupancy_rate_pct, last_scan_vehicles, last_scan_slots,
+                       last_scan_occupied, last_scan_free, report_json
+                FROM patrol_reports
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                raw_json = d.pop("report_json", "")
+                d["last_scan"] = {
+                    "vehicles": d.pop("last_scan_vehicles", 0),
+                    "total_slots": d.pop("last_scan_slots", 0),
+                    "occupied_slots": d.pop("last_scan_occupied", 0),
+                    "free_slots": d.pop("last_scan_free", 0),
+                }
+                if raw_json:
+                    try:
+                        parsed_rep = json.loads(raw_json)
+                        if isinstance(parsed_rep, dict):
+                            if isinstance(parsed_rep.get("reasoning"), dict):
+                                d["reasoning"] = parsed_rep["reasoning"]
+                            if parsed_rep.get("aggregation_method"):
+                                d["aggregation_method"] = parsed_rep["aggregation_method"]
+                    except Exception:
+                        pass
+                out.append(d)
+            return out
+
     def save_history_record(self, username: str, source_label: str, packet: Dict[str, Any]) -> Dict[str, Any]:
         if packet.get("schema") != "dsmart.dual.review.v1":
             raise ValueError("Invalid dsmart.dual.review.v1 packet")
@@ -598,6 +725,104 @@ class DSmartParkDatabase:
                 (limit,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def save_patrol_report(self, username: str, report: Dict[str, Any]) -> Dict[str, Any]:
+        last_scan = report.get("last_scan") if isinstance(report.get("last_scan"), dict) else {}
+        lap_id = str(report.get("lap_id") or f"LAP-{int(datetime.now().timestamp())}")
+        lap_num = int(report.get("lap_number") or 1)
+        completed_at = str(report.get("completed_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        source = sanitize_source_url(str(report.get("source") or "uav"))
+        trigger_reason = str(report.get("trigger_reason") or "manual")
+        duration_sec = round(max(0.0, float(report.get("duration_sec") or 0.0)), 1)
+        frames_scanned = max(0, int(report.get("frames_scanned") or 0))
+        total_vehicles = max(0, int(report.get("total_vehicles") or 0))
+        total_slots = max(0, int(report.get("total_slots") or 0))
+        occupied_slots = max(0, int(report.get("occupied_slots") or 0))
+        free_slots = max(0, int(report.get("free_slots") or 0))
+        occ_rate = float(report.get("occupancy_rate_pct") or 0.0)
+        ls_veh = max(0, int(last_scan.get("vehicles") or 0))
+        ls_slots = max(0, int(last_scan.get("total_slots") or 0))
+        ls_occ = max(0, int(last_scan.get("occupied_slots") or 0))
+        ls_free = max(0, int(last_scan.get("free_slots") or 0))
+        norm_report = dict(report)
+        norm_report["source"] = source
+        norm_report["completed_at"] = completed_at
+        norm_report["lap_id"] = lap_id
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO patrol_reports (
+                    lap_id, lap_number, completed_at, username, source, trigger_reason,
+                    duration_sec, frames_scanned, total_vehicles, total_slots,
+                    occupied_slots, free_slots, occupancy_rate_pct,
+                    last_scan_vehicles, last_scan_slots, last_scan_occupied,
+                    last_scan_free, report_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    lap_id,
+                    lap_num,
+                    completed_at,
+                    str(username or "system"),
+                    source,
+                    trigger_reason,
+                    duration_sec,
+                    frames_scanned,
+                    total_vehicles,
+                    total_slots,
+                    occupied_slots,
+                    free_slots,
+                    occ_rate,
+                    ls_veh,
+                    ls_slots,
+                    ls_occ,
+                    ls_free,
+                    json.dumps(norm_report, ensure_ascii=False, allow_nan=False),
+                ),
+            )
+            conn.commit()
+            rec_id = cur.lastrowid
+        norm_report["id"] = rec_id
+        norm_report["username"] = str(username or "system")
+        return norm_report
+
+    def list_patrol_reports(self, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, lap_id, lap_number, completed_at, username, source,
+                       trigger_reason, duration_sec, frames_scanned,
+                       total_vehicles, total_slots, occupied_slots, free_slots,
+                       occupancy_rate_pct, last_scan_vehicles, last_scan_slots,
+                       last_scan_occupied, last_scan_free, report_json
+                FROM patrol_reports
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                raw_json = d.pop("report_json", "")
+                d["last_scan"] = {
+                    "vehicles": d.pop("last_scan_vehicles", 0),
+                    "total_slots": d.pop("last_scan_slots", 0),
+                    "occupied_slots": d.pop("last_scan_occupied", 0),
+                    "free_slots": d.pop("last_scan_free", 0),
+                }
+                if raw_json:
+                    try:
+                        parsed_rep = json.loads(raw_json)
+                        if isinstance(parsed_rep, dict):
+                            if isinstance(parsed_rep.get("reasoning"), dict):
+                                d["reasoning"] = parsed_rep["reasoning"]
+                            if parsed_rep.get("aggregation_method"):
+                                d["aggregation_method"] = parsed_rep["aggregation_method"]
+                    except Exception:
+                        pass
+                out.append(d)
+            return out
 
 
 class LoginRequest(BaseModel):
@@ -670,6 +895,12 @@ class ArduPilotGotoRequest(BaseModel):
     altitude_m: float = 15.0
 
 
+class ArduPilotSetHomeRequest(BaseModel):
+    lat: float
+    lon: float
+    alt_m: Optional[float] = None
+
+
 class ArduPilotWaypointItem(BaseModel):
     lat: float
     lon: float
@@ -679,6 +910,32 @@ class ArduPilotWaypointItem(BaseModel):
 class ArduPilotMissionUploadRequest(BaseModel):
     waypoints: List[ArduPilotWaypointItem]
     auto_rtl: bool = True
+
+
+class PatrolStartRequest(BaseModel):
+    source: str = "uav"
+    trigger_start: str = "manual"
+
+
+class PatrolCompleteRequest(BaseModel):
+    trigger_reason: str = "manual"
+    source: Optional[str] = None
+    lap_id: Optional[str] = None
+    duration_sec: Optional[float] = None
+    frames_scanned: Optional[int] = None
+    valid_frames: Optional[int] = None
+    total_vehicles: Optional[int] = None
+    total_slots: Optional[int] = None
+    occupied_slots: Optional[int] = None
+    free_slots: Optional[int] = None
+    last_scan: Optional[Dict[str, Any]] = None
+    peak_frame: Optional[Dict[str, Any]] = None
+    waypoints_visited: Optional[List[int]] = None
+
+
+class RfConnectRequest(BaseModel):
+    port: str = "MOCK://E01-DEMO"
+    baud: int = 115200
 
 
 def create_web_app(
@@ -696,13 +953,76 @@ def create_web_app(
         title="D-SMART-PARK-WEB Dual YOLO26n Review Server",
         version="1.0.0",
     )
-    db = DSmartParkDatabase(db_path=db_path)
+    env_db_path = os.environ.get("DSMART_DB_PATH", "").strip()
+    resolved_db_path = Path(env_db_path) if (env_db_path and Path(db_path) == DEFAULT_DB_PATH) else Path(db_path)
+    resolved_db_path.parent.mkdir(parents=True, exist_ok=True)
+    db = DSmartParkDatabase(db_path=resolved_db_path)
     stream_mgr = stream_manager or WebDualStreamManager(config_path=config_path)
     cfg_mgr = config_manager or TransactionalConfigManager(config_path=config_path)
     ap_service = ArduPilotMavlinkService()
     app.state.ardupilot = ap_service
+    patrol_mgr = PatrolLapManager()
+    app.state.patrol_manager = patrol_mgr
+
+    def _persist_patrol_report(username: str, report: Dict[str, Any]) -> Dict[str, Any]:
+        saved_rep = db.save_patrol_report(username, report)
+        patrol_mgr.set_latest_report(saved_rep)
+        return saved_rep
+
+    def _on_ap_lap_start(reason: str) -> None:
+        patrol_mgr.start_lap(source="ardupilot_uav", trigger_start=reason)
+
+    def _on_ap_lap_complete(reason: str, ap_snapshot: Dict[str, Any]) -> None:
+        if patrol_mgr.has_data():
+            rep = patrol_mgr.complete_lap(trigger_reason=reason, source_override="ardupilot_uav")
+            _persist_patrol_report("uav_auto", rep)
+
+    ap_service.set_patrol_callbacks(on_lap_start=_on_ap_lap_start, on_lap_complete=_on_ap_lap_complete)
+    rf_service = Esp32RfSerialService()
+    app.state.rf_service = rf_service
+
+    def _on_rf_live(pkt: Dict[str, Any]) -> None:
+        if not patrol_mgr.is_active():
+            patrol_mgr.start_lap(source=f"rf_e01://{pkt.get('port', 'usb')}", trigger_start="esp32_rf_e01_live")
+        with patrol_mgr._lock:  # noqa: SLF001
+            patrol_mgr._frames_scanned = max(int(patrol_mgr._frames_scanned), int(pkt.get("frames_scanned") or 0))
+            patrol_mgr._last_scan = {
+                "vehicles": int((pkt.get("last_scan") or {}).get("vehicles", 0)),
+                "total_slots": int(pkt.get("total_slots") or 0),
+                "occupied_slots": int(pkt.get("occupied_slots") or 0),
+                "free_slots": int((pkt.get("last_scan") or {}).get("free_slots", 0)),
+                "scene_is_parking_lot": True,
+            }
+
+    def _on_rf_lap_complete(pkt: Dict[str, Any]) -> None:
+        ext = {
+            "lap_id": f"LAP-{int(pkt.get('lap_number') or 1):03d}-RF",
+            "duration_sec": float(pkt.get("duration_sec") or 0.0),
+            "frames_scanned": int(pkt.get("frames_scanned") or 0),
+            "valid_frames": int(pkt.get("frames_scanned") or 0),
+            "total_vehicles": int(pkt.get("total_vehicles") or 0),
+            "total_slots": int(pkt.get("total_slots") or 0),
+            "occupied_slots": int(pkt.get("occupied_slots") or 0),
+            "free_slots": int(pkt.get("free_slots") or 0),
+            "last_scan": {
+                "vehicles": int((pkt.get("last_scan") or {}).get("vehicles", 0)),
+                "total_slots": int(pkt.get("total_slots") or 0),
+                "occupied_slots": int(pkt.get("occupied_slots") or 0),
+                "free_slots": int((pkt.get("last_scan") or {}).get("free_slots", 0)),
+                "scene_is_parking_lot": True,
+            },
+        }
+        rep = patrol_mgr.complete_lap(
+            trigger_reason="esp32_rf_e01_lap_complete",
+            external_summary=ext,
+            source_override=f"rf_e01://{pkt.get('port', 'usb')}",
+        )
+        _persist_patrol_report("esp32_rf_e01", rep)
+
+    rf_service.set_callbacks(on_live=_on_rf_live, on_lap_complete=_on_rf_lap_complete)
     import atexit as _atexit
     _atexit.register(lambda: ap_service.disconnect(silent=True))
+    _atexit.register(lambda: rf_service.disconnect(silent=True))
     import time as _time
     sessions: Dict[str, Dict[str, Any]] = {}
     login_attempts: Dict[str, List[float]] = {}
@@ -769,11 +1089,43 @@ def create_web_app(
                 hdrs["Vary"] = "Origin"
         return hdrs
 
-    def apply_security_headers(request: Request, response: Response) -> None:
-        for hk, hv in _security_headers_dict(request).items():
-            response.headers[hk] = hv
+    def _security_headers_from_raw(raw_headers: List[tuple]) -> Dict[str, str]:
+        hdr_map = {
+            k.decode("latin1").lower(): v.decode("latin1")
+            for k, v in (raw_headers or ())
+        }
 
-    app.router.dependencies.append(Depends(apply_security_headers))
+        class _HeaderOnlyRequest:
+            headers = hdr_map
+
+        return _security_headers_dict(_HeaderOnlyRequest())  # type: ignore[arg-type]
+
+    class _SecurityHeadersASGIMiddleware:
+        """Pure ASGI security-header middleware that skips WebSocket/lifespan scopes cleanly."""
+
+        def __init__(self, app: Any) -> None:
+            self.asgi_app = app
+
+        async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+            if scope.get("type") != "http":
+                await self.asgi_app(scope, receive, send)
+                return
+            sec_hdrs = _security_headers_from_raw(scope.get("headers") or [])
+
+            async def send_with_sec_headers(message: Dict[str, Any]) -> None:
+                if message.get("type") == "http.response.start":
+                    raw_out = list(message.get("headers") or [])
+                    existing_keys = {k.decode("latin1").lower() for k, _ in raw_out}
+                    for hk, hv in sec_hdrs.items():
+                        if hk.lower() not in existing_keys:
+                            raw_out.append((hk.lower().encode("latin1"), hv.encode("latin1")))
+                    message = dict(message)
+                    message["headers"] = raw_out
+                await send(message)
+
+            await self.asgi_app(scope, receive, send_with_sec_headers)
+
+    app.add_middleware(_SecurityHeadersASGIMiddleware)
 
     def _resolve_session(tok: Optional[str]) -> Optional[Dict[str, Any]]:
         if not tok:
@@ -2292,7 +2644,31 @@ def create_web_app(
         _k230_pushed_frame["last_payload_bytes"] = raw_json_size
         _k230_pushed_frame["last_received_wall_time"] = _time.time()
 
-        return {
+        patrol_mgr.ingest_frame(
+            vehicles=vehicles,
+            slots=slots,
+            width=width,
+            height=height,
+            source=f"k230://{telemetry_pkt['board_id']}",
+            gps=ap_service.get_state(),
+            scene_is_parking_lot=(
+                bool(scene_guard.get("is_parking_lot", True))
+                if isinstance(scene_guard, dict)
+                else True
+            ),
+        )
+        saved_patrol_report = None
+        ext_lap = payload.get("patrol_lap") if isinstance(payload.get("patrol_lap"), dict) else None
+        if bool(payload.get("patrol_lap_complete")) or (ext_lap and bool(ext_lap.get("lap_complete"))):
+            use_ext = ext_lap if (ext_lap and ("total_slots" in ext_lap or "total_vehicles" in ext_lap)) else None
+            fin_rep = patrol_mgr.complete_lap(
+                trigger_reason=str((ext_lap or {}).get("trigger_reason") or "k230_patrol_lap_complete"),
+                external_summary=use_ext,
+                source_override=f"k230://{telemetry_pkt['board_id']}",
+            )
+            saved_patrol_report = _persist_patrol_report("k230_edge", fin_rep)
+
+        resp_obj = {
             "status": "ok",
             "board_id": telemetry_pkt["board_id"],
             "mode": mode,
@@ -2303,6 +2679,9 @@ def create_web_app(
             "timestamp_ms": now_ms,
             "control": _k230_control_view(),
         }
+        if saved_patrol_report is not None:
+            resp_obj["patrol_report"] = saved_patrol_report
+        return resp_obj
 
     @app.get("/api/k230/telemetry/latest")
     def api_k230_get_latest_telemetry(
@@ -2332,6 +2711,7 @@ def create_web_app(
                 "rtsp_fps": ctrl_view["rtsp_fps"],
                 "stream_transport": ctrl_view["stream_transport"],
                 "control": ctrl_view,
+                "latest_patrol_report": patrol_mgr.get_latest_report(),
             }
         age_sec = max(0.0, _time.time() - float(_k230_pushed_frame.get("last_received_wall_time") or 0.0))
         stream_ok = h264_ok or (has_stream_jpg and frame_age <= 10.0)
@@ -2354,6 +2734,7 @@ def create_web_app(
             "rtsp_fps": ctrl_view["rtsp_fps"],
             "stream_transport": ctrl_view["stream_transport"],
             "control": ctrl_view,
+            "latest_patrol_report": patrol_mgr.get_latest_report(),
         }
 
     @app.websocket("/ws/k230/h264")
@@ -2590,7 +2971,7 @@ def create_web_app(
                 while _k230_control["stream_enabled"] and str(_k230_rtsp_state.get("rtsp_url") or "") == rtsp_u:
                     if len(_k230_async_waiters) == 0:
                         idle_no_waiter += 1
-                        if idle_no_waiter > 15:
+                        if idle_no_waiter > 3:
                             break
                         _time.sleep(0.1)
                         continue
@@ -2727,7 +3108,11 @@ def create_web_app(
     @app.get("/api/ardupilot/telemetry")
     def api_ardupilot_telemetry(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
         check_permission(user, "view_stream")
-        return {"status": "ok", "ardupilot": ap_service.get_state()}
+        return {
+            "status": "ok",
+            "ardupilot": ap_service.get_state(),
+            "latest_patrol_report": patrol_mgr.get_latest_report(),
+        }
 
     @app.post("/api/ardupilot/connect")
     def api_ardupilot_connect(
@@ -2809,6 +3194,20 @@ def create_web_app(
         except (ValueError, RuntimeError) as e:
             raise HTTPException(status_code=400, detail=str(e))
 
+    @app.post("/api/ardupilot/set_home")
+    def api_ardupilot_set_home(
+        req: ArduPilotSetHomeRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        try:
+            check_permission(user, "control_system")
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        try:
+            return ap_service.set_home(lat=req.lat, lon=req.lon, alt_m=req.alt_m)
+        except (ValueError, RuntimeError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
     @app.post("/api/ardupilot/mission/upload")
     def api_ardupilot_mission_upload(
         req: ArduPilotMissionUploadRequest,
@@ -2855,18 +3254,187 @@ def create_web_app(
         try:
             while True:
                 st = ap_service.get_state()
-                await websocket.send_json({"type": "ardupilot_telemetry", "ardupilot": st})
+                await websocket.send_json({
+                    "type": "ardupilot_telemetry",
+                    "ardupilot": st,
+                    "latest_patrol_report": patrol_mgr.get_latest_report(),
+                })
                 await _aio.sleep(0.2 if st.get("connected") else 1.0)
         except (WebSocketDisconnect, Exception):  # noqa: BLE001
             pass
 
-    def _infer_dual_from_bgr(bgr: Any) -> Dict[str, Any]:
+    @app.post("/api/patrol/start")
+    def api_patrol_start(
+        req: PatrolStartRequest,
+        x_session_token: Optional[str] = Header(default=None),
+        x_k230_device_key: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        if x_k230_device_key and hmac.compare_digest(x_k230_device_key.strip(), K230_TRUSTED_DEVICE_KEY):
+            pass
+        else:
+            sess_user = _resolve_session(x_session_token)
+            if sess_user is None:
+                raise HTTPException(status_code=401, detail="Yêu cầu đăng nhập hoặc K230 Device Key hợp lệ.")
+            try:
+                check_permission(sess_user, "control_stream")
+            except PermissionError as e:
+                raise HTTPException(status_code=403, detail=str(e))
+        active_lap = patrol_mgr.start_lap(source=req.source, trigger_start=req.trigger_start)
+        return {"status": "ok", "active_lap": active_lap}
+
+    @app.post("/api/patrol/complete")
+    def api_patrol_complete(
+        req: PatrolCompleteRequest,
+        x_session_token: Optional[str] = Header(default=None),
+        x_k230_device_key: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        actor_name = "k230_edge"
+        if x_k230_device_key and hmac.compare_digest(x_k230_device_key.strip(), K230_TRUSTED_DEVICE_KEY):
+            pass
+        else:
+            sess_user = _resolve_session(x_session_token)
+            if sess_user is None:
+                raise HTTPException(status_code=401, detail="Yêu cầu đăng nhập hoặc K230 Device Key hợp lệ.")
+            try:
+                check_permission(sess_user, "control_stream")
+            except PermissionError as e:
+                raise HTTPException(status_code=403, detail=str(e))
+            actor_name = str(sess_user.get("username") or "admin")
+        ext_summary = None
+        if req.total_slots is not None or req.total_vehicles is not None or req.occupied_slots is not None:
+            ext_summary = {
+                "lap_id": req.lap_id,
+                "duration_sec": req.duration_sec,
+                "frames_scanned": req.frames_scanned,
+                "valid_frames": req.valid_frames,
+                "total_vehicles": req.total_vehicles,
+                "total_slots": req.total_slots,
+                "occupied_slots": req.occupied_slots,
+                "free_slots": req.free_slots,
+                "last_scan": req.last_scan,
+                "peak_frame": req.peak_frame,
+                "waypoints_visited": req.waypoints_visited,
+            }
+        rep = patrol_mgr.complete_lap(
+            trigger_reason=req.trigger_reason,
+            external_summary=ext_summary,
+            source_override=str(req.source or ""),
+        )
+        saved = _persist_patrol_report(actor_name, rep)
+        return {"status": "ok", "report": saved}
+
+    @app.get("/api/patrol/latest")
+    def api_patrol_latest(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+        check_permission(user, "view_stream")
+        latest = patrol_mgr.get_latest_report()
+        rows = db.list_patrol_reports(limit=50)
+        if latest is None and rows:
+            latest = rows[0]
+        return {
+            "status": "ok",
+            "active_lap": patrol_mgr.get_live_summary(),
+            "latest_report": latest,
+            "reports_count": len(rows),
+        }
+
+    @app.get("/api/patrol/reports")
+    def api_patrol_reports(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+        check_permission(user, "view_stream")
+        rows = db.list_patrol_reports(limit=50)
+        return {"status": "ok", "reports": rows}
+
+    @app.get("/api/rf/status")
+    def api_rf_status(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+        check_permission(user, "view_stream")
+        return {
+            "status": "ok",
+            "rf": rf_service.get_status(),
+            "latest_patrol_report": patrol_mgr.get_latest_report(),
+        }
+
+    @app.post("/api/rf/connect")
+    def api_rf_connect(
+        req: RfConnectRequest,
+        user: Dict[str, Any] = Depends(get_current_user),
+    ) -> Dict[str, Any]:
+        try:
+            check_permission(user, "control_stream")
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        try:
+            st = rf_service.connect(port=req.port, baud=req.baud)
+            return {"status": "connected", "rf": st}
+        except (ValueError, RuntimeError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    @app.post("/api/rf/disconnect")
+    def api_rf_disconnect(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
+        try:
+            check_permission(user, "control_stream")
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        st = rf_service.disconnect(silent=False)
+        return {"status": "disconnected", "rf": st}
+
+    @app.post("/api/rf/ingest_json")
+    def api_rf_ingest_json(
+        payload: Dict[str, Any],
+        x_session_token: Optional[str] = Header(default=None),
+        x_k230_device_key: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        if x_k230_device_key and hmac.compare_digest(x_k230_device_key.strip(), K230_TRUSTED_DEVICE_KEY):
+            pass
+        else:
+            sess_user = _resolve_session(x_session_token)
+            if sess_user is None:
+                raise HTTPException(status_code=401, detail="Yêu cầu đăng nhập hoặc K230 Device Key hợp lệ.")
+            try:
+                check_permission(sess_user, "control_stream")
+            except PermissionError as e:
+                raise HTTPException(status_code=403, detail=str(e))
+        try:
+            res = rf_service.ingest_json_payload(payload, source_port="web_usb_serial")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {
+            "status": "ok",
+            "parsed": res["packet"],
+            "duplicate_ignored": res["duplicate_ignored"],
+            "latest_patrol_report": patrol_mgr.get_latest_report(),
+        }
+
+    def _infer_dual_from_bgr(
+        bgr: Any,
+        *,
+        live_seq: Optional[int] = None,
+        cancel_event: Optional[threading.Event] = None,
+        run_direct: bool = False,
+    ) -> Dict[str, Any]:
         """Suy luận DualParkingPipeline từ numpy BGR trực tiếp (dùng chung cho JSON Base64 và Raw JPEG)."""
         import math
         import cv2
         import numpy as np
         t0 = _time.perf_counter()
         h_orig, w_orig = bgr.shape[:2]
+
+        def _is_stale_req() -> bool:
+            if cancel_event is not None and cancel_event.is_set():
+                return True
+            if live_seq is not None and live_seq != globals().get("_INFER_LIVE_SEQ", 0):
+                return True
+            return False
+
+        if _is_stale_req():
+            return {
+                "status": "superseded",
+                "width": w_orig,
+                "height": h_orig,
+                "vehicles": [],
+                "slots": [],
+                "free_slots": 0,
+                "occupied_slots": 0,
+                "exec_ms": 0.0,
+            }
 
         def _fast_p10_p90(arr: Any) -> tuple:
             flat = arr.ravel()
@@ -2901,14 +3469,15 @@ def create_web_app(
 
         def _eval_parking_scene_guard(img_640):
             rgb_s = cv2.cvtColor(img_640, cv2.COLOR_BGR2RGB).astype(np.float32)
-            # Strip left/right black pillarbox borders (4:3 / vertical FPV videos) before computing ratios
+            # Strip left/right dark pillarbox borders (4:3 / vertical / dark studio edges) before computing ratios
             lum_row = 0.299 * rgb_s[:, :, 0] + 0.587 * rgb_s[:, :, 1] + 0.114 * rgb_s[:, :, 2]
             col_mean = lum_row[60:, :].mean(axis=0)
+            col_std = lum_row[60:, :].std(axis=0)
             xl_p = 4
-            while xl_p < 180 and col_mean[xl_p] < 24.0:
+            while xl_p < 180 and (col_mean[xl_p] < 24.0 or (col_mean[xl_p] < 40.0 and col_std[xl_p] < 18.0)):
                 xl_p += 4
             xr_p = 636
-            while xr_p > 460 and col_mean[xr_p] < 24.0:
+            while xr_p > 460 and (col_mean[xr_p] < 24.0 or (col_mean[xr_p] < 40.0 and col_std[xr_p] < 18.0)):
                 xr_p -= 4
             if xr_p - xl_p < 200:
                 xl_p, xr_p = 4, 636
@@ -2949,13 +3518,17 @@ def create_web_app(
                 if float(np.count_nonzero(vivid_bin_mask & b_mask)) / total_s > 0.012:
                     vivid_hue_bins += 1
 
+            strong_outdoor_lot = (concrete_ratio >= 0.28 and paint_edge_ratio >= 0.012 and green_ratio >= 0.04)
+            eff_skin_thr = 0.14 if strong_outdoor_lot else 0.048
+            eff_vivid_thr = 0.065 if strong_outdoor_lot else 0.028
+
             is_non_parking = (
-                (skin_ratio >= 0.048)
-                or (super_vivid_ratio >= 0.028)
-                or (vivid_hue_bins >= 2 and vivid_ng_ratio >= 0.065)
+                (skin_ratio >= eff_skin_thr)
+                or (super_vivid_ratio >= eff_vivid_thr)
+                or (vivid_hue_bins >= 2 and vivid_ng_ratio >= (0.12 if strong_outdoor_lot else 0.065))
                 or (overbright_ratio >= 0.22 and green_ratio < 0.04)
                 or (dark_ratio >= 0.42)
-                or (dark_ratio >= 0.12 and vivid_ng_ratio >= 0.06 and concrete_ratio < 0.50)
+                or ((not strong_outdoor_lot) and dark_ratio >= 0.12 and vivid_ng_ratio >= 0.06 and concrete_ratio < 0.50)
                 or (concrete_ratio < 0.20)
                 or (paint_edge_ratio < 0.004)
             )
@@ -2963,10 +3536,10 @@ def create_web_app(
             if is_parking_lot:
                 reason = "Khung hình bãi đỗ xe hợp lệ (Mặt sân bê tông + Vạch sơn T/L)"
                 conf_sg = min(0.99, 0.72 + concrete_ratio * 0.35 + paint_edge_ratio * 1.2)
-            elif skin_ratio >= 0.048:
+            elif skin_ratio >= eff_skin_thr:
                 reason = "Phát hiện người / bàn tay / cận cảnh không phải bãi đỗ xe — Tự động TẮT vẽ Box AI"
                 conf_sg = max(0.02, 0.22 - skin_ratio * 1.4)
-            elif super_vivid_ratio >= 0.028 or (vivid_hue_bins >= 2 and vivid_ng_ratio >= 0.065):
+            elif super_vivid_ratio >= eff_vivid_thr or (vivid_hue_bins >= 2 and vivid_ng_ratio >= (0.12 if strong_outdoor_lot else 0.065)):
                 reason = "Phát hiện vật thể màu nổi / mô hình / đồ điện tử trong nhà — Tự động TẮT vẽ Box AI"
                 conf_sg = max(0.02, 0.20 - super_vivid_ratio * 2.0)
             elif overbright_ratio >= 0.22 and green_ratio < 0.04:
@@ -2990,39 +3563,48 @@ def create_web_app(
             }
 
         def run_full_oriented_detector_v8(img_bgr):
+            if _is_stale_req():
+                return None
             img = cv2.resize(img_bgr, (640, 360), interpolation=cv2.INTER_AREA)
             scene_guard_eval = _eval_parking_scene_guard(img)
             if not scene_guard_eval["is_parking_lot"]:
-                return [], [], 0, 0, 0, scene_guard_eval
+                return [], [], 0, 0, 0, scene_guard_eval, [0, 0, 640, 360]
             H, W = 360, 640
             scaleX, scaleY = 1280.0 / W, 720.0 / H
-            rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.int32)
+            rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.int16)
             r, g, b = rgb[:,:,0], rgb[:,:,1], rgb[:,:,2]
             max_c = np.maximum(np.maximum(r, g), b)
             min_c = np.minimum(np.minimum(r, g), b)
             chr_c = max_c - min_c
-            luma = (77 * r + 150 * g + 29 * b) >> 8
-
-            luma_u8 = luma.astype(np.uint8)
+            luma_u8 = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            luma = luma_u8.astype(np.int16)
             bg29 = cv2.blur(luma_u8, (29, 29)).astype(np.float32)
             bg21 = cv2.blur(luma_u8, (21, 21)).astype(np.float32)
 
-            # 1. Black pillarbox borders (up to 180px per side for 4:3 / 1:1 / vertical video in 16:9)
+            # 1. Uniform dark pillarbox/letterbox borders (up to 180px left/right, 90px top/bottom)
             is_black_border = np.zeros((H, W), dtype=bool)
-            _col_sub_all = luma[65:, :]
+            _col_sub_all = luma[65::2, :]
             _col_means = _col_sub_all.mean(axis=0)
+            _col_stds = _col_sub_all.std(axis=0)
             _k90_c = max(0, min(_col_sub_all.shape[0] - 1, int(0.90 * (_col_sub_all.shape[0] - 1))))
             _col_p90_l = np.partition(_col_sub_all[:, :180], _k90_c, axis=0)[_k90_c]
             _col_p90_r = np.partition(_col_sub_all[:, W - 180:], _k90_c, axis=0)[_k90_c]
             for xb in range(180):
-                if _col_means[xb] < 28 and _col_p90_l[xb] < 55:
+                _is_dk_col = (_col_means[xb] < 28.0 and _col_p90_l[xb] < 55.0) or (
+                    _col_means[xb] < 38.0 and _col_stds[xb] < 18.0 and _col_p90_l[xb] < 65.0
+                )
+                if _is_dk_col:
                     is_black_border[:, xb] = True
                 elif xb <= 3:
                     continue
                 else:
                     break
             for xb in range(W - 1, W - 180, -1):
-                if _col_means[xb] < 28 and _col_p90_r[xb - (W - 180)] < 55:
+                _p90_rv = _col_p90_r[xb - (W - 180)]
+                _is_dk_col = (_col_means[xb] < 28.0 and _p90_rv < 55.0) or (
+                    _col_means[xb] < 38.0 and _col_stds[xb] < 18.0 and _p90_rv < 65.0
+                )
+                if _is_dk_col:
                     is_black_border[:, xb] = True
                 elif xb >= W - 4:
                     continue
@@ -3030,27 +3612,62 @@ def create_web_app(
                     break
             valid_x_min = int(np.argmax(~is_black_border[H // 2, 4:]) + 4) if np.any(is_black_border[H // 2, 4:180]) else 0
             valid_x_max = int(W - 4 - np.argmax(~is_black_border[H // 2, W - 5 : W - 181 : -1])) if np.any(is_black_border[H // 2, W - 180 : W - 4]) else W
+            if valid_x_max - valid_x_min < 200:
+                valid_x_min, valid_x_max = 0, W
+                is_black_border[:, :] = False
             if valid_x_min > 0:
                 is_black_border[:, :valid_x_min] = True
             if valid_x_max < W:
                 is_black_border[:, valid_x_max:] = True
 
+            _row_sub = luma[:, valid_x_min:valid_x_max:2]
+            _row_means = _row_sub.mean(axis=1)
+            _row_stds = _row_sub.std(axis=1)
+            valid_y_min = 0
+            for yb in range(90):
+                if _row_means[yb] < 28.0 or (_row_means[yb] < 38.0 and _row_stds[yb] < 18.0):
+                    valid_y_min = yb + 1
+                elif yb > 2:
+                    break
+            valid_y_max = H
+            for yb in range(H - 1, H - 90, -1):
+                if _row_means[yb] < 28.0 or (_row_means[yb] < 38.0 and _row_stds[yb] < 18.0):
+                    valid_y_max = yb
+                elif yb < H - 3:
+                    break
+            if valid_y_max - valid_y_min < 140:
+                valid_y_min, valid_y_max = 0, H
+            if valid_y_min > 0:
+                is_black_border[:valid_y_min, :] = True
+            if valid_y_max < H:
+                is_black_border[valid_y_max:, :] = True
+
             # 2. Drone landing gear skids at left (x < 122, y in 55..168) and right (x > W-138, y in 55..168)
             is_skid_px = np.zeros((H, W), dtype=bool)
             l_strip = luma[65:155, :30]
             l_zone = luma[65:155, :120]
-            if l_strip.size > 0 and l_strip.min() <= 38 and (l_strip < 55).mean() >= 0.05 and l_zone.max() >= 210 and np.count_nonzero(luma[50:175, :130] > 185) < 2100:
+            if (
+                not np.any(is_black_border[65:155, :30])
+                and (luma[175:310, :30] < 70).mean() < 0.25
+                and l_strip.size > 0 and l_strip.min() <= 38 and (l_strip < 55).mean() >= 0.05
+                and l_zone.max() >= 210 and np.count_nonzero(luma[50:175, :130] > 185) < 2100
+            ):
                 rod_rows = np.where((luma[60:160, :35] < 58).any(axis=1))[0]
-                if len(rod_rows) > 0:
+                if len(rod_rows) > 0 and (int(rod_rows.max()) - int(rod_rows.min())) <= 34:
                     ry0 = max(52, 60 + int(rod_rows.min()) - 16)
                     ry1 = min(172, 60 + int(rod_rows.max()) + 20)
                     is_skid_px[ry0:ry1, :124] = (luma[ry0:ry1, :124] < 92) | ((luma[ry0:ry1, :124] > 170) & (chr_c[ry0:ry1, :124] <= 30))
 
             r_strip = luma[65:155, W-30:]
             r_zone = luma[65:155, W-120:]
-            if r_strip.size > 0 and r_strip.min() <= 38 and (r_strip < 55).mean() >= 0.05 and r_zone.max() >= 210 and np.count_nonzero(luma[50:175, W-140:] > 185) < 2100:
+            if (
+                not np.any(is_black_border[65:155, W-30:])
+                and (luma[175:310, W-30:] < 70).mean() < 0.25
+                and r_strip.size > 0 and r_strip.min() <= 38 and (r_strip < 55).mean() >= 0.05
+                and r_zone.max() >= 210 and np.count_nonzero(luma[50:175, W-140:] > 185) < 2100
+            ):
                 rod_rows = np.where((luma[60:160, W-35:] < 58).any(axis=1))[0]
-                if len(rod_rows) > 0:
+                if len(rod_rows) > 0 and (int(rod_rows.max()) - int(rod_rows.min())) <= 34:
                     ry0 = max(52, 60 + int(rod_rows.min()) - 16)
                     ry1 = min(172, 60 + int(rod_rows.max()) + 20)
                     is_skid_px[ry0:ry1, W-140:] = (luma[ry0:ry1, W-140:] < 92) | ((luma[ry0:ry1, W-140:] > 170) & (chr_c[ry0:ry1, W-140:] <= 30))
@@ -3070,9 +3687,12 @@ def create_web_app(
                 | is_foliage_only
             )
 
-            non_gr = luma[~is_green]
-            p50 = float(np.percentile(non_gr, 50)) if len(non_gr) else 150.0
-            p75 = float(np.percentile(non_gr, 75)) if len(non_gr) else 175.0
+            non_gr = luma[::2, ::2][~is_green[::2, ::2]]
+            if len(non_gr) > 0:
+                _p50_75 = np.percentile(non_gr, (50, 75))
+                p50, p75 = float(_p50_75[0]), float(_p50_75[1])
+            else:
+                p50, p75 = 150.0, 175.0
             conc_lo = max(98, int(p50 - 28))
             conc_hi = min(228, int(p75 + 16))
             white_thr = max(195, min(242, int(p75 + 15)))
@@ -3102,6 +3722,17 @@ def create_web_app(
             _ii_dark = cv2.integral(dark_mask)
             _ii_asph = cv2.integral(asphalt_mask)
             _ii_fol = cv2.integral((is_foliage_only | is_blue_shed).astype(np.uint8))
+            bright_conc_mask = ((~is_green) & (chr_c <= 26) & (luma >= max(132, int(p75 - 34))) & (luma <= min(232, int(p75 + 22))) & (np.abs(luma - bg29) <= 22)).astype(np.uint8)
+            dark_asph_mask = ((~is_green) & (chr_c <= 30) & (luma >= 38) & (luma < min(134, max(108, int(p75 - 42))))).astype(np.uint8)
+            _ii_bconc = cv2.integral(bright_conc_mask)
+            _ii_dasph = cv2.integral(dark_asph_mask)
+            _has_bright_conc_lot = (p75 >= 155.0 and float(bright_conc_mask[::2, ::2].mean()) >= 0.14)
+            _has_black_border = bool(valid_x_min > 0 or valid_x_max < W or valid_y_min > 0 or valid_y_max < H)
+            _ii_blk = cv2.integral(is_black_border.astype(np.uint8)) if _has_black_border else None
+            _blue_ct_mask = ((b > r + 28) & (g > r + 18) & (g >= 105) & (b >= 135) & (r < 140)).astype(np.uint8)
+            _teal_ct_mask = ((g > r + 16) & (b > r + 4) & (g >= 95) & (r < 140)).astype(np.uint8)
+            _ii_blue_ct = cv2.integral(_blue_ct_mask)
+            _ii_teal_ct = cv2.integral(_teal_ct_mask)
 
             def _ii_sum(ii, y0, y1, x0, x1):
                 if y1 <= y0 or x1 <= x0:
@@ -3115,14 +3746,15 @@ def create_web_app(
                 return float(ii[y1, x1] - ii[y0, x1] - ii[y1, x0] + ii[y0, x0]) / float(area_ii)
 
             def is_skid(minX, minY, maxX, maxY, bw, bh, rectA):
-                if rectA >= 7500: return False
+                if rectA >= 7500 or bh > bw:
+                    return False
                 if p50 >= 150.0 and p75 >= 180.0 and 18 <= bh <= 46 and 45 <= bw <= 118 and bw >= 1.70 * bh and minY >= 80 and maxY <= 152 and (minX <= 35 or maxX >= 508):
                     return True
-                if minX <= 115 and maxX <= 165 and minY >= 55 and maxY <= 190 and bh <= 68:
+                if minX <= 115 and maxX <= 165 and minY >= 55 and maxY <= 190 and bh <= 52 and bw >= 1.25 * bh:
                     sub = luma[max(0, minY-4):min(H, maxY+5), 0:min(W, max(24, minX+12))]
                     if sub.size > 0 and sub.min() <= 42 and (sub < 58).mean() >= 0.05:
                         return True
-                if minX >= 465 and maxX >= 500 and minY >= 55 and maxY <= 190 and bh <= 68:
+                if minX >= 465 and maxX >= 500 and minY >= 55 and maxY <= 190 and bh <= 52 and bw >= 1.25 * bh:
                     sub = luma[max(0, minY-4):min(H, maxY+5), max(0, min(W-24, maxX-12)):W]
                     if sub.size > 0 and sub.min() <= 42 and (sub < 58).mean() >= 0.05:
                         return True
@@ -3205,16 +3837,16 @@ def create_web_app(
                     except Exception:
                         _th_inf = None
 
-                    # Chỉ tái sử dụng cache slot 3-class khi camera ĐỨNG YÊN (diff < 1.1 & < 160ms), KHÔNG bao giờ giữ cũ khi camera đang lia!
+                    # Tái sử dụng cache slot 3-class khi camera đứng yên (< 160ms) hoặc xen kẽ 2/3 frame khi đang lia (< 450ms)
                     _thumb_s = luma[16:-16:16, 24:-24:16]
                     _prev_slot_cache = globals().get('_LAST_SLOT_3C_CACHE')
                     _now_perf_s = _time.perf_counter()
-                    _reuse_slot_cache = (
-                        _prev_slot_cache is not None
-                        and (_now_perf_s - _prev_slot_cache[0]) < 0.16
-                        and _prev_slot_cache[1].shape == _thumb_s.shape
-                        and float(np.mean(np.abs(_thumb_s.astype(np.int16) - _prev_slot_cache[1].astype(np.int16)))) < 1.1
-                    )
+                    _reuse_slot_cache = False
+                    if _prev_slot_cache is not None and _prev_slot_cache[1].shape == _thumb_s.shape:
+                        _cache_age_s = _now_perf_s - _prev_slot_cache[0]
+                        _cache_diff = float(np.mean(np.abs(_thumb_s.astype(np.int16) - _prev_slot_cache[1].astype(np.int16))))
+                        if _cache_age_s < 0.35 and _cache_diff < 1.8:
+                            _reuse_slot_cache = True
 
                     if _th_inf is not None:
                         with _th_inf.inference_mode():
@@ -3224,9 +3856,8 @@ def create_web_app(
                                 neural_slot_3c_raw_count = len(slot_3c_dets)
                             else:
                                 _res_s = _t_slot.predict(img, device=_t_dev, conf=0.35, iou=0.45, save=False, verbose=False)[0] if _t_slot is not None else None
-                            _res_cm = _t_car_multi.predict(img, device=_t_dev, conf=0.26, iou=0.45, save=False, verbose=False)[0] if _t_car_multi is not None else None
-                            _need_base = (_t_car is not None) and (_res_cm is None or len(_res_cm.boxes) < 3)
-                            _res_c = _t_car.predict(img, device=_t_dev, conf=0.25, iou=0.45, save=False, verbose=False)[0] if _need_base else None
+                            _res_cm = _t_car_multi.predict(img, device=_t_dev, conf=0.22, iou=0.45, save=False, verbose=False)[0] if _t_car_multi is not None else None
+                            _res_c = _t_car.predict(img, device=_t_dev, conf=0.22, iou=0.45, save=False, verbose=False)[0] if _t_car is not None else None
                     else:
                         if _reuse_slot_cache:
                             _res_s = None
@@ -3234,9 +3865,8 @@ def create_web_app(
                             neural_slot_3c_raw_count = len(slot_3c_dets)
                         else:
                             _res_s = _t_slot.predict(img, device=_t_dev, conf=0.35, iou=0.45, save=False, verbose=False)[0] if _t_slot is not None else None
-                        _res_cm = _t_car_multi.predict(img, device=_t_dev, conf=0.26, iou=0.45, save=False, verbose=False)[0] if _t_car_multi is not None else None
-                        _need_base = (_t_car is not None) and (_res_cm is None or len(_res_cm.boxes) < 3)
-                        _res_c = _t_car.predict(img, device=_t_dev, conf=0.25, iou=0.45, save=False, verbose=False)[0] if _need_base else None
+                        _res_cm = _t_car_multi.predict(img, device=_t_dev, conf=0.22, iou=0.45, save=False, verbose=False)[0] if _t_car_multi is not None else None
+                        _res_c = _t_car.predict(img, device=_t_dev, conf=0.22, iou=0.45, save=False, verbose=False)[0] if _t_car is not None else None
 
                 def _is_valid_neural_car(_bx1, _by1, _bx2, _by2, _cf, _is_multi=False):
                     _bx1, _by1 = max(0, _bx1), max(0, _by1)
@@ -3245,12 +3875,19 @@ def create_web_app(
                     _rectA = _bw * _bh
                     if not (16 <= _bw <= 360 and 22 <= _bh <= 230 and 680 <= _rectA <= 42000):
                         return False
-                    if _is_multi and _rectA > 9500 and _cf < 0.68:
+                    _mcx_t, _mcy_t = 0.5 * (_bx1 + _bx2), 0.5 * (_by1 + _by2)
+                    _near_s3c = bool(slot_3c_dets) and any(
+                        abs(_scx - _mcx_t) <= max(75.0, _bw * 0.9) and abs(_scy - _mcy_t) <= max(75.0, _bh * 0.9) and _scf >= 0.36
+                        for _, _, _, _, _, _scx, _scy, _scf in slot_3c_dets
+                    )
+                    if _is_multi and _rectA > 24000 and _cf < 0.68:
+                        return False
+                    if _is_multi and _rectA > 14500 and _cf < 0.30 and not _near_s3c:
                         return False
                     if (not _is_multi) and _rectA > 18000 and _cf < 0.72:
                         return False
                     # Reject giant near-square rooftop / non-car blobs in overview lots
-                    if _rectA > 8500 and max(_bw, _bh) / max(1, min(_bw, _bh)) < 1.18 and _cf < 0.75:
+                    if _rectA > 11000 and max(_bw, _bh) / max(1, min(_bw, _bh)) < 1.15 and _cf < 0.75:
                         return False
                     if max(_bw, _bh) / max(1, min(_bw, _bh)) > 3.25:
                         return False
@@ -3259,7 +3896,7 @@ def create_web_app(
                     _sub_l = luma[_by1:_by2, _bx1:_bx2]
                     if _sub_l.size < 36:
                         return False
-                    # Use O(1) integral images (not is_skid_px) so real edge cars aren't killed as landing skids
+                    # O(1) integral checks + bright-concrete vs dark-asphalt motorbike strip guard
                     _gr_r = _ii_mean(_ii_fol, _by1, _by2, _bx1, _bx2)
                     _rd_r = _ii_mean(_ii_road, _by1, _by2, _bx1, _bx2)
                     _ry0, _ry1 = max(0, _by1 - 30), min(H, _by2 + 30)
@@ -3267,35 +3904,45 @@ def create_web_app(
                     _sur_tot = max(1, (_ry1 - _ry0) * (_rx1 - _rx0) - _rectA)
                     _sur_rd_px = _ii_sum(_ii_road, _ry0, _ry1, _rx0, _rx1) - _ii_sum(_ii_road, _by1, _by2, _bx1, _bx2)
                     _rd_sur = max(0.0, float(_sur_rd_px) / float(_sur_tot))
+                    _ay0, _ay1 = max(0, _by1 - 22), min(H, _by2 + 22)
+                    _ax0, _ax1 = max(0, _bx1 - 22), min(W, _bx2 + 22)
+                    _ring_tot = max(1, (_ay1 - _ay0) * (_ax1 - _ax0) - _rectA)
+                    _bc_ring = max(0.0, float(_ii_sum(_ii_bconc, _ay0, _ay1, _ax0, _ax1) - _ii_sum(_ii_bconc, _by1, _by2, _bx1, _bx2)) / float(_ring_tot))
+                    _da_ring = max(0.0, float(_ii_sum(_ii_dasph, _ay0, _ay1, _ax0, _ax1) - _ii_sum(_ii_dasph, _by1, _by2, _bx1, _bx2)) / float(_ring_tot))
+                    _da_in = _ii_mean(_ii_dasph, _by1, _by2, _bx1, _bx2)
+                    if _has_bright_conc_lot:
+                        if _bc_ring < 0.05 and (_da_ring >= 0.20 or _da_in >= 0.34):
+                            return False
+                        if _bc_ring < 0.12 and _da_ring >= 0.28 and _cf < 0.58 and not _near_s3c:
+                            return False
+                        if _bc_ring < 0.05 and _rd_sur < 0.08:
+                            return False
+                    if _is_multi and _cf < 0.26 and not (_near_s3c or _bc_ring >= 0.10 or _rd_sur >= 0.16):
+                        return False
                     _wy0, _wy1 = max(0, _by1 - 68), min(H, _by2 + 68)
                     _wx0, _wx1 = max(0, _bx1 - 68), min(W, _bx2 + 68)
                     _rd_wide = _ii_mean(_ii_road, _wy0, _wy1, _wx0, _wx1)
-                    _r_sub, _g_sub, _b_sub = r[_by1:_by2, _bx1:_bx2], g[_by1:_by2, _bx1:_bx2], b[_by1:_by2, _bx1:_bx2]
                     _gl_r = _ii_mean(_ii_glass, max(0, _by1 - 2), min(H, _by2 + 2), max(0, _bx1 - 2), min(W, _bx2 + 2))
-                    _blue_ct = float(((_b_sub > _r_sub + 28) & (_g_sub > _r_sub + 18) & (_g_sub >= 105) & (_b_sub >= 135) & (_r_sub < 140)).mean())
-                    _teal_ct = float(((_g_sub > _r_sub + 16) & (_b_sub > _r_sub + 4) & (_g_sub >= 95) & (_r_sub < 140)).mean())
+                    _blue_ct = _ii_mean(_ii_blue_ct, _by1, _by2, _bx1, _bx2)
+                    _teal_ct = _ii_mean(_ii_teal_ct, _by1, _by2, _bx1, _bx2)
                     _max_rd_in = 0.78 if _gl_r >= 0.05 else 0.68
-                    if ((_blue_ct > 0.14 or _teal_ct > 0.18) and _gl_r < 0.06) or _gr_r > 0.30 or _rd_r > _max_rd_in:
+                    _max_gr_c = 0.42 if (_cf >= 0.24 and (_bc_ring >= 0.10 or _near_s3c)) else 0.30
+                    if ((_blue_ct > 0.14 or _teal_ct > 0.18) and _gl_r < 0.06) or _gr_r > _max_gr_c or _rd_r > _max_rd_in:
                         return False
                     _min_sur = 0.05 if (_cf >= 0.42 and _rd_wide >= 0.13) else (0.11 if _is_multi else 0.10)
                     if _rd_sur < _min_sur and _rd_wide < 0.15:
                         return False
                     _cl_r = _ii_mean(_ii_color, _by1, _by2, _bx1, _bx2)
                     _dk_r = _ii_mean(_ii_dark, _by1, _by2, _bx1, _bx2)
-                    _p10_n, _p90_n = _fast_p10_p90(_sub_l)
+                    _sub_l2 = _sub_l[::2, ::2]
+                    _p10_n, _p90_n = _fast_p10_p90(_sub_l2 if _sub_l2.size >= 16 else _sub_l)
                     _cnt = _p90_n - _p10_n
                     if _cnt < 32.0:
                         return False
                     if _is_multi and not (_gl_r >= 0.035 or _cl_r >= 0.11 or _dk_r >= 0.09 or _cf >= 0.46):
                         return False
-                    if slot_3c_dets and _rectA > 7500 and _cf < 0.62:
-                        _mcx_t, _mcy_t = 0.5 * (_bx1 + _bx2), 0.5 * (_by1 + _by2)
-                        _near_s3c = any(
-                            abs(_scx - _mcx_t) <= max(75.0, _bw * 0.9) and abs(_scy - _mcy_t) <= max(75.0, _bh * 0.9) and _scf >= 0.38
-                            for _, _, _, _, _, _scx, _scy, _scf in slot_3c_dets
-                        )
-                        if not _near_s3c:
-                            return False
+                    if slot_3c_dets and _rectA > 14500 and _cf < 0.62 and not _near_s3c:
+                        return False
                     if min(_bw, _bh) < 28 and _rectA < 2100 and _gl_r < 0.05 and _ii_mean(_ii_asph, max(0, _by1 - 10), min(H, _by2 + 10), max(0, _bx1 - 10), min(W, _bx2 + 10)) > 0.46:
                         return False
                     return True
@@ -3343,7 +3990,7 @@ def create_web_app(
                             _bx2, _by2 = int(round(float(_cm_xyxy[_mi, 2]))), int(round(float(_cm_xyxy[_mi, 3])))
                             _cf = float(_cm_conf[_mi])
                             if _is_valid_neural_car(_bx1, _by1, _bx2, _by2, _cf, _is_multi=True):
-                                _multi_cands.append([max(0, _bx1), max(0, _by1), min(W, _bx2), min(H, _by2), round(min(0.95, max(_cf, 0.48)), 2), 'yolo_multi'])
+                                _multi_cands.append([max(0, _bx1), max(0, _by1), min(W, _bx2), min(H, _by2), round(min(0.95, _cf), 2), 'yolo_multi'])
 
                 # Discard wide 2-3-car merged boxes whenever >= 2 distinct smaller individual neural cars sit inside them!
                 _comb_neural = _base_cands + _multi_cands
@@ -3351,25 +3998,31 @@ def create_web_app(
                 for _nb in _comb_neural:
                     _nw, _nh = _nb[2] - _nb[0], _nb[3] - _nb[1]
                     _na = max(1, _nw * _nh)
-                    if _nw >= 100 and _na >= 8000 and _nw >= 1.02 * _nh:
+                    if _nw >= 78 and _na >= 7600:
                         _inner_ctrs = []
                         for _sb in _comb_neural:
                             if _sb is _nb:
                                 continue
                             _sa = max(1, (_sb[2] - _sb[0]) * (_sb[3] - _sb[1]))
-                            if _sa > 0.64 * _na:
+                            if _sa > 0.72 * _na:
                                 continue
                             _ix = max(0, min(_nb[2], _sb[2]) - max(_nb[0], _sb[0]))
                             _iy = max(0, min(_nb[3], _sb[3]) - max(_nb[1], _sb[1]))
-                            if (_ix * _iy) / float(_sa) >= 0.50:
+                            if (_ix * _iy) / float(_sa) >= 0.45:
                                 _scx_i, _scy_i = 0.5 * (_sb[0] + _sb[2]), 0.5 * (_sb[1] + _sb[3])
-                                if all(math.hypot(_scx_i - ox, _scy_i - oy) >= 25.0 for ox, oy in _inner_ctrs):
+                                if all(math.hypot(_scx_i - ox, _scy_i - oy) >= 22.0 for ox, oy in _inner_ctrs):
                                     _inner_ctrs.append((_scx_i, _scy_i))
                         if len(_inner_ctrs) >= 2:
                             continue
                     _unmerged_neural.append(_nb)
 
-                _unmerged_neural.sort(key=lambda x: (1 if x[5] == 'yolo' else 0, x[4]), reverse=True)
+                _unmerged_neural.sort(
+                    key=lambda x: (
+                        2 if x[5] == 'yolo' else (1 if (x[2] - x[0]) * (x[3] - x[1]) <= 9500 else 0),
+                        x[4],
+                    ),
+                    reverse=True,
+                )
                 _kept_neural = []
                 for _mc in _unmerged_neural:
                     _ma = max(1, (_mc[2] - _mc[0]) * (_mc[3] - _mc[1]))
@@ -3382,7 +4035,7 @@ def create_web_app(
                         if _inter / max(1, _ma + _ea - _inter) > 0.36 or _inter / min(_ma, _ea) > 0.58:
                             _is_dup_m = True
                             break
-                        if _ma > 1.45 * _ea and _inter / _ea > 0.42 and _mc[4] <= _ex[4] + 0.05:
+                        if _ma > 1.45 * _ea and _inter / _ea > 0.32:
                             _is_dup_m = True
                             break
                     if not _is_dup_m:
@@ -3766,45 +4419,94 @@ def create_web_app(
                         conf = round(min(0.96, 0.76 + 0.10 * min(1.0, fill) + 0.10 * min(1.0, contrast / 140.0)), 2)
                         raw_cars.append([x, y, x + bw, y + bh, conf, ch_name])
 
-            # Distinguish 2-row and single-row high-altitude vertical-car lots from close-up FPV frames
+            # Distinguish 2-row and single-row overview vertical/angled car lots from close-up FPV frames
             vert_top, vert_bot, vert_all = [], [], []
             for b in raw_cars:
                 bw_b, bh_b = b[2] - b[0], b[3] - b[1]
                 a_b = bw_b * bh_b
                 cx_b, cy_b = 0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])
-                if 1250 <= a_b <= 6200 and bw_b <= 76 and 52 <= bh_b <= 122 and bh_b >= 1.15 * bw_b:
+                if 1150 <= a_b <= 10500 and bw_b <= 88 and 46 <= bh_b <= 145 and bh_b >= 1.08 * bw_b:
                     if all(math.hypot(cx_b - ox, cy_b - oy) >= 34.0 for ox, oy in vert_all):
                         vert_all.append((cx_b, cy_b))
-                    if cy_b <= 135 and all(math.hypot(cx_b - ox, cy_b - oy) >= 36.0 for ox, oy in vert_top):
+                    if cy_b <= 145 and all(math.hypot(cx_b - ox, cy_b - oy) >= 36.0 for ox, oy in vert_top):
                         vert_top.append((cx_b, cy_b))
-                    elif cy_b >= 205 and all(math.hypot(cx_b - ox, cy_b - oy) >= 36.0 for ox, oy in vert_bot):
+                    elif cy_b >= 200 and all(math.hypot(cx_b - ox, cy_b - oy) >= 36.0 for ox, oy in vert_bot):
                         vert_bot.append((cx_b, cy_b))
+            max_raw_a = max(((b[2]-b[0])*(b[3]-b[1]) for b in raw_cars), default=0)
+            if raw_cars:
+                _min_dims_rc = sorted(min(b[2] - b[0], b[3] - b[1]) for b in raw_cars)
+                _areas_rc0 = sorted((b[2] - b[0]) * (b[3] - b[1]) for b in raw_cars)
+                is_overview_lot = (max_raw_a < 32000) and (
+                    (len(raw_cars) >= 4 and _min_dims_rc[len(_min_dims_rc) // 3] <= 88 and _areas_rc0[len(_areas_rc0) // 2] <= 14000)
+                    or (max_raw_a < 18000)
+                )
+            else:
+                is_overview_lot = False
+            _narrow_v = [b for b in raw_cars if 24 <= (b[2] - b[0]) <= 76 and 44 <= (b[3] - b[1]) <= 145 and (b[3] - b[1]) >= 1.05 * (b[2] - b[0])]
+            est_car_w = max(36.0, min(62.0, float(np.percentile([b[2] - b[0] for b in _narrow_v], 35)))) if len(_narrow_v) >= 2 else 46.0
             has_vertical_car_rows = (len(vert_top) >= 2 and len(vert_bot) >= 2 and (len(vert_top) + len(vert_bot)) >= 5)
             has_single_vert_row = (len(vert_all) >= 3)
-            max_raw_a = max(((b[2]-b[0])*(b[3]-b[1]) for b in raw_cars), default=0)
-            is_overview_lot = (max_raw_a < 32000)
 
-            if has_vertical_car_rows or has_single_vert_row:
-                # In a vertical-car parking row, split any wide multi-car cluster (prevents merging 2 adjacent cars like Car #107)
+            if has_vertical_car_rows or has_single_vert_row or (is_overview_lot and len(raw_cars) >= 5):
+                # Split or drop wide multi-car clusters (INCLUDING yolo/yolo_multi) in vertical overview rows
                 split_raw_cars = []
+                min_wide_bw = max(76, int(round(1.48 * est_car_w)))
                 for b in raw_cars:
                     bx1, by1, bx2, by2, conf, ch_name = b
                     bw, bh = bx2 - bx1, by2 - by1
                     allow_split = (
-                        ((ch_name in ('color', 'dark') and 74 <= bw <= 390) or (ch_name == 'white' and 88 <= bw <= 260))
-                        and 45 <= bh <= 135 and bw >= 0.72 * bh
-                        and (has_vertical_car_rows or (bw >= 82 and bw <= 220 and bh >= 58))
+                        bw >= min_wide_bw
+                        and 44 <= bh <= 148
+                        and bw >= 0.76 * bh
                     )
                     if allow_split:
-                        if not (ch_name != 'white' and bx1 >= 410 and bh <= 72 and bw <= 140) and not (by1 >= 280 and 135 <= bx1 <= 290 and bh <= 78):
-                            n_split = max(2, min(7, int(round(bw / 48.0))))
-                            sw = bw / float(n_split)
-                            s_by2 = max(by2, min(132, by1 + 92)) if (ch_name == 'white' and by1 <= 55 and bh <= 65) else by2
-                            for s_i in range(n_split):
-                                sx1 = int(round(bx1 + s_i * sw))
-                                sx2 = int(round(bx1 + (s_i + 1) * sw))
-                                split_raw_cars.append([sx1, by1, sx2, s_by2, conf, ch_name])
+                        # If >= 2 narrower detections already sit inside this wide box, discard the merged container
+                        _inner_ctrs = []
+                        for _ob in raw_cars:
+                            if _ob is b:
+                                continue
+                            _obw = _ob[2] - _ob[0]
+                            _obh = _ob[3] - _ob[1]
+                            if _obw > 1.38 * est_car_w:
+                                continue
+                            _oa = max(1, _obw * _obh)
+                            _ix = max(0, min(bx2, _ob[2]) - max(bx1, _ob[0]))
+                            _iy = max(0, min(by2, _ob[3]) - max(by1, _ob[1]))
+                            if (_ix * _iy) / float(_oa) >= 0.45:
+                                _ocx, _ocy = 0.5 * (_ob[0] + _ob[2]), 0.5 * (_ob[1] + _ob[3])
+                                if all(math.hypot(_ocx - ox, _ocy - oy) >= 22.0 for ox, oy in _inner_ctrs):
+                                    _inner_ctrs.append((_ocx, _ocy))
+                        if len(_inner_ctrs) >= 2:
                             continue
+                        n_split = max(2, min(5, int(round(bw / max(36.0, est_car_w)))))
+                        sw = bw / float(n_split)
+                        s_by2 = max(by2, min(132, by1 + 92)) if (ch_name == 'white' and by1 <= 55 and bh <= 65) else by2
+                        for s_i in range(n_split):
+                            sx1 = max(0, int(round(bx1 + s_i * sw)))
+                            sx2 = min(W, int(round(bx1 + (s_i + 1) * sw)))
+                            if sx2 - sx1 < 18 or s_by2 - by1 < 24:
+                                continue
+                            if _has_black_border and _ii_mean(_ii_blk, by1, s_by2, sx1, sx2) >= 0.15:
+                                continue
+                            if _ii_mean(_ii_fol, by1, s_by2, sx1, sx2) >= 0.38:
+                                continue
+                            if _ii_mean(_ii_road, by1, s_by2, sx1, sx2) >= 0.76:
+                                continue
+                            if _has_bright_conc_lot:
+                                _sy0s, _sy1s = max(0, by1 - 20), min(H, s_by2 + 20)
+                                _sx0s, _sx1s = max(0, sx1 - 20), min(W, sx2 + 20)
+                                _sa_s = (sx2 - sx1) * (s_by2 - by1)
+                                _rt_s = max(1, (_sy1s - _sy0s) * (_sx1s - _sx0s) - _sa_s)
+                                _sbc_r = max(0.0, float(_ii_sum(_ii_bconc, _sy0s, _sy1s, _sx0s, _sx1s) - _ii_sum(_ii_bconc, by1, s_by2, sx1, sx2)) / float(_rt_s))
+                                _sda_r = max(0.0, float(_ii_sum(_ii_dasph, _sy0s, _sy1s, _sx0s, _sx1s) - _ii_sum(_ii_dasph, by1, s_by2, sx1, sx2)) / float(_rt_s))
+                                _sda_i = _ii_mean(_ii_dasph, by1, s_by2, sx1, sx2)
+                                if _sbc_r < 0.04 and (_sda_i >= 0.28 or _sda_r >= 0.24):
+                                    continue
+                            _sub_sl = luma[by1:s_by2:2, sx1:sx2:2]
+                            _sp10, _sp90 = _fast_p10_p90(_sub_sl if _sub_sl.size >= 16 else luma[by1:s_by2, sx1:sx2])
+                            if (_sp90 - _sp10) >= 38.0:
+                                split_raw_cars.append([sx1, by1, sx2, s_by2, conf, ch_name])
+                        continue
                     split_raw_cars.append(b)
                 raw_cars = split_raw_cars
             elif len(raw_cars) > 1 and max_raw_a >= 7500:
@@ -3812,15 +4514,18 @@ def create_web_app(
                 min_keep_a = max_raw_a * 0.24 if max_raw_a >= 32000 else 1800.0
                 raw_cars = [b for b in raw_cars if (b[2]-b[0])*(b[3]-b[1]) >= min_keep_a]
 
-            # Reject outlier mega-boxes (e.g. building roofs or 3-car merged blobs) when >= 3 normal cars establish lot scale
-            if len(raw_cars) >= 4:
-                _areas_rc = sorted((b[2] - b[0]) * (b[3] - b[1]) for b in raw_cars)
-                _med_a_rc = float(_areas_rc[len(_areas_rc) // 2])
-                if _med_a_rc <= 5500.0:
-                    raw_cars = [
-                        b for b in raw_cars
-                        if not (((b[2] - b[0]) * (b[3] - b[1])) > max(10500.0, 3.2 * _med_a_rc) and b[4] < 0.80)
-                    ]
+            # Reject outlier mega-boxes (e.g. building roofs or 3-car merged blobs) when >= 4 cars establish lot scale
+            if is_overview_lot and len(raw_cars) >= 4:
+                _norm_areas = sorted((b[2] - b[0]) * (b[3] - b[1]) for b in raw_cars if (b[2] - b[0]) * (b[3] - b[1]) <= 10500)
+                if len(_norm_areas) >= 3:
+                    _med_a_rc = float(_norm_areas[len(_norm_areas) // 2])
+                else:
+                    _areas_all = sorted((b[2] - b[0]) * (b[3] - b[1]) for b in raw_cars)
+                    _med_a_rc = float(_areas_all[len(_areas_all) // 2])
+                raw_cars = [
+                    b for b in raw_cars
+                    if ((b[2] - b[0]) * (b[3] - b[1])) <= max(12500.0, 2.7 * _med_a_rc)
+                ]
 
             # Prefer individual neural YOLO detections first so merged multi-car CV blobs never swallow crisp YOLO cars
             raw_cars.sort(
@@ -3940,22 +4645,32 @@ def create_web_app(
             num_p, labels_p, stats_p, _ = cv2.connectedComponentsWithStats(paint_mask)
             paint_corners = []
             clean_paint = np.zeros_like(paint_mask)
-            for i in range(1, num_p):
+            if num_p > 1:
+                _st_a = stats_p[1:, cv2.CC_STAT_AREA]
+                _st_w = stats_p[1:, cv2.CC_STAT_WIDTH]
+                _st_h = stats_p[1:, cv2.CC_STAT_HEIGHT]
+                _st_span = np.maximum(_st_w, _st_h)
+                _valid_p_ids = np.nonzero((_st_span >= 11) & (_st_a >= 16) & (_st_a <= 850) & (_st_w <= 160) & (_st_h <= 160))[0] + 1
+            else:
+                _valid_p_ids = ()
+            for i in _valid_p_ids:
+                i = int(i)
                 x, y, bw, bh, area = [int(v) for v in stats_p[i]]
                 span = max(bw, bh)
                 fill = area / max(1, bw * bh)
-                if span >= 11 and 16 <= area <= 850 and bw <= 160 and bh <= 160 and fill <= 0.58:
+                if fill <= 0.58:
                     if is_skid(x, y, x+bw-1, y+bh-1, bw, bh, bw*bh): continue
                     if (x <= 65 or x + bw >= W - 85) and bh >= 52 and bw <= 22:
                         continue
                     ex0, ey0 = max(0, x - 4), max(0, y - 4)
                     ex1, ey1 = min(W, x + bw + 4), min(H, y + bh + 4)
-                    if road_mask[ey0:ey1, ex0:ex1].mean() >= 0.30 and grass_mask[ey0:ey1, ex0:ex1].mean() <= 0.08:
+                    if (not _has_black_border or _ii_mean(_ii_blk, ey0, ey1, ex0, ex1) <= 0.08) and _ii_mean(_ii_road, ey0, ey1, ex0, ex1) >= 0.30 and _ii_mean(_ii_fol, ey0, ey1, ex0, ex1) <= 0.08:
                         sub_m = (labels_p[y:y+bh, x:x+bw] == i)
                         # Reject weathered concrete speckles when no cars are present (image_36797c.jpg)
-                        max_diff_blob = float((luma[y:y+bh, x:x+bw][sub_m] - bg21[y:y+bh, x:x+bw][sub_m]).max())
-                        if len(kept_cars) == 0 and max_diff_blob < 29.0:
-                            continue
+                        if len(kept_cars) == 0:
+                            max_diff_blob = float((luma[y:y+bh, x:x+bw][sub_m] - bg21[y:y+bh, x:x+bw][sub_m]).max())
+                            if max_diff_blob < 29.0:
+                                continue
                         clean_paint[y:y+bh, x:x+bw][sub_m] = 1
                         ys, xs = np.nonzero(sub_m)
                         xs = xs.astype(np.float32) + x
@@ -3975,11 +4690,13 @@ def create_web_app(
 
             clean_paint_dil = cv2.dilate(clean_paint, np.ones((5, 5), np.uint8))
             snap_paint_clean = (snap_paint > 0) | (clean_paint > 0)
-            _sp_y, _sp_x = np.nonzero(snap_paint_clean)
-            if _sp_x.size > 0:
+            _sp_y2, _sp_x2 = np.nonzero(snap_paint_clean[::2, ::2])
+            if _sp_x2.size > 0:
+                _sp_x = (_sp_x2 * 2).astype(np.float32)
+                _sp_y = (_sp_y2 * 2).astype(np.float32)
                 _sp_ord = np.argsort(_sp_x, kind='mergesort')
-                _sp_x_s = _sp_x[_sp_ord].astype(np.float32)
-                _sp_y_s = _sp_y[_sp_ord].astype(np.float32)
+                _sp_x_s = _sp_x[_sp_ord]
+                _sp_y_s = _sp_y[_sp_ord]
             else:
                 _sp_x_s = np.empty(0, dtype=np.float32)
                 _sp_y_s = np.empty(0, dtype=np.float32)
@@ -4007,7 +4724,7 @@ def create_web_app(
 
             def _snap_edge_ridge_peak(samples, cur_val, min_hits=4, max_shift=7.5):
                 n_s = len(samples)
-                if n_s < min_hits:
+                if n_s < max(2, min_hits // 2):
                     return float(cur_val)
                 min_v = float(np.min(samples))
                 max_v = float(np.max(samples))
@@ -4043,18 +4760,28 @@ def create_web_app(
             # Exclude flat white screenshot HUD banners at top-left so car PCA under HUD overlays stays true to the vehicle body
             if int(np.count_nonzero((luma[:62, :290] >= 240) & (chr_c[:62, :290] <= 12))) >= 3200:
                 fg_car_mask[:62, :290][(luma[:62, :290] >= 236) & (chr_c[:62, :290] <= 16)] = 0
+            if kept_cars and not is_overview_lot:
+                _kc_areas = sorted((c[2] - c[0]) * (c[3] - c[1]) for c in kept_cars)
+                _kc_mins = sorted(min(c[2] - c[0], c[3] - c[1]) for c in kept_cars)
+                if (
+                    len(kept_cars) >= 4
+                    and _kc_areas[-1] < 22000
+                    and _kc_mins[len(_kc_mins) // 2] <= 84
+                    and _kc_areas[len(_kc_areas) // 2] <= 11500
+                ):
+                    is_overview_lot = True
             raw_car_orient = []
             for idx_c, c in enumerate(kept_cars):
                 x1, y1, x2, y2, conf, ch = c
                 bw, bh = x2 - x1, y2 - y1
                 mcx, mcy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
                 sub_fg = (white_mask[y1:y2, x1:x2] | glass_mask[y1:y2, x1:x2]) if ch == 'white' else fg_car_mask[y1:y2, x1:x2]
-                ys, xs = np.nonzero(sub_fg)
+                ys, xs = np.nonzero(sub_fg[::2, ::2])
                 elong = max(bw, bh) / max(1.0, min(bw, bh))
                 u11 = 0.0
-                if len(xs) >= 20:
-                    xs_f = xs.astype(np.float32) + x1
-                    ys_f = ys.astype(np.float32) + y1
+                if len(xs) >= 8:
+                    xs_f = xs.astype(np.float32) * 2.0 + x1
+                    ys_f = ys.astype(np.float32) * 2.0 + y1
                     mx, my = float(xs_f.mean()), float(ys_f.mean())
                     u20 = float(((xs_f - mx)**2).mean())
                     u02 = float(((ys_f - my)**2).mean())
@@ -4103,40 +4830,123 @@ def create_web_app(
                 vx, vy = math.cos(theta_pca), math.sin(theta_pca)
                 if vy < 0 or (abs(vy) < 1e-4 and vx < 0):
                     vx, vy = -vx, -vy
+                is_clipped_box = (y1 <= 8 or y2 >= H - 8 or x1 <= valid_x_min + 8 or x2 >= valid_x_max - 8)
                 raw_car_orient.append({
                     'mcx': mcx, 'mcy': mcy, 'bw': bw, 'bh': bh, 'area': bw * bh,
-                    'vx': vx, 'vy': vy, 'elong': elong, 'xs_f': xs_f, 'ys_f': ys_f
+                    'vx': vx, 'vy': vy, 'elong': elong, 'xs_f': xs_f, 'ys_f': ys_f,
+                    'is_clipped': is_clipped_box,
                 })
 
-            # Row-Smooth Orientation Regularization: keep adjacent stalls in the same parking row cleanly parallel
-            if len(raw_car_orient) >= 3:
+            # Lot-wide dominant stall axis via coherent mode cluster from unclipped elongated cars & divider stems
+            _lot_cands = []
+            for _ro in raw_car_orient:
+                if not _ro['is_clipped'] and _ro['elong'] >= 1.24 and _ro['area'] < 12500:
+                    _lvx, _lvy = _ro['vx'], _ro['vy']
+                    if _lvy < 0 or (abs(_lvy) < 1e-4 and _lvx < 0):
+                        _lvx, _lvy = -_lvx, -_lvy
+                    _lot_cands.append((_lvx, _lvy))
+            _n_car_cands = len(_lot_cands)
+            for _, _, _svx0, _svy0, _slen in stem_hints:
+                if _slen >= 26.0:
+                    _svx1, _svy1 = _svx0, _svy0
+                    if _svy1 < 0 or (abs(_svy1) < 1e-4 and _svx1 < 0):
+                        _svx1, _svy1 = -_svx1, -_svy1
+                    if _n_car_cands > 0 and not any(abs(_svx1 * _cx0 + _svy1 * _cy0) >= 0.70 for _cx0, _cy0 in _lot_cands[:_n_car_cands]):
+                        continue
+                    _lot_cands.append((_svx1, _svy1))
+            _best_cl = []
+            for _cvx, _cvy in _lot_cands:
+                _cl = [(_vx0, _vy0) for _vx0, _vy0 in _lot_cands if abs(_vx0 * _cvx + _vy0 * _cvy) >= 0.92]
+                if len(_cl) > len(_best_cl):
+                    _best_cl = _cl
+            has_lot_axis = (
+                len(_best_cl) >= 2
+                and (len(_lot_cands) < 4 or len(_best_cl) >= max(2, int(0.45 * len(_lot_cands))))
+            )
+            if has_lot_axis:
+                _ax0, _ay0 = _best_cl[0]
+                _aligned_cl = [
+                    ((-_vx0, -_vy0) if (_vx0 * _ax0 + _vy0 * _ay0 < 0.0) else (_vx0, _vy0))
+                    for _vx0, _vy0 in _best_cl
+                ]
+                lot_vx = float(np.median([p[0] for p in _aligned_cl]))
+                lot_vy = float(np.median([p[1] for p in _aligned_cl]))
+                _ln = max(1e-5, math.hypot(lot_vx, lot_vy))
+                lot_vx, lot_vy = lot_vx / _ln, lot_vy / _ln
+                if lot_vy < 0 or (abs(lot_vy) < 1e-4 and lot_vx < 0):
+                    lot_vx, lot_vy = -lot_vx, -lot_vy
+            else:
+                lot_vx, lot_vy = 0.0, 1.0
+
+            # Row-Smooth Orientation Regularization & Clipped-Edge Orientation Lock
+            if raw_car_orient and (len(raw_car_orient) >= 3 or has_lot_axis):
                 _smoothed_v = []
                 for _i_ro, _ro in enumerate(raw_car_orient):
-                    if _ro['area'] >= 16000:
+                    if (not is_overview_lot) and _ro['area'] >= 16000:
                         _smoothed_v.append((_ro['vx'], _ro['vy']))
                         continue
-                    _rvx_list, _rvy_list = [_ro['vx']], [_ro['vy']]
+                    _rvx_list, _rvy_list = [], []
                     for _j_ro, _rn in enumerate(raw_car_orient):
-                        if _j_ro == _i_ro or _rn['area'] < 950 or _rn['area'] >= 16000:
+                        if _j_ro == _i_ro or _rn['is_clipped'] or _rn['elong'] < 1.22 or _rn['area'] < 950 or _rn['area'] >= 16000:
                             continue
-                        if abs(_rn['mcy'] - _ro['mcy']) <= 56.0 and abs(_rn['mcx'] - _ro['mcx']) <= 360.0:
+                        if abs(_rn['mcy'] - _ro['mcy']) <= 68.0 and abs(_rn['mcx'] - _ro['mcx']) <= 240.0:
                             _nvx, _nvy = _rn['vx'], _rn['vy']
-                            if _nvx * _ro['vx'] + _nvy * _ro['vy'] < 0:
+                            if has_lot_axis and (_nvx * lot_vx + _nvy * lot_vy < 0):
+                                _nvx, _nvy = -_nvx, -_nvy
+                            elif (not has_lot_axis) and (_nvx * _ro['vx'] + _nvy * _ro['vy'] < 0):
                                 _nvx, _nvy = -_nvx, -_nvy
                             _rvx_list.append(_nvx)
                             _rvy_list.append(_nvy)
-                    if len(_rvx_list) >= 3:
+                    _ref_vx, _ref_vy = _ro['vx'], _ro['vy']
+                    _used_row_ref = False
+                    if len(_rvx_list) >= 2:
                         _mvx = float(np.median(_rvx_list))
                         _mvy = float(np.median(_rvy_list))
-                        _bvx = 0.80 * _mvx + 0.20 * _ro['vx']
-                        _bvy = 0.80 * _mvy + 0.20 * _ro['vy']
-                        _bn = max(1e-5, math.hypot(_bvx, _bvy))
-                        _bvx, _bvy = _bvx / _bn, _bvy / _bn
-                        if _bvy < 0 or (abs(_bvy) < 1e-4 and _bvx < 0):
-                            _bvx, _bvy = -_bvx, -_bvy
-                        _smoothed_v.append((_bvx, _bvy))
+                        _mn = max(1e-5, math.hypot(_mvx, _mvy))
+                        _rmx, _rmy = _mvx / _mn, _mvy / _mn
+                        if _rmy < 0 or (abs(_rmy) < 1e-4 and _rmx < 0):
+                            _rmx, _rmy = -_rmx, -_rmy
+                        _coh_cnt = sum(1 for _ax, _ay in zip(_rvx_list, _rvy_list) if abs(_ax * _rmx + _ay * _rmy) >= 0.94)
+                        if _coh_cnt >= 2 and ((not (is_overview_lot and has_lot_axis)) or abs(_rmx * lot_vx + _rmy * lot_vy) >= 0.92 or _coh_cnt >= 3):
+                            _ref_vx, _ref_vy = _rmx, _rmy
+                            _used_row_ref = True
+                        elif is_overview_lot and has_lot_axis:
+                            _ref_vx, _ref_vy = lot_vx, lot_vy
+                    elif is_overview_lot and has_lot_axis:
+                        _ref_vx, _ref_vy = lot_vx, lot_vy
+                    if _ref_vy < 0 or (abs(_ref_vy) < 1e-4 and _ref_vx < 0):
+                        _ref_vx, _ref_vy = -_ref_vx, -_ref_vy
+                    _own_vx, _own_vy = _ro['vx'], _ro['vy']
+                    if _own_vx * _ref_vx + _own_vy * _ref_vy < 0:
+                        _own_vx, _own_vy = -_own_vx, -_own_vy
+                    _dot_rl = abs(_own_vx * _ref_vx + _own_vy * _ref_vy)
+                    if is_overview_lot and has_lot_axis and (_ro['is_clipped'] or _ro['elong'] < 1.26):
+                        if _dot_rl < 0.85:
+                            _bvx, _bvy = _ref_vx, _ref_vy
+                        else:
+                            _bvx = 0.90 * _ref_vx + 0.10 * _own_vx
+                            _bvy = 0.90 * _ref_vy + 0.10 * _own_vy
+                    elif is_overview_lot and has_lot_axis and _dot_rl < 0.96:
+                        _peer_agree_cnt = sum(
+                            1 for _j2, _rn2 in enumerate(raw_car_orient)
+                            if _j2 != _i_ro and (not _rn2['is_clipped']) and _rn2['elong'] >= 1.45 and _rn2['area'] < 12500
+                            and math.hypot(_rn2['mcx'] - _ro['mcx'], _rn2['mcy'] - _ro['mcy']) <= 220.0
+                            and abs(_rn2['vx'] * _own_vx + _rn2['vy'] * _own_vy) >= 0.92
+                        )
+                        if _peer_agree_cnt >= 2:
+                            _bvx, _bvy = _own_vx, _own_vy
+                        else:
+                            _bvx, _bvy = _ref_vx, _ref_vy
+                    elif _used_row_ref:
+                        _bvx = 0.80 * _ref_vx + 0.20 * _own_vx
+                        _bvy = 0.80 * _ref_vy + 0.20 * _own_vy
                     else:
-                        _smoothed_v.append((_ro['vx'], _ro['vy']))
+                        _bvx, _bvy = _own_vx, _own_vy
+                    _bn = max(1e-5, math.hypot(_bvx, _bvy))
+                    _bvx, _bvy = _bvx / _bn, _bvy / _bn
+                    if _bvy < 0 or (abs(_bvy) < 1e-4 and _bvx < 0):
+                        _bvx, _bvy = -_bvx, -_bvy
+                    _smoothed_v.append((_bvx, _bvy))
                 for _i_ro, (_svx, _svy) in enumerate(_smoothed_v):
                     raw_car_orient[_i_ro]['vx'] = _svx
                     raw_car_orient[_i_ro]['vy'] = _svy
@@ -4150,18 +4960,31 @@ def create_web_app(
                 return (float(p2[:, 0].min()), float(p2[:, 1].min()), float(p2[:, 0].max()), float(p2[:, 1].max()))
 
             def _is_slot_dup(poly_pts, a_new, dist_thresh=55.0, iou_thresh=0.18):
-                cand_p = np.array(poly_pts, dtype=np.float32)
-                cand_c = np.mean(cand_p, axis=0)
-                cb = _poly_bb(cand_p)
+                cand_xs = [p[0] for p in poly_pts]
+                cand_ys = [p[1] for p in poly_pts]
+                n_p = float(len(poly_pts))
+                cand_cx = sum(cand_xs) / n_p
+                cand_cy = sum(cand_ys) / n_p
+                cb0, cb1, cb2, cb3 = min(cand_xs), min(cand_ys), max(cand_xs), max(cand_ys)
+                cand_p = None
                 for s in computed_slots:
-                    sp = np.array(s['polygon_xy'], dtype=np.float32)
-                    sa = max(1.0, float(cv2.contourArea(sp)))
-                    sc = np.mean(sp, axis=0)
-                    if float(np.linalg.norm(cand_c - sc)) < dist_thresh:
-                        return True
-                    sb = _poly_bb(sp)
-                    if cb[2] < sb[0] or sb[2] < cb[0] or cb[3] < sb[1] or sb[3] < cb[1]:
+                    s_pts = s['polygon_xy']
+                    s_xs = [p[0] for p in s_pts]
+                    s_ys = [p[1] for p in s_pts]
+                    ns_p = float(len(s_pts))
+                    scx = sum(s_xs) / ns_p
+                    scy = sum(s_ys) / ns_p
+                    if abs(cand_cx - scx) >= 140.0 and abs(cand_cy - scy) >= 140.0:
                         continue
+                    if math.hypot(cand_cx - scx, cand_cy - scy) < dist_thresh:
+                        return True
+                    sb0, sb1, sb2, sb3 = min(s_xs), min(s_ys), max(s_xs), max(s_ys)
+                    if cb2 < sb0 or sb2 < cb0 or cb3 < sb1 or sb3 < cb1:
+                        continue
+                    if cand_p is None:
+                        cand_p = np.array(poly_pts, dtype=np.float32)
+                    sp = np.array(s_pts, dtype=np.float32)
+                    sa = max(1.0, float(cv2.contourArea(sp)))
                     inter, _ = cv2.intersectConvexConvex(cand_p, sp)
                     if float(inter) / min(a_new, sa) > iou_thresh:
                         return True
@@ -4172,7 +4995,7 @@ def create_web_app(
                 info_c = raw_car_orient[idx_c]
                 mcx, mcy = info_c['mcx'], info_c['mcy']
                 xs_f, ys_f = info_c['xs_f'], info_c['ys_f']
-                is_closeup_car = (info_c['area'] >= 18000 or max(info_c['bw'], info_c['bh']) >= 235)
+                is_closeup_car = (not is_overview_lot) and (info_c['area'] >= 18000 or max(info_c['bw'], info_c['bh']) >= 235)
 
                 has_nearby_paint = (len(kept_cars) >= 2 or is_closeup_car)
                 for pc in paint_corners:
@@ -4185,7 +5008,7 @@ def create_web_app(
 
                 ref_vx, ref_vy = info_c['vx'], info_c['vy']
                 sum_vx, sum_vy = 0.0, 0.0
-                if not is_closeup_car:
+                if (not is_closeup_car) and not (is_overview_lot and has_lot_axis):
                     for idx_n, info_n in enumerate(raw_car_orient):
                         dist = math.hypot(info_n['mcx'] - mcx, info_n['mcy'] - mcy)
                         if dist <= 135.0 and abs(info_n['mcy'] - mcy) <= 80.0:
@@ -4227,7 +5050,7 @@ def create_web_app(
                             row_wx += (dx / dist) * (2.0 if dist <= 95.0 else 1.0)
                             row_wy += (dy / dist) * (2.0 if dist <= 95.0 else 1.0)
 
-                if (not has_vertical_car_rows) and len(neighbor_spacings) >= 1 and math.hypot(row_wx, row_wy) >= 0.70:
+                if (not is_overview_lot) and (not has_vertical_car_rows) and len(neighbor_spacings) >= 1 and math.hypot(row_wx, row_wy) >= 0.70:
                     nrm = math.hypot(row_wx, row_wy)
                     r_wx, r_wy = row_wx / nrm, row_wy / nrm
                     r_vx, r_vy = -r_wy, r_wx
@@ -4244,6 +5067,7 @@ def create_web_app(
 
                 if stem_hints:
                     s_vx, s_vy, s_w = 0.0, 0.0, 0.0
+                    _min_stem_dot = 0.95 if (is_overview_lot and has_lot_axis) else 0.92
                     for scx, scy, svx0, svy0, slen in stem_hints:
                         sd = math.hypot(scx - mcx, scy - mcy)
                         if sd > 95.0:
@@ -4252,15 +5076,16 @@ def create_web_app(
                         dot = svx * vx + svy * vy
                         if dot < 0:
                             svx, svy, dot = -svx, -svy, -dot
-                        if dot >= 0.92:
+                        if dot >= _min_stem_dot:
                             w_st = (slen / max(18.0, sd + 18.0)) * (dot * dot)
                             s_vx += svx * w_st
                             s_vy += svy * w_st
                             s_w += w_st
                     if s_w > 0.0 and math.hypot(s_vx, s_vy) > 1e-3:
                         sn = math.hypot(s_vx, s_vy)
-                        vx = 0.28 * vx + 0.72 * (s_vx / sn)
-                        vy = 0.28 * vy + 0.72 * (s_vy / sn)
+                        _w_cur = 0.65 if (is_overview_lot and has_lot_axis) else 0.28
+                        vx = _w_cur * vx + (1.0 - _w_cur) * (s_vx / sn)
+                        vy = _w_cur * vy + (1.0 - _w_cur) * (s_vy / sn)
                         n3 = math.hypot(vx, vy)
                         vx, vy = vx / n3, vy / n3
                         if vy < 0 or (abs(vy) < 1e-4 and vx < 0):
@@ -4271,8 +5096,10 @@ def create_web_app(
                 dv = (xs_f - mcx) * vx + (ys_f - mcy) * vy
 
                 if is_closeup_car:
-                    u0, u1 = float(np.percentile(du, 2)) - 4.0, float(np.percentile(du, 98)) + 4.0
-                    v0, v1 = float(np.percentile(dv, 1)) - 5.0, float(np.percentile(dv, 99)) + 5.0
+                    _du_p = np.percentile(du, (2, 98))
+                    _dv_p = np.percentile(dv, (1, 99))
+                    u0, u1 = float(_du_p[0]) - 4.0, float(_du_p[1]) + 4.0
+                    v0, v1 = float(_dv_p[0]) - 5.0, float(_dv_p[1]) + 5.0
                     # Ensure u is the narrower car width axis and v is the longer car length axis!
                     if (u1 - u0) > 1.15 * (v1 - v0):
                         vx, vy, wx, wy = -wx, -wy, vx, vy
@@ -4281,19 +5108,34 @@ def create_web_app(
                         wx, wy = vy, -vx
                         du = (xs_f - mcx) * wx + (ys_f - mcy) * wy
                         dv = (xs_f - mcx) * vx + (ys_f - mcy) * vy
-                        u0, u1 = float(np.percentile(du, 2)) - 4.0, float(np.percentile(du, 98)) + 4.0
-                        v0, v1 = float(np.percentile(dv, 1)) - 5.0, float(np.percentile(dv, 99)) + 5.0
+                        _du_p = np.percentile(du, (2, 98))
+                        _dv_p = np.percentile(dv, (1, 99))
+                        u0, u1 = float(_du_p[0]) - 4.0, float(_du_p[1]) + 4.0
+                        v0, v1 = float(_dv_p[0]) - 5.0, float(_dv_p[1]) + 5.0
                 else:
-                    if has_vertical_car_rows or p50 < 150.0 or p75 < 180.0:
+                    if is_overview_lot:
+                        max_hu = min(38.0, max(21.0, 0.54 * est_car_w + 2.0))
+                        max_hv = 72.0
+                        _du_p = np.percentile(du, (4, 96))
+                        _dv_p = np.percentile(dv, (2, 98))
+                        u0 = max(-max_hu, float(_du_p[0]) - 1.5)
+                        u1 = min(max_hu, float(_du_p[1]) + 1.5)
+                        v0 = max(-max_hv, float(_dv_p[0]) - 2.5)
+                        v1 = min(max_hv, float(_dv_p[1]) + 2.5)
+                    elif has_vertical_car_rows or p50 < 150.0 or p75 < 180.0:
                         max_hu = min(29.0, 0.48 * min(info_c['bw'], info_c['bh']) + 3.0) if min(info_c['bw'], info_c['bh']) <= 45 else 29.0
-                        u0, u1 = max(-max_hu, float(np.percentile(du, 4)) - 1.5), min(max_hu, float(np.percentile(du, 96)) + 1.5)
-                        v0, v1 = max(-68.0, float(np.percentile(dv, 2)) - 2.5), min(68.0, float(np.percentile(dv, 98)) + 2.5)
+                        _du_p = np.percentile(du, (4, 96))
+                        _dv_p = np.percentile(dv, (2, 98))
+                        u0, u1 = max(-max_hu, float(_du_p[0]) - 1.5), min(max_hu, float(_du_p[1]) + 1.5)
+                        v0, v1 = max(-68.0, float(_dv_p[0]) - 2.5), min(68.0, float(_dv_p[1]) + 2.5)
                     else:
                         max_hu = 48.0 if info_c['area'] >= 4200 else 32.0
                         max_hv = 108.0 if info_c['area'] >= 4200 else 72.0
-                        u0, u1 = max(-max_hu, float(np.percentile(du, 3)) - 2.0), min(max_hu, float(np.percentile(du, 97)) + 2.0)
-                        v0, v1 = max(-max_hv, float(np.percentile(dv, 2)) - 3.0), min(max_hv, float(np.percentile(dv, 98)) + 3.0)
-                    if (not has_vertical_car_rows) and p50 >= 150.0 and p75 >= 180.0 and info_c['area'] >= 4200:
+                        _du_p = np.percentile(du, (3, 97))
+                        _dv_p = np.percentile(dv, (2, 98))
+                        u0, u1 = max(-max_hu, float(_du_p[0]) - 2.0), min(max_hu, float(_du_p[1]) + 2.0)
+                        v0, v1 = max(-max_hv, float(_dv_p[0]) - 3.0), min(max_hv, float(_dv_p[1]) + 3.0)
+                    if (not is_overview_lot) and (not has_vertical_car_rows) and p50 >= 150.0 and p75 >= 180.0 and info_c['area'] >= 4200:
                         if (u1 - u0) > 1.10 * (v1 - v0):
                             vx, vy, wx, wy = -wx, -wy, vx, vy
                             if vy < 0 or (abs(vy) < 1e-4 and vx < 0):
@@ -4301,8 +5143,10 @@ def create_web_app(
                             wx, wy = vy, -vx
                             du = (xs_f - mcx) * wx + (ys_f - mcy) * wy
                             dv = (xs_f - mcx) * vx + (ys_f - mcy) * vy
-                            u0, u1 = max(-max_hu, float(np.percentile(du, 3)) - 2.0), min(max_hu, float(np.percentile(du, 97)) + 2.0)
-                            v0, v1 = max(-max_hv, float(np.percentile(dv, 2)) - 3.0), min(max_hv, float(np.percentile(dv, 98)) + 3.0)
+                            _du_p = np.percentile(du, (3, 97))
+                            _dv_p = np.percentile(dv, (2, 98))
+                            u0, u1 = max(-max_hu, float(_du_p[0]) - 2.0), min(max_hu, float(_du_p[1]) + 2.0)
+                            v0, v1 = max(-max_hv, float(_dv_p[0]) - 3.0), min(max_hv, float(_dv_p[1]) + 3.0)
                         # Ensure v0..v1 and u0..u1 cover the full merged vehicle box (including metallic silver roof/trunk)
                         half_L = min(max_hv, 0.48 * max(info_c['bw'], info_c['bh']))
                         half_W = min(max_hu, max(34.0, 0.38 * min(info_c['bw'], info_c['bh'])))
@@ -4359,6 +5203,11 @@ def create_web_app(
                     v0 = _snap_edge_ridge_peak(pv[mT], v0, 4, max_sh + 1.0)
                     mB = (pv >= v1 - 5.0) & (pv <= v1 + snap_tol) & (pu >= u0 - 5.0) & (pu <= u1 + 5.0)
                     v1 = _snap_edge_ridge_peak(pv[mB], v1, 4, max_sh + 1.0)
+                if is_overview_lot and (u1 - u0) > 1.08 * (v1 - v0):
+                    _max_hu_ov = min(38.0, max(21.0, 0.54 * est_car_w + 2.0))
+                    if (u1 - u0) > max(64.0, 2.1 * _max_hu_ov):
+                        _mu_ov = 0.5 * (u0 + u1)
+                        u0, u1 = _mu_ov - _max_hu_ov, _mu_ov + _max_hu_ov
 
                 pts_640_car = [
                     [mcx + u0 * wx + v0 * vx, mcy + u0 * wy + v0 * vy],
@@ -4366,6 +5215,18 @@ def create_web_app(
                     [mcx + u1 * wx + v1 * vx, mcy + u1 * wy + v1 * vy],
                     [mcx + u0 * wx + v1 * vx, mcy + u0 * wy + v1 * vy],
                 ]
+                _car_bb_x0 = max(0, int(math.floor(min(p[0] for p in pts_640_car))))
+                _car_bb_y0 = max(0, int(math.floor(min(p[1] for p in pts_640_car))))
+                _car_bb_x1 = min(W, int(math.ceil(max(p[0] for p in pts_640_car))))
+                _car_bb_y1 = min(H, int(math.ceil(max(p[1] for p in pts_640_car))))
+                if _car_bb_x1 > _car_bb_x0 and _car_bb_y1 > _car_bb_y0:
+                    if (_has_black_border and _ii_mean(_ii_blk, _car_bb_y0, _car_bb_y1, _car_bb_x0, _car_bb_x1) > 0.15) or _ii_mean(_ii_fol, _car_bb_y0, _car_bb_y1, _car_bb_x0, _car_bb_x1) > 0.36:
+                        continue
+                    _sub_rd_c = _ii_mean(_ii_road, _car_bb_y0, _car_bb_y1, _car_bb_x0, _car_bb_x1)
+                    _sub_gl_c = _ii_mean(_ii_glass, _car_bb_y0, _car_bb_y1, _car_bb_x0, _car_bb_x1)
+                    _sub_cl_c = _ii_mean(_ii_color, _car_bb_y0, _car_bb_y1, _car_bb_x0, _car_bb_x1)
+                    if _sub_rd_c > 0.72 and _sub_gl_c < 0.04 and _sub_cl_c < 0.08:
+                        continue
                 poly = [[round(p[0] * scaleX, 1), round(p[1] * scaleY, 1)] for p in pts_640_car]
                 pts_1280_car = np.array(poly, dtype=np.float32)
                 a_car_poly = max(1.0, float(cv2.contourArea(pts_1280_car)))
@@ -4373,7 +5234,7 @@ def create_web_app(
                 # Allow tight adjacent slots to enter _nms_slots (which trims half-planes to 0% overlap!)
                 # and never drop a verified neural YOLO car from final_kept_cars
                 if a_car_poly < 2200.0 or a_car_poly > max_car_poly_a or _is_slot_dup(poly, a_car_poly, dist_thresh=38.0, iou_thresh=0.45):
-                    if ch in ('yolo', 'yolo_multi'):
+                    if ch in ('yolo', 'yolo_multi') and info_c['area'] <= 8500:
                         final_kept_cars.append(list(c))
                     continue
 
@@ -4536,11 +5397,19 @@ def create_web_app(
                             roi_gl = float(np.count_nonzero(glass_mask[by0:by1, bx0:bx1][sub_m > 0])) / area_p
                             roi_cl = float(np.count_nonzero(color_mask[by0:by1, bx0:bx1][sub_m > 0])) / area_p
                             roi_drk = float(np.count_nonzero((luma[by0:by1, bx0:bx1] < conc_lo - 18)[sub_m > 0])) / area_p
+                            roi_asph = float(np.count_nonzero(asphalt_mask[by0:by1, bx0:bx1][sub_m > 0])) / area_p
                             p10_r, p90_r = _fast_p10_p90(roi_l)
                             contrast_r = p90_r - p10_r
-                            _min_gl_lat = 0.11 if _n_yolo_cars >= 4 else 0.08
-                            _min_cnt_lat = 58.0 if _n_yolo_cars >= 4 else 52.0
-                            if roi_gr <= 0.14 and roi_rd <= 0.48 and contrast_r >= _min_cnt_lat and (roi_gl >= _min_gl_lat or (_n_yolo_cars < 4 and (roi_cl >= 0.18 or roi_drk >= 0.22))):
+                            _min_gl_lat = 0.14 if _n_yolo_cars >= 3 else 0.08
+                            _min_cnt_lat = 62.0 if _n_yolo_cars >= 3 else 52.0
+                            _lat_in_bounds = (valid_x_min + 22 <= ccx <= valid_x_max - 22 and valid_y_min + 16 <= ccy <= valid_y_max - 16)
+                            _lat_paint_ok = True
+                            if _n_yolo_cars >= 3:
+                                _lp0, _lp1, _lp2, _lp3 = pts_640
+                                _v_lat_L = sample_strip_ratio(clean_paint_dil, _lp0[0], _lp0[1], _lp3[0], _lp3[1], n_pts=12, half_w=4)
+                                _v_lat_R = sample_strip_ratio(clean_paint_dil, _lp1[0], _lp1[1], _lp2[0], _lp2[1], n_pts=12, half_w=4)
+                                _lat_paint_ok = (_v_lat_L >= 0.16 or _v_lat_R >= 0.16) and roi_asph <= 0.22 and roi_gr <= 0.10 and roi_rd <= 0.42
+                            if _lat_in_bounds and _lat_paint_ok and roi_gr <= 0.14 and roi_rd <= 0.48 and contrast_r >= _min_cnt_lat and (roi_gl >= _min_gl_lat or (_n_yolo_cars < 3 and (roi_cl >= 0.18 or roi_drk >= 0.22))):
                                 poly = [[round(p[0]*scaleX, 1), round(p[1]*scaleY, 1)] for p in pts_640]
                                 kept_cars.append([bx0, by0, bx1, by1, 0.86, 'lattice'])
                                 computed_slots.append({
@@ -4564,19 +5433,21 @@ def create_web_app(
                                         'confidence': 0.92
                                     })
 
-                # Row-End Extrapolation along dense parking rows (recovers occluded/edge cars & bays at row ends)
+                # Concrete-Bound Row-End Car Recovery (tightly gated against dark-asphalt motorbike strips & painted empty lanes)
                 _row_bands = []
-                for _ci in sorted(car_slots_info, key=lambda x: x['mcx']):
-                    if _ci.get('is_closeup'):
-                        continue
-                    _placed = False
-                    for _rb in _row_bands:
-                        if abs(_ci['mcy'] - float(np.mean([m['mcy'] for m in _rb]))) <= 58.0:
-                            _rb.append(_ci)
-                            _placed = True
-                            break
-                    if not _placed:
-                        _row_bands.append([_ci])
+                if is_overview_lot and len(car_slots_info) >= 3:
+                    for _ci in sorted(car_slots_info, key=lambda x: x['mcx']):
+                        if _ci.get('is_closeup'):
+                            continue
+                        _placed = False
+                        for _rb in _row_bands:
+                            if abs(_ci['mcy'] - float(np.mean([m['mcy'] for m in _rb]))) <= 58.0:
+                                _rb.append(_ci)
+                                _placed = True
+                                break
+                        if not _placed:
+                            _row_bands.append([_ci])
+                _ext_max_k = 2 if _n_yolo_cars >= 2 else 6
                 for _rb in _row_bands:
                     if len(_rb) < 3:
                         continue
@@ -4609,7 +5480,7 @@ def create_web_app(
                     if (_med_v1 - _med_v0) < 66.0:
                         _mv = 0.5 * (_med_v0 + _med_v1)
                         _med_v0, _med_v1 = _mv - 35.0, _mv + 35.0
-                    for _anchor, _dir_s, _max_k in ((_rb[-1], 1.0, 6), (_rb[0], -1.0, 6)):
+                    for _anchor, _dir_s, _max_k in ((_rb[-1], 1.0, _ext_max_k), (_rb[0], -1.0, _ext_max_k)):
                         _miss_streak = 0
                         for _k_ext in range(1, _max_k + 1):
                             _ccx = _anchor['mcx'] + _dir_s * _k_ext * _pitch * _step_ux
@@ -4642,7 +5513,17 @@ def create_web_app(
                             ]
                             _pts1280 = np.array([[p[0] * scaleX, p[1] * scaleY] for p in _pts640], dtype=np.float32)
                             _anew = max(1.0, float(cv2.contourArea(_pts1280)))
-                            if any(float(cv2.intersectConvexConvex(_pts1280, np.array(so['polygon_xy'], dtype=np.float32))[0]) / min(_anew, max(1.0, float(cv2.contourArea(np.array(so['polygon_xy'], dtype=np.float32))))) > 0.20 for so in computed_slots):
+                            _ext_cx1280, _ext_cy1280 = _ccx * scaleX, _ccy * scaleY
+                            _dup_ext = False
+                            for so in computed_slots:
+                                _so_pts = so['polygon_xy']
+                                if abs(_ext_cx1280 - 0.5 * (_so_pts[0][0] + _so_pts[2][0])) > 220.0 or abs(_ext_cy1280 - 0.5 * (_so_pts[0][1] + _so_pts[2][1])) > 220.0:
+                                    continue
+                                _q_so = np.array(_so_pts, dtype=np.float32)
+                                if float(cv2.intersectConvexConvex(_pts1280, _q_so)[0]) / min(_anew, max(1.0, float(cv2.contourArea(_q_so)))) > 0.20:
+                                    _dup_ext = True
+                                    break
+                            if _dup_ext:
                                 continue
                             _parr = np.array(_pts640, dtype=np.float32)
                             _cp = np.mean(_parr, axis=0)
@@ -4650,6 +5531,22 @@ def create_web_app(
                             _bx0, _by0, _bbw, _bbh = cv2.boundingRect(_parr.astype(np.int32))
                             _bx0, _by0 = max(0, _bx0), max(0, _by0)
                             _bx1, _by1 = min(W, _bx0 + _bbw), min(H, _by0 + _bbh)
+                            _ea = max(1, (_bx1 - _bx0) * (_by1 - _by0))
+                            if _ii_mean(_ii_fol, _by0, _by1, _bx0, _bx1) > 0.28:
+                                break
+                            if _ii_mean(_ii_road, _by0, _by1, _bx0, _bx1) > 0.56 or _ii_mean(_ii_glass, _by0, _by1, _bx0, _bx1) < 0.04:
+                                _miss_streak += 1
+                                if _miss_streak >= 1:
+                                    break
+                            if _has_bright_conc_lot:
+                                _ey0, _ey1 = max(0, _by0 - 20), min(H, _by1 + 20)
+                                _ex0, _ex1 = max(0, _bx0 - 20), min(W, _bx1 + 20)
+                                _er_tot = max(1, (_ey1 - _ey0) * (_ex1 - _ex0) - _ea)
+                                _e_bc_ring = max(0.0, float(_ii_sum(_ii_bconc, _ey0, _ey1, _ex0, _ex1) - _ii_sum(_ii_bconc, _by0, _by1, _bx0, _bx1)) / float(_er_tot))
+                                _e_da_ring = max(0.0, float(_ii_sum(_ii_dasph, _ey0, _ey1, _ex0, _ex1) - _ii_sum(_ii_dasph, _by0, _by1, _bx0, _bx1)) / float(_er_tot))
+                                _e_da_in = _ii_mean(_ii_dasph, _by0, _by1, _bx0, _bx1)
+                                if _e_bc_ring < 0.14 or _e_da_in >= 0.22 or _e_da_ring >= 0.18:
+                                    break
                             _subm = np.zeros((_by1 - _by0, _bx1 - _bx0), dtype=np.uint8)
                             cv2.fillPoly(_subm, [_shrk - np.array([_bx0, _by0])], 255)
                             _ap = float(np.count_nonzero(_subm))
@@ -4660,14 +5557,31 @@ def create_web_app(
                             _roigr = float(np.count_nonzero((is_foliage_only[_by0:_by1, _bx0:_bx1] | is_blue_shed[_by0:_by1, _bx0:_bx1])[_subm > 0])) / _ap
                             _roigl = float(np.count_nonzero(glass_mask[_by0:_by1, _bx0:_bx1][_subm > 0])) / _ap
                             _roicl = float(np.count_nonzero(color_mask[_by0:_by1, _bx0:_bx1][_subm > 0])) / _ap
+                            _roiwht = float(np.count_nonzero(white_mask[_by0:_by1, _bx0:_bx1][_subm > 0])) / _ap
                             _roidrk = float(np.count_nonzero((luma[_by0:_by1, _bx0:_bx1] < conc_lo - 16)[_subm > 0])) / _ap
                             _p10_roil, _p90_roil = _fast_p10_p90(_roil)
                             _cntr = _p90_roil - _p10_roil
-                            if _roigr > 0.14:
+                            if _roigr > (0.24 if _n_yolo_cars >= 2 else 0.14):
                                 break
-                            _min_gl_ext = 0.11 if _n_yolo_cars >= 4 else 0.06
-                            _min_cnt_ext = 58.0 if _n_yolo_cars >= 4 else 46.0
-                            if _roigr <= 0.14 and _roird <= 0.52 and _cntr >= _min_cnt_ext and _roigl >= _min_gl_ext and (_has_mark_near or (_roigl >= 0.10 and _cntr >= 56.0)) and (_roigl >= 0.08 or (_n_yolo_cars < 4 and (_roicl >= 0.14 or _roidrk >= 0.18))):
+                            if _n_yolo_cars >= 2:
+                                _ext_car_ok = (
+                                    _has_mark_near
+                                    and _roigr <= 0.24
+                                    and _roird <= 0.46
+                                    and _cntr >= 62.0
+                                    and _roigl >= 0.10
+                                    and (_roiwht >= 0.14 or _roicl >= 0.16 or _roidrk >= 0.20)
+                                )
+                            else:
+                                _ext_car_ok = (
+                                    _roigr <= 0.14
+                                    and _roird <= 0.52
+                                    and _cntr >= 46.0
+                                    and _roigl >= 0.06
+                                    and (_has_mark_near or (_roigl >= 0.10 and _cntr >= 56.0))
+                                    and (_roigl >= 0.08 or _roicl >= 0.14 or _roidrk >= 0.18)
+                                )
+                            if _ext_car_ok:
                                 _poly_e = [[round(p[0] * scaleX, 1), round(p[1] * scaleY, 1)] for p in _pts640]
                                 kept_cars.append([_bx0, _by0, _bx1, _by1, 0.84, 'lattice'])
                                 computed_slots.append({
@@ -4711,6 +5625,18 @@ def create_web_app(
                 if np.any(pts_arr[:, 0] < 4) or np.any(pts_arr[:, 0] > W - 18): return False
                 if np.any(pts_arr[:, 1] < 4) or np.any(pts_arr[:, 1] > H - 6): return False
                 x0, y0, bw_q, bh_q = cv2.boundingRect(pts_arr.astype(np.int32))
+                sx0, sy0 = max(0, x0), max(0, y0)
+                sx1, sy1 = min(W, x0 + bw_q), min(H, y0 + bh_q)
+                if sx1 - sx0 < 12 or sy1 - sy0 < 12:
+                    return False
+                if _ii_mean(_ii_fol, sy0, sy1, sx0, sx1) > 0.18:
+                    return False
+                if _ii_mean(_ii_road, sy0, sy1, sx0, sx1) < (0.34 if is_bright_concrete else 0.42):
+                    return False
+                if _ii_mean(_ii_glass, sy0, sy1, sx0, sx1) > 0.16:
+                    return False
+                if _has_bright_conc_lot and _ii_mean(_ii_dasph, max(0, sy0 - 10), min(H, sy1 + 10), max(0, sx0 - 10), min(W, sx1 + 10)) > 0.22:
+                    return False
                 for c in kept_cars:
                     ccx_k, ccy_k = 0.5 * (c[0] + c[2]), 0.5 * (c[1] + c[3])
                     if cv2.pointPolygonTest(pts_arr, (ccx_k, ccy_k), False) >= 0:
@@ -4750,7 +5676,7 @@ def create_web_app(
                 _p10_in, _p90_in = _fast_p10_p90(roi_l_in)
                 in_contrast = (_p90_in - _p10_in) if roi_l_in.size >= 10 else 0.0
                 min_conc_req = 0.56 if is_bright_concrete else 0.68
-                if conc_r < min_conc_req or grn_r > 0.06 or asph_r > 0.18 or drk_r > max_drk or wht_r > 0.16 or gls_r > 0.08 or in_contrast > 56.0:
+                if conc_r < min_conc_req or grn_r > 0.06 or asph_r > (0.12 if _has_bright_conc_lot else 0.18) or drk_r > max_drk or wht_r > 0.16 or gls_r > 0.08 or in_contrast > 56.0:
                     return False
                 for c_k in kept_cars:
                     c_k_cx = 0.5 * (c_k[0] + c_k[2])
@@ -4833,7 +5759,7 @@ def create_web_app(
                 bay_w = np.median(eff_spacings) if has_row_sp else max(info['bay_w'], u1 - u0)
                 bay_w = max(36.0, min(92.0, float(bay_w)))
                 half_w = 0.47 * min(bay_w, u1 - u0 + 8.0)
-                mults_try = (1.0, 2.0) if has_row_sp else (1.0,)
+                mults_try = (1.0,) if (len(car_slots_info) >= 6 or not has_row_sp) else (1.0, 2.0)
                 for sign in (-1.0, 1.0):
                     for mult in mults_try:
                         probe_x = mcx + sign * mult * bay_w * step_wx
@@ -4843,13 +5769,17 @@ def create_web_app(
                         if any(math.hypot(0.5 * (co[0] + co[2]) - probe_x, 0.5 * (co[1] + co[3]) - probe_y) < 0.64 * bay_w for co in kept_cars):
                             continue
                         found_for_mult = False
-                        for frac in (0.98, 1.06):
+                        for frac in (1.0,):
                             if found_for_mult: break
                             for dv_shift in (0.0,):
                                 step_u = sign * mult * frac * bay_w
                                 ccx = mcx + step_u * step_wx + dv_shift * vx
                                 ccy = mcy + step_u * step_wy + dv_shift * vy
                                 if ccx < valid_x_min + 14 or ccx > valid_x_max - 14 or ccy < 16 or ccy > H - 16:
+                                    continue
+                                _pre_y0, _pre_y1 = max(0, int(ccy - 18)), min(H, int(ccy + 18))
+                                _pre_x0, _pre_x1 = max(0, int(ccx - 14)), min(W, int(ccx + 14))
+                                if _ii_mean(_ii_road, _pre_y0, _pre_y1, _pre_x0, _pre_x1) < 0.35 or _ii_mean(_ii_fol, _pre_y0, _pre_y1, _pre_x0, _pre_x1) > 0.15:
                                     continue
                                 cu0, cu1, cv0, cv1 = -half_w, half_w, v0, v1
                                 pad_s = int(math.hypot(cu1 - cu0, cv1 - cv0) * 0.70) + 14
@@ -4995,6 +5925,8 @@ def create_web_app(
                     wx, wy = vy, -vx
                     if car_slots_info and not any(abs(vx * info['vx'] + vy * info['vy']) >= 0.88 for info in car_slots_info):
                         continue
+                    if is_overview_lot and has_lot_axis and abs(vx * lot_vx + vy * lot_vy) < 0.90:
+                        continue
                     for v_dir in (1.0, -1.0):
                         for bay_l in (dist * 1.45, dist * 1.65):
                             if not (46.0 <= bay_l <= 145.0): continue
@@ -5050,6 +5982,8 @@ def create_web_app(
                             wx_n, wy_n = vy_n, -vx_n
                             if dom_axes and not any(abs(vx_n * ax[0] + vy_n * ax[1]) >= 0.86 for ax in dom_axes):
                                 continue
+                            if is_overview_lot and has_lot_axis and abs(vx_n * lot_vx + vy_n * lot_vy) < 0.90:
+                                continue
                             for v_dir in (1.0, -1.0):
                                 bay_l = min(115.0, max(56.0, dist_n * 1.55))
                                 ratio_ld = bay_l / max(1.0, dist_n)
@@ -5074,7 +6008,7 @@ def create_web_app(
                                     })
                                     break
 
-            def _poly_frame_1280(pts_raw):
+            def _poly_frame_1280(pts_raw, prefer_axis=None):
                 pts = np.asarray(pts_raw, dtype=np.float32)
                 if len(pts) < 4:
                     return None
@@ -5092,10 +6026,14 @@ def create_web_app(
                     return None
                 ax_a /= na
                 ax_b /= nb
-                # Pick longer axis as v (bay length), perpendicular as w (bay width)
+                # Pick longer axis as v (bay length), or prefer dominant lot axis on clipped edge bays
                 span_a = 0.5 * (float(np.linalg.norm(e0)) + float(np.linalg.norm(e2)))
                 span_b = 0.5 * (float(np.linalg.norm(e1)) + float(np.linalg.norm(e3)))
-                if span_a >= span_b:
+                if prefer_axis is not None and min(span_a, span_b) >= 0.58 * max(1.0, max(span_a, span_b)):
+                    dot_a = abs(float(ax_a[0]) * float(prefer_axis[0]) + float(ax_a[1]) * float(prefer_axis[1]))
+                    dot_b = abs(float(ax_b[0]) * float(prefer_axis[0]) + float(ax_b[1]) * float(prefer_axis[1]))
+                    vx, vy = (float(ax_a[0]), float(ax_a[1])) if dot_a >= dot_b else (float(ax_b[0]), float(ax_b[1]))
+                elif span_a >= span_b:
                     vx, vy = float(ax_a[0]), float(ax_a[1])
                 else:
                     vx, vy = float(ax_b[0]), float(ax_b[1])
@@ -5114,17 +6052,52 @@ def create_web_app(
                     'w': max(1.0, u1 - u0), 'l': max(1.0, v1 - v0),
                 }
 
-            def _frame_to_poly_1280(fr):
+            def _tighten_interval(t0, t1, s0, s1, c0, a, b, lo, hi):
+                if abs(a) <= 1e-4:
+                    return t0, t1
+                b_min, b_max = min(b * s0, b * s1), max(b * s0, b * s1)
+                if a > 0.0:
+                    t0 = max(t0, (lo - c0 - b_min) / a)
+                    t1 = min(t1, (hi - c0 - b_max) / a)
+                else:
+                    t1 = min(t1, (lo - c0 - b_min) / a)
+                    t0 = max(t0, (hi - c0 - b_max) / a)
+                return t0, t1
+
+            def _trim_frame_to_bounds(fr, xmin, ymin, xmax, ymax):
                 cx, cy, wx, wy, vx, vy = fr['cx'], fr['cy'], fr['wx'], fr['wy'], fr['vx'], fr['vy']
                 u0, u1, v0, v1 = fr['u0'], fr['u1'], fr['v0'], fr['v1']
+                if abs(vy) >= abs(wy):
+                    v0, v1 = _tighten_interval(v0, v1, u0, u1, cy, vy, wy, ymin, ymax)
+                    u0, u1 = _tighten_interval(u0, u1, v0, v1, cx, wx, vx, xmin, xmax)
+                else:
+                    u0, u1 = _tighten_interval(u0, u1, v0, v1, cy, wy, vy, ymin, ymax)
+                    v0, v1 = _tighten_interval(v0, v1, u0, u1, cx, vx, wx, xmin, xmax)
+                if (u1 - u0) < 24.0 or (v1 - v0) < 28.0:
+                    return None
                 return [
-                    [round(max(0.0, min(1280.0, cx + u0 * wx + v0 * vx)), 1), round(max(0.0, min(720.0, cy + u0 * wy + v0 * vy)), 1)],
-                    [round(max(0.0, min(1280.0, cx + u1 * wx + v0 * vx)), 1), round(max(0.0, min(720.0, cy + u1 * wy + v0 * vy)), 1)],
-                    [round(max(0.0, min(1280.0, cx + u1 * wx + v1 * vx)), 1), round(max(0.0, min(720.0, cy + u1 * wy + v1 * vy)), 1)],
-                    [round(max(0.0, min(1280.0, cx + u0 * wx + v1 * vx)), 1), round(max(0.0, min(720.0, cy + u0 * wy + v1 * vy)), 1)],
+                    [round(max(xmin, min(xmax, cx + u * wx + v * vx)), 1), round(max(ymin, min(ymax, cy + u * wy + v * vy)), 1)]
+                    for u, v in ((u0, v0), (u1, v0), (u1, v1), (u0, v1))
                 ]
 
-            def _nms_slots(slots, iou_thresh=0.015, dist_thresh=52.0):
+            def _frame_to_poly_1280(fr, bounds=(0.0, 0.0, 1280.0, 720.0)):
+                cx, cy, wx, wy, vx, vy = fr['cx'], fr['cy'], fr['wx'], fr['wy'], fr['vx'], fr['vy']
+                u0, u1, v0, v1 = fr['u0'], fr['u1'], fr['v0'], fr['v1']
+                xmin, ymin, xmax, ymax = bounds
+                raw_pts = [
+                    [cx + u * wx + v * vx, cy + u * wy + v * vy]
+                    for u, v in ((u0, v0), (u1, v0), (u1, v1), (u0, v1))
+                ]
+                if any(px < xmin or px > xmax or py < ymin or py > ymax for px, py in raw_pts):
+                    trimmed = _trim_frame_to_bounds(fr, xmin, ymin, xmax, ymax)
+                    if trimmed is not None:
+                        return trimmed
+                return [
+                    [round(max(xmin, min(xmax, px)), 1), round(max(ymin, min(ymax, py)), 1)]
+                    for px, py in raw_pts
+                ]
+
+            def _nms_slots(slots, iou_thresh=0.015, dist_thresh=52.0, prefer_axis=None):
                 if not slots or len(slots) <= 1:
                     return slots or []
                 sorted_slots = sorted(slots, key=lambda s: (
@@ -5142,7 +6115,7 @@ def create_web_app(
                     ca = float(cv2.contourArea(cp))
                     if ca < 2400.0:
                         continue
-                    fr_c = _poly_frame_1280(cand['polygon_xy'])
+                    fr_c = _poly_frame_1280(cand['polygon_xy'], prefer_axis=prefer_axis)
                     if fr_c is None:
                         continue
                     fr_c['_bb'] = _poly_bb(cp)
@@ -5221,6 +6194,8 @@ def create_web_app(
                                                 k['polygon_xy'] = _frame_to_poly_1280(fr_k)
                                                 kp_new = cv2.convexHull(np.array(k['polygon_xy'], dtype=np.float32).reshape(-1, 1, 2))
                                                 kept_meta[k_idx] = (kp_new, float(cv2.contourArea(kp_new)), fr_k)
+                                            else:
+                                                fr_c['u0'] = max(fr_c['u0'], ku1 + gap)
                                         else:
                                             new_ku0 = max(fr_k['u0'], float(np.max(cus_k)) + gap)
                                             if (fr_k['u1'] - new_ku0) >= max(34.0, 0.48 * fr_k['w']):
@@ -5228,6 +6203,8 @@ def create_web_app(
                                                 k['polygon_xy'] = _frame_to_poly_1280(fr_k)
                                                 kp_new = cv2.convexHull(np.array(k['polygon_xy'], dtype=np.float32).reshape(-1, 1, 2))
                                                 kept_meta[k_idx] = (kp_new, float(cv2.contourArea(kp_new)), fr_k)
+                                            else:
+                                                fr_c['u0'] = max(fr_c['u0'], ku1 + gap)
                                     else:
                                         fr_c['u0'] = max(fr_c['u0'], ku1 + gap)
                             else:
@@ -5245,6 +6222,8 @@ def create_web_app(
                                                 k['polygon_xy'] = _frame_to_poly_1280(fr_k)
                                                 kp_new = cv2.convexHull(np.array(k['polygon_xy'], dtype=np.float32).reshape(-1, 1, 2))
                                                 kept_meta[k_idx] = (kp_new, float(cv2.contourArea(kp_new)), fr_k)
+                                            else:
+                                                fr_c['u1'] = min(fr_c['u1'], ku0 - gap)
                                         else:
                                             new_ku1 = min(fr_k['u1'], float(np.min(cus_k)) - gap)
                                             if (new_ku1 - fr_k['u0']) >= max(34.0, 0.48 * fr_k['w']):
@@ -5252,6 +6231,8 @@ def create_web_app(
                                                 k['polygon_xy'] = _frame_to_poly_1280(fr_k)
                                                 kp_new = cv2.convexHull(np.array(k['polygon_xy'], dtype=np.float32).reshape(-1, 1, 2))
                                                 kept_meta[k_idx] = (kp_new, float(cv2.contourArea(kp_new)), fr_k)
+                                            else:
+                                                fr_c['u1'] = min(fr_c['u1'], ku0 - gap)
                                     else:
                                         fr_c['u1'] = min(fr_c['u1'], ku0 - gap)
                         else:
@@ -5273,7 +6254,7 @@ def create_web_app(
                         cand['polygon_xy'] = cand_poly_new
                         cp = cv2.convexHull(np.array(cand_poly_new, dtype=np.float32).reshape(-1, 1, 2))
                         ca = float(cv2.contourArea(cp))
-                        fr_c = _poly_frame_1280(cand_poly_new)
+                        fr_c = _poly_frame_1280(cand_poly_new, prefer_axis=prefer_axis)
                         if fr_c is None or ca < 1650.0:
                             suppressed = True
                             break
@@ -5319,13 +6300,14 @@ def create_web_app(
                     s['slot_index'] = idx
                 return kept
 
-            computed_slots = _nms_slots(computed_slots, 0.015, 52.0)
+            _prefer_lot_axis = (lot_vx, lot_vy) if (is_overview_lot and has_lot_axis) else None
+            computed_slots = _nms_slots(computed_slots, 0.015, 52.0, prefer_axis=_prefer_lot_axis)
 
             # Post-NMS 1-to-1 Zero-Overlap Rescue: ensure every verified parked car has its own clean, parallel slot
             if kept_cars:
                 _kept_frames = []
                 for _ks in computed_slots:
-                    _kf = _poly_frame_1280(_ks['polygon_xy'])
+                    _kf = _poly_frame_1280(_ks['polygon_xy'], prefer_axis=_prefer_lot_axis)
                     _kh = cv2.convexHull(np.array(_ks['polygon_xy'], dtype=np.float32).reshape(-1, 1, 2))
                     if _kf is not None:
                         _kept_frames.append((_ks, _kf, _kh, float(cv2.contourArea(_kh))))
@@ -5347,8 +6329,8 @@ def create_web_app(
                             break
                     if _covered_post:
                         continue
-                    # Borrow row orientation from nearest kept slot in the same row
-                    _rvx, _rvy = (0.0, 1.0) if _rbh >= _rbw else (1.0, 0.0)
+                    # Borrow row orientation from nearest kept slot in the same row, or lot axis
+                    _rvx, _rvy = (lot_vx, lot_vy) if (is_overview_lot and has_lot_axis) else ((0.0, 1.0) if _rbh >= _rbw else (1.0, 0.0))
                     _best_sd = 420.0
                     for _, _kf, _, _ in _kept_frames:
                         _sd = math.hypot(_kf['cx'] - _rcx, _kf['cy'] - _rcy)
@@ -5411,25 +6393,46 @@ def create_web_app(
                                 computed_slots.append(_new_s)
                                 _kept_frames.append((_new_s, _fr_r, _r_hull, _r_area))
 
-            # Clamp all cars & slot polygons strictly inside active non-pillarbox image bounds and reject any slot on black border / blue shed
+            # Clamp all cars & slot polygons strictly inside active non-pillarbox image bounds and reject any slot on black border / blue shed / foliage
             _xmin_1280 = round(float(valid_x_min) * scaleX + 2.0, 1)
             _xmax_1280 = round(float(valid_x_max) * scaleX - 2.0, 1)
+            _ymin_1280 = round(float(valid_y_min) * scaleY + 2.0, 1)
+            _ymax_1280 = round(float(valid_y_max) * scaleY - 2.0, 1)
             kept_cars = [
-                [max(valid_x_min, c[0]), max(0, c[1]), min(valid_x_max, c[2]), min(H, c[3]), c[4], c[5]]
+                [max(valid_x_min, c[0]), max(valid_y_min, c[1]), min(valid_x_max, c[2]), min(valid_y_max, c[3]), c[4], c[5]]
                 for c in kept_cars
                 if 0.5 * (c[0] + c[2]) >= valid_x_min + 6 and 0.5 * (c[0] + c[2]) <= valid_x_max - 6
+                and 0.5 * (c[1] + c[3]) >= valid_y_min + 4 and 0.5 * (c[1] + c[3]) <= valid_y_max - 4
                 and not is_blue_shed[min(H - 1, max(0, int(0.5 * (c[1] + c[3])))), min(W - 1, max(0, int(0.5 * (c[0] + c[2]))))]
             ]
             _clean_slots_out = []
             for _s_f in computed_slots:
-                _pts_f = [[max(_xmin_1280, min(_xmax_1280, float(p[0]))), max(2.0, min(718.0, float(p[1])))] for p in _s_f.get('polygon_xy', [])]
-                if len(_pts_f) < 3:
+                _raw_pts_f = _s_f.get('polygon_xy', [])
+                if len(_raw_pts_f) < 3:
                     continue
+                if len(_raw_pts_f) >= 4 and any(float(p[0]) < _xmin_1280 or float(p[0]) > _xmax_1280 or float(p[1]) < _ymin_1280 or float(p[1]) > _ymax_1280 for p in _raw_pts_f):
+                    _fr_cl = _poly_frame_1280(_raw_pts_f, prefer_axis=_prefer_lot_axis)
+                    _pts_f = _trim_frame_to_bounds(_fr_cl, _xmin_1280, _ymin_1280, _xmax_1280, _ymax_1280) if _fr_cl is not None else None
+                    if _pts_f is None:
+                        _pts_f = [[max(_xmin_1280, min(_xmax_1280, float(p[0]))), max(_ymin_1280, min(_ymax_1280, float(p[1])))] for p in _raw_pts_f]
+                else:
+                    _pts_f = [[max(_xmin_1280, min(_xmax_1280, float(p[0]))), max(_ymin_1280, min(_ymax_1280, float(p[1])))] for p in _raw_pts_f]
                 _cx640 = int(round(np.mean([p[0] for p in _pts_f]) / scaleX))
                 _cy640 = int(round(np.mean([p[1] for p in _pts_f]) / scaleY))
-                if not (valid_x_min + 6 <= _cx640 <= valid_x_max - 6 and 4 <= _cy640 <= H - 4):
+                if not (valid_x_min + 6 <= _cx640 <= valid_x_max - 6 and valid_y_min + 4 <= _cy640 <= valid_y_max - 4):
                     continue
-                if is_black_border[_cy640, _cx640] or is_blue_shed[_cy640, _cx640] or is_foliage_only[_cy640, _cx640]:
+                _cx640_c = min(W - 1, max(0, _cx640))
+                _cy640_c = min(H - 1, max(0, _cy640))
+                if is_black_border[_cy640_c, _cx640_c] or is_blue_shed[_cy640_c, _cx640_c] or is_foliage_only[_cy640_c, _cx640_c]:
+                    continue
+                # Also reject slots whose bounding region overlaps uniform dark border (>15%) or foliage/shed (>30%)
+                _bx0_f = max(0, min(W - 1, int(min(p[0] for p in _pts_f) / scaleX)))
+                _bx1_f = max(_bx0_f + 1, min(W, int(math.ceil(max(p[0] for p in _pts_f) / scaleX))))
+                _by0_f = max(0, min(H - 1, int(min(p[1] for p in _pts_f) / scaleY)))
+                _by1_f = max(_by0_f + 1, min(H, int(math.ceil(max(p[1] for p in _pts_f) / scaleY))))
+                if _has_black_border and _ii_mean(_ii_blk, _by0_f, _by1_f, _bx0_f, _bx1_f) > 0.15:
+                    continue
+                if _ii_mean(_ii_fol, _by0_f, _by1_f, _bx0_f, _bx1_f) > 0.38:
                     continue
                 if float(cv2.contourArea(np.array(_pts_f, dtype=np.float32))) < 1500.0:
                     continue
@@ -5439,9 +6442,25 @@ def create_web_app(
                 _so['slot_index'] = _idx_o
             computed_slots = _clean_slots_out
 
-            return kept_cars, computed_slots, len(paint_corners), neural_car_raw_count, neural_slot_3c_raw_count, scene_guard_eval
+            return kept_cars, computed_slots, len(paint_corners), neural_car_raw_count, neural_slot_3c_raw_count, scene_guard_eval, [valid_x_min, valid_y_min, valid_x_max, valid_y_max]
 
-        kept_cars, computed_slots, paint_cnt, neural_car_cnt, neural_slot_cnt, scene_guard_eval = _INFER_EXEC.submit(run_full_oriented_detector_v8, bgr).result()
+        raw_det_res = (
+            run_full_oriented_detector_v8(bgr)
+            if run_direct
+            else _INFER_EXEC.submit(run_full_oriented_detector_v8, bgr).result()
+        )
+        if raw_det_res is None:
+            return {
+                "status": "superseded",
+                "width": w_orig,
+                "height": h_orig,
+                "vehicles": [],
+                "slots": [],
+                "free_slots": 0,
+                "occupied_slots": 0,
+                "exec_ms": 0.0,
+            }
+        kept_cars, computed_slots, paint_cnt, neural_car_cnt, neural_slot_cnt, scene_guard_eval, active_b640 = raw_det_res
 
         # Scale kept_cars from 640x360 to 1280x720 and associate cleanly 1-to-1 (preventing angled AABB corner grazes from triggering false ambiguity)
         car_scale_x = 1280.0 / 640.0
@@ -5574,6 +6593,12 @@ def create_web_app(
         computed_slots = clean_slots
         sx = w_orig / 640.0
         sy = h_orig / 360.0
+        active_bounds_out = [
+            round(float(active_b640[0]) * sx, 1),
+            round(float(active_b640[1]) * sy, 1),
+            round(float(active_b640[2]) * sx, 1),
+            round(float(active_b640[3]) * sy, 1),
+        ]
         vehicles = [
             {
                 "vehicle_index": idx,
@@ -5591,6 +6616,7 @@ def create_web_app(
             "status": "ok",
             "width": w_orig,
             "height": h_orig,
+            "active_bounds": active_bounds_out,
             "vehicles": vehicles,
             "slots": computed_slots,
             "free_slots": free_slots_cnt,
@@ -5630,15 +6656,29 @@ def create_web_app(
             raise HTTPException(status_code=400, detail=f"Không thể giải mã khung hình JPEG: {e}")
         if bgr is None:
             raise HTTPException(status_code=400, detail="Khung hình JPEG rỗng hoặc hỏng.")
-        return _infer_dual_from_bgr(bgr)
+        res = _infer_dual_from_bgr(bgr)
+        if patrol_mgr.is_active():
+            sg = res.get("scene_guard")
+            patrol_mgr.ingest_frame(
+                vehicles=res.get("vehicles") or [],
+                slots=res.get("slots") or [],
+                width=int(res.get("width") or 1280),
+                height=int(res.get("height") or 720),
+                source="web_infer_dual",
+                gps=ap_service.get_state(),
+                scene_is_parking_lot=(bool(sg.get("is_parking_lot", True)) if isinstance(sg, dict) else True),
+            )
+        return res
 
     @app.post("/api/frame/infer_dual_raw")
     async def api_frame_infer_dual_raw(
         request: Request,
         user: Dict[str, Any] = Depends(get_current_user),
+        x_infer_latest: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
         """Endpoint nhị phân tốc độ cao nhận trực tiếp raw image/jpeg bytes (không Base64/JSON overhead)."""
         check_permission(user, "view_stream")
+        import asyncio
         import cv2
         import numpy as np
         raw_bytes = await request.body()
@@ -5646,14 +6686,85 @@ def create_web_app(
             raise HTTPException(status_code=400, detail="Thiếu dữ liệu JPEG nhị phân.")
         if len(raw_bytes) > 4 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="Khung JPEG vượt quá giới hạn 4 MB.")
-        arr = np.frombuffer(raw_bytes, dtype=np.uint8)
-        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if bgr is None:
+
+        my_live_seq: Optional[int] = None
+        if (x_infer_latest or "").strip() == "1":
+            global _INFER_LIVE_SEQ
+            with _INFER_LATEST_LOCK:
+                _INFER_LIVE_SEQ += 1
+                my_live_seq = _INFER_LIVE_SEQ
+
+        if await request.is_disconnected():
+            return {
+                "status": "superseded",
+                "width": 0,
+                "height": 0,
+                "vehicles": [],
+                "slots": [],
+                "free_slots": 0,
+                "occupied_slots": 0,
+                "exec_ms": 0.0,
+            }
+
+        cancel_ev = threading.Event()
+
+        def _decode_and_infer_raw(
+            data_bytes: bytes,
+            lseq: Optional[int],
+            cev: threading.Event,
+        ) -> Optional[Dict[str, Any]]:
+            if cev.is_set() or (lseq is not None and lseq != globals().get("_INFER_LIVE_SEQ", 0)):
+                return {
+                    "status": "superseded",
+                    "width": 0,
+                    "height": 0,
+                    "vehicles": [],
+                    "slots": [],
+                    "free_slots": 0,
+                    "occupied_slots": 0,
+                    "exec_ms": 0.0,
+                }
+            arr_l = np.frombuffer(data_bytes, dtype=np.uint8)
+            bgr_l = cv2.imdecode(arr_l, cv2.IMREAD_COLOR)
+            if bgr_l is None:
+                return None
+            return _infer_dual_from_bgr(bgr_l, live_seq=lseq, cancel_event=cev, run_direct=True)
+
+        loop = asyncio.get_running_loop()
+        infer_fut = loop.run_in_executor(_INFER_EXEC, _decode_and_infer_raw, raw_bytes, my_live_seq, cancel_ev)
+        while not infer_fut.done():
+            await asyncio.wait({infer_fut}, timeout=0.05)
+            if not infer_fut.done() and await request.is_disconnected():
+                cancel_ev.set()
+                return {
+                    "status": "superseded",
+                    "width": 0,
+                    "height": 0,
+                    "vehicles": [],
+                    "slots": [],
+                    "free_slots": 0,
+                    "occupied_slots": 0,
+                    "exec_ms": 0.0,
+                }
+        result = infer_fut.result()
+        if result is None:
             raise HTTPException(status_code=400, detail="Khung hình JPEG rỗng hoặc hỏng.")
-        return _infer_dual_from_bgr(bgr)
+        if result.get("status") == "ok" and patrol_mgr.is_active():
+            sg = result.get("scene_guard")
+            patrol_mgr.ingest_frame(
+                vehicles=result.get("vehicles") or [],
+                slots=result.get("slots") or [],
+                width=int(result.get("width") or 1280),
+                height=int(result.get("height") or 720),
+                source="web_infer_dual_raw",
+                gps=ap_service.get_state(),
+                scene_is_parking_lot=(bool(sg.get("is_parking_lot", True)) if isinstance(sg, dict) else True),
+            )
+        return result
 
     @app.get("/api/camera/live_mjpeg")
     def api_camera_live_mjpeg(
+        request: Request,
         source: str = "usb://0",
         width: int = 1280,
         height: int = 720,
@@ -5669,6 +6780,7 @@ def create_web_app(
         check_permission(sess_user, "view_stream")
 
         from web_integration_service import open_camera_capture_low_latency
+        import asyncio as _aio
         import cv2
 
         try:
@@ -5685,9 +6797,20 @@ def create_web_app(
         req_w = max(320, min(1920, int(width or 1280)))
         req_h = max(240, min(1080, int(height or 720)))
 
-        def _mjpeg_generator():
-            cap = open_camera_capture_low_latency(source, width=req_w, height=req_h, target_fps=target_fps)
+        async def _mjpeg_generator():
+            cap = await _aio.to_thread(
+                open_camera_capture_low_latency, source, width=req_w, height=req_h, target_fps=target_fps
+            )
             frame_interval = 1.0 / float(target_fps)
+            encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), 82]
+
+            def _read_and_encode_once():
+                ok_r, fr = cap.read()
+                if not ok_r or fr is None:
+                    return None
+                ok_e, buf_e = cv2.imencode(".jpg", fr, encode_params)
+                return buf_e.tobytes() if ok_e else b""
+
             try:
                 if not cap or not cap.isOpened():
                     # If K230 push buffer has frame, yield it cleanly
@@ -5697,26 +6820,25 @@ def create_web_app(
                             b"Content-Type: image/jpeg\r\n\r\n" + _k230_pushed_frame["jpeg_bytes"] + b"\r\n"
                         )
                     return
-                encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), 82]
                 while True:
-                    t0 = _time.perf_counter()
-                    ok, frame = cap.read()
-                    if not ok or frame is None:
+                    if await request.is_disconnected():
                         break
-                    ok_enc, buf = cv2.imencode(".jpg", frame, encode_params)
-                    if ok_enc:
-                        jpg_bytes = buf.tobytes()
+                    t0 = _time.perf_counter()
+                    jpg_bytes = await _aio.to_thread(_read_and_encode_once)
+                    if jpg_bytes is None:
+                        break
+                    if jpg_bytes:
                         yield (
                             b"--frame\r\n"
                             b"Content-Type: image/jpeg\r\n\r\n" + jpg_bytes + b"\r\n"
                         )
                     elapsed = _time.perf_counter() - t0
                     if elapsed < frame_interval:
-                        _time.sleep(max(0.001, frame_interval - elapsed))
+                        await _aio.sleep(max(0.001, frame_interval - elapsed))
             finally:
                 if cap is not None:
                     try:
-                        cap.release()
+                        await _aio.to_thread(cap.release)
                     except Exception:
                         pass
 
@@ -5825,18 +6947,24 @@ def main() -> None:
     _PUBLIC_TUNNEL_STATE["host"] = args.host
     _PUBLIC_TUNNEL_STATE["port"] = args.port
 
-    lan_ips = get_local_lan_ips()
     print("=" * 76)
     print("  D-SMART-PARK-WEB PUBLIC SERVER (PHAN QUYEN RBAC: CHI ADMIN DIEU KHIEN)")
     print("=" * 76)
     print(f"  * May chu dang lang nghe tren tat ca cong mang: {args.host}:{args.port}")
-    print(f"  * Link truy cap tren may nay (Local) : http://127.0.0.1:{args.port}")
-    for ip in lan_ips:
-        print(f"  * Link truy cap cho cac may cung LAN : http://{ip}:{args.port}")
-    print("  * Cloud Ingest WS endpoint           : /ws/k230/ingest_h264 (HTTPS/WSS ready)")
-    print("  * K230 Auto-Discovery UDP Beacon     : Port 8888 (tu dong cap nhat IP khi doi Wi-Fi)")
-    print("  * Tai khoan Admin (Toan quyen dieu khien): admin_nitro / admin123")
-    print("  * Tai khoan Viewer (Chi xem luong/bao cao): operator1 / viewer123 (hoac tu dang ky moi)")
+    if is_cloud_env:
+        print("  * Cloud Production Mode              : ACTIVE (HTTPS/WSS reverse proxy)")
+        print("  * Healthcheck endpoint               : /healthz")
+        print("  * Cloud Ingest WS endpoint           : /ws/k230/ingest_h264 (WSS ready)")
+        print("  * Auth credentials                   : Sourced from environment variables")
+    else:
+        lan_ips = get_local_lan_ips()
+        print(f"  * Link truy cap tren may nay (Local) : http://127.0.0.1:{args.port}")
+        for ip in lan_ips:
+            print(f"  * Link truy cap cho cac may cung LAN : http://{ip}:{args.port}")
+        print("  * Cloud Ingest WS endpoint           : /ws/k230/ingest_h264 (HTTPS/WSS ready)")
+        print("  * K230 Auto-Discovery UDP Beacon     : Port 8888 (tu dong cap nhat IP khi doi Wi-Fi)")
+        print("  * Tai khoan Admin (Toan quyen dieu khien): admin_nitro / admin123")
+        print("  * Tai khoan Viewer (Chi xem luong/bao cao): operator1 / viewer123 (hoac tu dang ky moi)")
     print("=" * 76)
 
     if not is_cloud_env:

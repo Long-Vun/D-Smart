@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: d-smart-park-web
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /healthz
+    envVars:
+      - key: DSMART_CLOUD_MODE
+        value: "1"
+      - key: DSMART_NO_PRELOAD
+        value: "1"
+      - key: DSMART_ALLOW_PUBLIC_REGISTER
+        value: "0"
+      - key: DSMART_DB_PATH
+        value: /app/data/dsmart_park_web.db
+      - key: DSMART_ADMIN_USER
+        value: admin_nitro
+      - key: DSMART_ADMIN_PASSWORD
+        sync: false
+      - key: DSMART_VIEWER_USER
+        value: operator1
+      - key: DSMART_VIEWER_PASSWORD
+        sync: false
+      - key: K230_DEVICE_KEY
+        generateValue: true
+      - key: DSMART_CORS_ORIGINS
+        value: none
