@@ -340,7 +340,7 @@ class ArduPilotMavlinkService:
             self._last_stream_req_ts = 0.0
             self._mission_uploading = False
 
-    def connect(self, port: str, baud: int = 57600) -> Dict[str, Any]:
+    def connect(self, port: str, baud: int = 57600, display_port: Optional[str] = None) -> Dict[str, Any]:
         port_clean = str(port or "").strip()
         if not port_clean:
             raise ValueError("Chưa chọn cổng COM hoặc địa chỉ MAVLink để kết nối.")
@@ -416,12 +416,13 @@ class ArduPilotMavlinkService:
                 "Kiểm tra lại baudrate (57600 cho SiK Telemetry, 115200 cho USB), dây TX/RX hoặc nguồn FC."
             )
 
+        shown_port = str(display_port or port_clean).strip() or port_clean
         with self._state_lock:
             self._conn = conn
             self._state = self._build_initial_state()
             self._state["connected"] = True
             self._state["is_mock"] = False
-            self._state["port"] = port_clean
+            self._state["port"] = shown_port
             self._state["baud"] = baud_int
             src_sys = int(getattr(hb, "get_srcSystem", lambda: 1)() or conn.target_system or 1)
             src_comp = int(getattr(hb, "get_srcComponent", lambda: 1)() or conn.target_component or 1)
@@ -440,7 +441,7 @@ class ArduPilotMavlinkService:
         self._last_stream_req_ts = now_mono
         self._request_telemetry_streams(conn)
         self._append_status(
-            f"Đã kết nối ArduPilot trên {port_clean} @ {baud_int} baud (sys={self._state['target_system']}).",
+            f"Đã kết nối ArduPilot trên {shown_port} @ {baud_int} baud (sys={self._state['target_system']}).",
             severity=6,
         )
 

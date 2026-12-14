@@ -3263,6 +3263,145 @@ def create_web_app(
         except (WebSocketDisconnect, Exception):  # noqa: BLE001
             pass
 
+    @app.websocket("/ws/ardupilot/webserial")
+    async def ws_ardupilot_webserial(
+        websocket: WebSocket,
+        token: Optional[str] = None,
+        baud: int = 57600,
+        label: str = "WEBSERIAL://USB-FC",
+    ) -> None:
+        """Cầu nối MAVLink 2 chiều qua Chrome Web Serial API (dùng FC/SiK USB ngay cả trên Cloud Render)."""
+        import asyncio as _aio
+        import re as _re_ws
+        import socket as _sock_ws
+
+        eff_tok = (token or "").strip()
+        sess = _resolve_session(eff_tok)
+        if sess is None:
+            await websocket.close(code=4401)
+            return
+        try:
+            check_permission(sess, "control_stream")
+        except PermissionError:
+            await websocket.close(code=4403)
+            return
+
+        baud_i = max(9600, min(921600, int(baud or 57600)))
+        clean_lbl = _re_ws.sub(r"[^A-Za-z0-9:/._-]", "", str(label or ""))[:48] or "WEBSERIAL://USB-FC"
+        await websocket.accept()
+
+        loop = _aio.get_running_loop()
+        srv_sock = _sock_ws.socket(_sock_ws.AF_INET, _sock_ws.SOCK_STREAM)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(1)
+        srv_sock.settimeout(4.0)
+        bridge_port = srv_sock.getsockname()[1]
+
+        peer_sock = None
+        stop_flag = False
+        connect_fut = None
+        try:
+            connect_fut = loop.run_in_executor(
+                None,
+                lambda: ap_service.connect(
+                    f"tcp:127.0.0.1:{bridge_port}",
+                    baud=baud_i,
+                    display_port=clean_lbl,
+                ),
+            )
+            peer_sock, _ = await loop.run_in_executor(None, srv_sock.accept)
+            try:
+                srv_sock.close()
+            except Exception:
+                pass
+            srv_sock = None
+            try:
+                peer_sock.setsockopt(_sock_ws.IPPROTO_TCP, _sock_ws.TCP_NODELAY, 1)
+            except Exception:
+                pass
+            peer_sock.settimeout(0.2)
+
+            await websocket.send_json({"type": "bridge_ready", "port": clean_lbl, "baud": baud_i})
+
+            async def _ws_rx_loop() -> None:
+                nonlocal stop_flag
+                try:
+                    while not stop_flag:
+                        msg = await websocket.receive()
+                        if msg.get("type") == "websocket.disconnect":
+                            break
+                        raw_b = msg.get("bytes")
+                        if raw_b and peer_sock is not None:
+                            await loop.run_in_executor(None, peer_sock.sendall, raw_b)
+                except (WebSocketDisconnect, Exception):
+                    pass
+                finally:
+                    stop_flag = True
+
+            async def _tcp_rx_loop() -> None:
+                nonlocal stop_flag
+                try:
+                    while not stop_flag and peer_sock is not None:
+                        try:
+                            chunk = await loop.run_in_executor(None, peer_sock.recv, 4096)
+                        except _sock_ws.timeout:
+                            continue
+                        if not chunk:
+                            break
+                        await websocket.send_bytes(chunk)
+                except Exception:
+                    pass
+                finally:
+                    stop_flag = True
+
+            async def _conn_watch_loop() -> None:
+                nonlocal stop_flag
+                try:
+                    st_ok = await connect_fut
+                    if not stop_flag:
+                        await websocket.send_json({"type": "connected", "ardupilot": st_ok})
+                except Exception as exc_c:
+                    if not stop_flag:
+                        try:
+                            await websocket.send_json({"type": "error", "detail": str(exc_c)})
+                        except Exception:
+                            pass
+                    stop_flag = True
+
+            t_ws = _aio.create_task(_ws_rx_loop())
+            t_tcp = _aio.create_task(_tcp_rx_loop())
+            t_watch = _aio.create_task(_conn_watch_loop())
+            try:
+                await _aio.wait({t_ws, t_tcp}, return_when=_aio.FIRST_COMPLETED)
+            finally:
+                stop_flag = True
+                for t_job in (t_ws, t_tcp, t_watch):
+                    if not t_job.done():
+                        t_job.cancel()
+        except Exception as exc_ws:
+            try:
+                await websocket.send_json({"type": "error", "detail": str(exc_ws)})
+            except Exception:
+                pass
+        finally:
+            stop_flag = True
+            try:
+                cur_st = ap_service.get_state()
+                if cur_st.get("connected") and cur_st.get("port") == clean_lbl:
+                    await loop.run_in_executor(None, lambda: ap_service.disconnect(silent=True))
+            except Exception:
+                pass
+            if srv_sock is not None:
+                try:
+                    srv_sock.close()
+                except Exception:
+                    pass
+            if peer_sock is not None:
+                try:
+                    peer_sock.close()
+                except Exception:
+                    pass
+
     @app.post("/api/patrol/start")
     def api_patrol_start(
         req: PatrolStartRequest,

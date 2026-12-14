@@ -405,6 +405,93 @@ class TestArduPilotIntegration(unittest.TestCase):
 
         asyncio.run(run_mock_home_and_auto())
 
+    def test_webserial_mavlink_bridge_rbac_heartbeat_and_bidirectional_tx(self):
+        from fastapi.testclient import TestClient
+        from pymavlink.dialects.v20 import ardupilotmega as mav_apm
+
+        with TestClient(self.app) as client:
+            v_tok = client.post("/api/auth/login", json={"username": "operator1", "password": "viewer123"}).json()["token"]
+            a_tok = client.post("/api/auth/login", json={"username": "admin_nitro", "password": "admin123"}).json()["token"]
+
+            # 1. Invalid token (4401) and Viewer token (4403) rejected
+            for bad_tok in ("invalid_tok", v_tok):
+                with self.assertRaises(Exception):
+                    with client.websocket_connect(f"/ws/ardupilot/webserial?token={bad_tok}&baud=57600"):
+                        pass
+
+            # 2. Admin WebSocket bridge accepts, receives MAVLink binary frames, and emits outbound commands
+            mav_fc = mav_apm.MAVLink(None, srcSystem=1, srcComponent=1)
+            hb_pkt = mav_fc.heartbeat_encode(
+                type=mav_apm.MAV_TYPE_QUADROTOR,
+                autopilot=mav_apm.MAV_AUTOPILOT_ARDUPILOTMEGA,
+                base_mode=mav_apm.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+                custom_mode=5,  # ArduCopter LOITER
+                system_status=mav_apm.MAV_STATE_STANDBY,
+            ).pack(mav_fc)
+            gpos_pkt = mav_fc.global_position_int_encode(
+                time_boot_ms=1000,
+                lat=210285110,
+                lon=1058541670,
+                alt=15000,
+                relative_alt=4200,
+                vx=0,
+                vy=0,
+                vz=0,
+                hdg=9000,
+            ).pack(mav_fc)
+            sys_pkt = mav_fc.sys_status_encode(
+                onboard_control_sensors_present=0,
+                onboard_control_sensors_enabled=0,
+                onboard_control_sensors_health=0,
+                load=120,
+                voltage_battery=16400,
+                current_battery=85,
+                battery_remaining=88,
+                drop_rate_comm=0,
+                errors_comm=0,
+                errors_count1=0,
+                errors_count2=0,
+                errors_count3=0,
+                errors_count4=0,
+            ).pack(mav_fc)
+
+            with client.websocket_connect(f"/ws/ardupilot/webserial?token={a_tok}&baud=57600") as ws:
+                ready_msg = ws.receive_json()
+                self.assertEqual(ready_msg.get("type"), "bridge_ready")
+                self.assertEqual(ready_msg.get("port"), "WEBSERIAL://USB-FC")
+
+                ws.send_bytes(hb_pkt + gpos_pkt + sys_pkt)
+
+                conn_msg = None
+                rx_binary_chunks = []
+                for _ in range(12):
+                    pkt = ws.receive()
+                    if pkt.get("text"):
+                        data = json.loads(pkt["text"])
+                        if data.get("type") == "connected":
+                            conn_msg = data
+                            break
+                        if data.get("type") == "error":
+                            self.fail(f"WebSerial bridge error: {data}")
+                    elif pkt.get("bytes"):
+                        rx_binary_chunks.append(pkt["bytes"])
+                    if conn_msg is not None and rx_binary_chunks:
+                        break
+
+                self.assertIsNotNone(conn_msg)
+                ap_st = conn_msg["ardupilot"]
+                self.assertTrue(ap_st["connected"])
+                self.assertEqual(ap_st["port"], "WEBSERIAL://USB-FC")
+                self.assertEqual(ap_st["flight_mode"], "LOITER")
+                self.assertGreater(len(rx_binary_chunks), 0)
+
+                # Send extra telemetry frames over active bridge and confirm live state updates
+                ws.send_bytes(gpos_pkt + sys_pkt)
+                time.sleep(0.15)
+                tel_resp = client.get("/api/ardupilot/telemetry", headers={"X-Session-Token": a_tok}).json()["ardupilot"]
+                self.assertAlmostEqual(tel_resp["battery_v"], 16.4, places=1)
+                self.assertAlmostEqual(tel_resp["alt_rel_m"], 4.2, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()

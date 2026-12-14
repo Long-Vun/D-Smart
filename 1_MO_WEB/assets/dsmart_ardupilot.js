@@ -43,6 +43,158 @@
     };
     window._dsmartApState = apState;
 
+    const apWebSerial = {
+      active: false,
+      portObj: null,
+      reader: null,
+      writer: null,
+      ws: null,
+      writeChain: Promise.resolve(),
+    };
+
+    function _updateApWebSerialBtnUI(active) {
+      const btn = document.getElementById('btnApWebSerial');
+      if (!btn) return;
+      btn.textContent = active ? '🔌 Ngắt USB' : '🌐 USB Trình duyệt';
+      btn.className = active
+        ? 'px-2.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white border border-emerald-700 text-xs font-semibold whitespace-nowrap transition'
+        : 'px-2.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-300 text-xs font-semibold whitespace-nowrap transition';
+    }
+
+    async function apDisconnectWebSerial(silent = false) {
+      apWebSerial.active = false;
+      _updateApWebSerialBtnUI(false);
+      if (apWebSerial.ws) {
+        try { apWebSerial.ws.close(); } catch (_) { }
+        apWebSerial.ws = null;
+      }
+      if (apWebSerial.reader) {
+        try { await apWebSerial.reader.cancel(); } catch (_) { }
+        try { apWebSerial.reader.releaseLock(); } catch (_) { }
+        apWebSerial.reader = null;
+      }
+      if (apWebSerial.writer) {
+        try { await apWebSerial.writer.close(); } catch (_) { }
+        try { apWebSerial.writer.releaseLock(); } catch (_) { }
+        apWebSerial.writer = null;
+      }
+      if (apWebSerial.portObj) {
+        try { await apWebSerial.portObj.close(); } catch (_) { }
+        apWebSerial.portObj = null;
+      }
+      if (!silent) showToast('Đã ngắt kết nối Web Serial ArduPilot.', 'info');
+    }
+
+    async function apConnectWebSerial() {
+      if (!requireAdminControl('kết nối ArduPilot FC qua USB Trình duyệt (Web Serial)')) return false;
+      if (apWebSerial.active) {
+        await apDisconnectWebSerial(false);
+        return false;
+      }
+      if (typeof navigator === 'undefined' || !navigator.serial || typeof navigator.serial.requestPort !== 'function') {
+        showToast('Trình duyệt hiện tại không hỗ trợ Web Serial API — hãy dùng Chrome hoặc Microsoft Edge trên HTTPS / http://127.0.0.1:8000!', 'error');
+        return false;
+      }
+      const baud = Number(document.getElementById('apBaudSelect')?.value || 57600);
+      const tok = String((appState.user && appState.user.sessionToken) || '');
+      if (!tok || tok.startsWith('tok_')) {
+        showToast('Vui lòng đăng nhập phiên Server thực trước khi mở cầu Web Serial!', 'warning');
+        return false;
+      }
+      let port = null;
+      try {
+        port = await navigator.serial.requestPort();
+      } catch (errPick) {
+        if (errPick && errPick.name === 'NotFoundError') return false;
+        showToast('Không chọn được cổng COM USB: ' + (errPick && errPick.message ? errPick.message : errPick), 'error');
+        return false;
+      }
+      try {
+        await port.open({ baudRate: baud });
+      } catch (errOpen) {
+        const msg = String((errOpen && errOpen.message) || errOpen || '');
+        if (/open|serial|access|denied|already|lock/i.test(msg) || (errOpen && (errOpen.name === 'NetworkError' || errOpen.name === 'InvalidStateError'))) {
+          showToast('⚠️ Cổng COM đang bị Mission Planner / QGroundControl / Arduino IDE chiếm giữ — hãy đóng phần mềm đó rồi thử lại!', 'warning');
+        } else {
+          showToast('Không mở được cổng COM USB: ' + msg, 'error');
+        }
+        return false;
+      }
+
+      apWebSerial.portObj = port;
+      apWebSerial.writer = port.writable ? port.writable.getWriter() : null;
+      apWebSerial.writeChain = Promise.resolve();
+      apWebSerial.active = true;
+      _updateApWebSerialBtnUI(true);
+
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${proto}//${location.host}/ws/ardupilot/webserial?token=${encodeURIComponent(tok)}&baud=${baud}&label=${encodeURIComponent('WEBSERIAL://USB-FC')}`;
+      const ws = new WebSocket(wsUrl);
+      ws.binaryType = 'arraybuffer';
+      apWebSerial.ws = ws;
+
+      let rxLoopStarted = false;
+      const startRxLoop = () => {
+        if (rxLoopStarted || !apWebSerial.active || !port.readable) return;
+        rxLoopStarted = true;
+        const reader = port.readable.getReader();
+        apWebSerial.reader = reader;
+        (async () => {
+          try {
+            while (apWebSerial.active && apWebSerial.reader === reader) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (value && value.length > 0 && ws.readyState === WebSocket.OPEN) {
+                ws.send(value);
+              }
+            }
+          } catch (_) {
+          } finally {
+            if (apWebSerial.active) apDisconnectWebSerial(true);
+          }
+        })();
+      };
+
+      ws.onmessage = (ev) => {
+        if (typeof ev.data === 'string') {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === 'bridge_ready') {
+              showToast(`🌐 Đã mở cổng USB Trình duyệt (${baud} baud) — đang chờ HEARTBEAT từ FC...`, 'info');
+              startRxLoop();
+            } else if (msg.type === 'connected') {
+              if (msg.ardupilot) apApplyTelemetryState(msg.ardupilot);
+              apStartTelemetryStream();
+              showToast(`✅ Đã kết nối ArduPilot FC qua USB Trình duyệt (${baud} baud)!`, 'success');
+            } else if (msg.type === 'error') {
+              showToast('Lỗi MAVLink Web Serial: ' + (msg.detail || 'Không nhận được HEARTBEAT'), 'error');
+              apDisconnectWebSerial(true);
+            }
+          } catch (_) { }
+          return;
+        }
+        if (apWebSerial.writer && ev.data) {
+          apWebSerial.writeChain = apWebSerial.writeChain.then(async () => {
+            if (!apWebSerial.active || !apWebSerial.writer) return;
+            const buf = (ev.data instanceof ArrayBuffer)
+              ? new Uint8Array(ev.data)
+              : new Uint8Array(await ev.data.arrayBuffer());
+            if (buf.length > 0) await apWebSerial.writer.write(buf);
+          }).catch(() => { });
+        }
+      };
+      ws.onclose = () => {
+        if (apWebSerial.active) apDisconnectWebSerial(true);
+      };
+      ws.onerror = () => {
+        if (apWebSerial.active) {
+          showToast('Mất kết nối cầu WebSocket ArduPilot Web Serial.', 'error');
+          apDisconnectWebSerial(true);
+        }
+      };
+      return true;
+    }
+
     const apMapCtx = {
       map: null,
       layers: {},
@@ -576,32 +728,50 @@
         const prev = sel.value;
         sel.innerHTML = '';
         const allPorts = data.ports || [];
-        allPorts.forEach(p => {
-          const opt = document.createElement('option');
-          opt.value = p.device;
-          opt.textContent = p.is_mock ? `🧪 ${p.device} — ${p.description}` : `🔌 ${p.device} — ${p.description}`;
-          sel.appendChild(opt);
-        });
-        const physPorts = allPorts.filter(p => !p.is_mock);
-        if (physPorts.length > 0 && (!prev || prev === 'MOCK://SITL-DEMO')) {
-          sel.value = physPorts[0].device;
-        } else if (prev && Array.from(sel.options).some(o => o.value === prev)) {
-          sel.value = prev;
-        }
-        apState.portsLoadedOnce = true;
-
+        const hasBrowserWebSerial = (typeof navigator !== 'undefined' && navigator.serial && typeof navigator.serial.requestPort === 'function');
         const isCloudHost = Boolean(data.cloud_mode) || (
           location.hostname !== '127.0.0.1' &&
           location.hostname !== 'localhost' &&
           !/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(location.hostname)
         );
+        const physPorts = allPorts.filter(p => !p.is_mock);
+        const renderOpt = (val, text) => {
+          const opt = document.createElement('option');
+          opt.value = val;
+          opt.textContent = text;
+          sel.appendChild(opt);
+        };
+        if (hasBrowserWebSerial && isCloudHost) {
+          renderOpt('WEBSERIAL://BROWSER-USB', '🌐 WEBSERIAL://BROWSER-USB — Chọn cổng COM trên laptop (Chạy được trên Cloud!)');
+        }
+        physPorts.forEach(p => {
+          renderOpt(p.device, `🔌 ${p.device} — ${p.description}`);
+        });
+        if (hasBrowserWebSerial && !isCloudHost) {
+          renderOpt('WEBSERIAL://BROWSER-USB', '🌐 WEBSERIAL://BROWSER-USB — Chọn cổng COM qua Chrome Web Serial');
+        }
+        allPorts.filter(p => p.is_mock).forEach(p => {
+          renderOpt(p.device, `🧪 ${p.device} — ${p.description}`);
+        });
+
+        if (physPorts.length > 0 && (!prev || prev === 'MOCK://SITL-DEMO')) {
+          sel.value = physPorts[0].device;
+        } else if (hasBrowserWebSerial && isCloudHost && (!prev || prev === 'MOCK://SITL-DEMO')) {
+          sel.value = 'WEBSERIAL://BROWSER-USB';
+        } else if (prev && Array.from(sel.options).some(o => o.value === prev)) {
+          sel.value = prev;
+        }
+        apState.portsLoadedOnce = true;
+
         const linkMeta = document.getElementById('apLinkMetaText');
         if (physPorts.length === 0) {
           const msg = isCloudHost
-            ? 'Đang mở bản Cloud Render — server Internet không quét được cổng COM cắm trên laptop! Hãy mở Web Local (http://127.0.0.1:8000) để dùng FC/SiK qua COM, hoặc chọn MOCK://SITL-DEMO trên Cloud.'
+            ? (hasBrowserWebSerial
+              ? 'Bản Cloud Render sẵn sàng kết nối FC/SiK trên laptop qua nút "🌐 USB Trình duyệt" (Chrome Web Serial), hoặc chọn MOCK://SITL-DEMO.'
+              : 'Đang mở bản Cloud Render — trình duyệt hiện tại không hỗ trợ Web Serial. Hãy dùng Chrome/Edge hoặc mở Web Local (http://127.0.0.1:8000).')
             : 'Windows chưa nhận thấy cổng COM vật lý nào — kiểm tra dây USB dữ liệu của FC/SiK, đóng Mission Planner/Arduino IDE, hoặc xem Device Manager (Ports COM & LPT).';
           if (linkMeta && !apState.connected) linkMeta.textContent = msg;
-          if (!silent) showToast(msg, 'warning');
+          if (!silent) showToast(msg, isCloudHost && hasBrowserWebSerial ? 'info' : 'warning');
         } else if (!silent) {
           showToast(`Đã quét thấy ${physPorts.length} cổng COM vật lý (${physPorts.map(p => p.device).join(', ')}) + Mô phỏng SITL.`, 'success');
         }
@@ -707,10 +877,15 @@
         if (el) el.addEventListener('click', fn);
       };
       bind('btnApScanPorts', () => apScanSerialPorts(false));
+      bind('btnApWebSerial', () => apConnectWebSerial());
       bind('btnApConnect', async () => {
         const customPort = (document.getElementById('apCustomPortInput')?.value || '').trim();
         const selPort = (document.getElementById('apComPortSelect')?.value || '').trim();
         const port = customPort || selPort;
+        if (port === 'WEBSERIAL://BROWSER-USB') {
+          await apConnectWebSerial();
+          return;
+        }
         const baud = Number(document.getElementById('apBaudSelect')?.value || 57600);
         const res = await apApiPost('/api/ardupilot/connect', { port, baud }, `kết nối ArduPilot (${port})`);
         if (res) {
@@ -719,6 +894,7 @@
         }
       });
       bind('btnApQuickMock', async () => {
+        await apDisconnectWebSerial(true);
         const res = await apApiPost('/api/ardupilot/connect', { port: 'MOCK://SITL-DEMO', baud: 57600 }, 'chạy Mô phỏng SITL');
         if (res) {
           apStartTelemetryStream();
@@ -726,6 +902,7 @@
         }
       });
       bind('btnApDisconnect', async () => {
+        await apDisconnectWebSerial(true);
         const res = await apApiPost('/api/ardupilot/disconnect', {}, 'ngắt kết nối ArduPilot');
         if (res) showToast('Đã ngắt kết nối ArduPilot.', 'info');
       });
