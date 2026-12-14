@@ -27,6 +27,7 @@
       customUploadedImage: null,
       customUploadedFileName: null,
       uploadedVideoFileName: null,
+      uploadedVideoFile: null,
       uploadedVideoObjectUrl: null,
       apvVirtualPlayer: {
         active: false,
@@ -37,6 +38,7 @@
         bitmapCache: new Map(),
         base64Frames: [],
         currentFrameIdx: 0,
+        lastDisplayedFrameIdx: -1,
         totalFrames: 0,
         currentBitmap: null,
         width: 1280,
@@ -3657,7 +3659,7 @@
           drawn = true;
         } else {
           if (upVidEl && (upVidEl.readyState >= 2 || upVidEl.videoWidth > 0)) {
-            if (camTransform === 'none') {
+            if (camTransform === 'none' && !upVidEl._forceCanvasDraw) {
               nativeCompositorActive = true;
               if (upVidEl.style.opacity !== '1') upVidEl.style.opacity = '1';
               ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -5164,6 +5166,7 @@
           upVid._rvfcId = null;
           upVid._rvfcInstalled = false;
           upVid._rvfcSeq = 0;
+          upVid._forceCanvasDraw = false;
           upVid.onloadedmetadata = null;
           upVid.onloadeddata = null;
           upVid.oncanplay = null;
@@ -5178,6 +5181,7 @@
           if (typeof resetApvVirtualPlayer === 'function') {
             resetApvVirtualPlayer();
           }
+          appState.uploadedVideoFile = null;
         }
       }
       const playBtn = document.getElementById('btnVideoPlayPause');
@@ -5207,6 +5211,10 @@
       let lastObservedVideoSec = -1;
       let lastProgressSec = -1;
       let lastProgressPerf = 0;
+      let lastDecodedFrames = -1;
+      let lastDecodedPerf = 0;
+      let frameFreezeCount = 0;
+      let serverFallbackTriggered = false;
       let stallRecoveryCount = 0;
       let lastDrawnMediaKey = '';
       let lastDrawnDetVer = -1;
@@ -5216,6 +5224,13 @@
       let domRefreshScheduled = false;
       let lastScrubberPerf = 0;
       appState.telemetry.lastFramePerfMs = 0;
+      const getDecodedFrames = () => {
+        const rvfc = Number(upVid._rvfcSeq || 0);
+        const q = (typeof upVid.getVideoPlaybackQuality === 'function')
+          ? Number((upVid.getVideoPlaybackQuality() || {}).totalVideoFrames || 0)
+          : 0;
+        return Math.max(rvfc, q);
+      };
 
       function tick(nowPerf) {
         const apv = appState.apvVirtualPlayer;
@@ -5276,7 +5291,20 @@
             apv.playOriginFrame = apv.currentFrameIdx || 0;
           }
           const elapsedSec = Math.max(0, (nowPerf - apv.playOriginPerf) / 1000.0);
-          const targetIdx = (apv.playOriginFrame + Math.floor(elapsedSec * effFps)) % totalF;
+          let targetIdx = (apv.playOriginFrame + Math.floor(elapsedSec * effFps)) % totalF;
+          if (apv.serverSessionId && targetIdx !== apv.currentFrameIdx) {
+            if (!apv.bitmapCache.has(targetIdx) && apv.prefetchInFlight.size >= 2) {
+              // Keep progress timeline in sync with decoded server frames instead of racing ahead
+              apv.playOriginPerf = nowPerf;
+              apv.playOriginFrame = apv.currentFrameIdx;
+              targetIdx = apv.currentFrameIdx;
+            } else if (targetIdx > apv.currentFrameIdx + 2 && (targetIdx - apv.currentFrameIdx) < 30) {
+              // Step sequentially (+2 max) so server OpenCV uses fast cap.grab() instead of slow seek
+              targetIdx = Math.min(totalF - 1, apv.currentFrameIdx + 2);
+              apv.playOriginPerf = nowPerf;
+              apv.playOriginFrame = targetIdx;
+            }
+          }
           if (targetIdx !== apv.currentFrameIdx) {
             if (targetIdx < apv.currentFrameIdx && (apv.currentFrameIdx - targetIdx) > 5) {
               if (_patrolLap.active && _patrolLap.validFrames >= 2) {
@@ -5305,13 +5333,24 @@
           lastObservedVideoSec = curSec;
           durSec = upVid.duration || 12;
           fid = Math.round(curSec * 30);
+          const decF = getDecodedFrames();
+          if (lastDecodedPerf <= 0 || decF > lastDecodedFrames) {
+            lastDecodedFrames = decF;
+            lastDecodedPerf = nowPerf;
+            frameFreezeCount = 0;
+          }
           if (lastProgressPerf <= 0 || Math.abs(curSec - lastProgressSec) > 0.015) {
             lastProgressSec = curSec;
             lastProgressPerf = nowPerf;
             stallRecoveryCount = 0;
-          } else if (!upVid.paused && !upVid.ended && !appState.userPausedVideo && (nowPerf - lastProgressPerf) >= 1200) {
+          }
+          const timeStalled = (nowPerf - lastProgressPerf) >= 1300;
+          const frameFrozen = (lastDecodedPerf > 0 && (nowPerf - lastDecodedPerf) >= 1800 && (curSec > 0.25 || timeStalled));
+          if (!upVid.paused && !upVid.ended && !appState.userPausedVideo && (timeStalled || frameFrozen)) {
             lastProgressPerf = nowPerf;
+            lastDecodedPerf = nowPerf;
             stallRecoveryCount += 1;
+            frameFreezeCount += 1;
             if (durSec > 0.5 && curSec >= durSec - 0.25) {
               if (_patrolLap.active && _patrolLap.validFrames >= 2) {
                 completePatrolLap('video_full_lap_complete', { autoStartNext: true });
@@ -5320,11 +5359,25 @@
               lastAnalyzedVideoSec = -999;
               lastObservedVideoSec = 0;
               try { upVid.currentTime = 0; upVid.play().catch(() => { }); } catch (_) { }
-            } else {
+            } else if (frameFreezeCount === 1) {
+              upVid._forceCanvasDraw = true;
+              lastDrawnMediaKey = '';
               try {
-                upVid.currentTime = Math.min(Math.max(0, durSec - 0.08), curSec + 0.15);
+                upVid.currentTime = Math.min(Math.max(0, durSec - 0.1), curSec + 0.12);
                 upVid.play().catch(() => { });
               } catch (_) { }
+            } else if (frameFreezeCount === 2) {
+              lastDrawnMediaKey = '';
+              try {
+                upVid.currentTime = Math.min(Math.max(0, durSec - 0.1), curSec + 0.45);
+                upVid.play().catch(() => { });
+              } catch (_) { }
+            } else if (frameFreezeCount >= 3 && !serverFallbackTriggered && appState.uploadedVideoFile) {
+              serverFallbackTriggered = true;
+              try { upVid.pause(); } catch (_) { }
+              showToast('Phát hiện trình duyệt bị đứng khung hình — tự động chuyển sang bộ giải mã Server OpenCV để phát hết 100% video!', 'warning');
+              fallbackToApvVirtualOrServerDecoder(appState.uploadedVideoFile);
+              return;
             }
           }
         }
@@ -5352,7 +5405,7 @@
           : (upVid._rvfcInstalled ? ('rvfc:' + (upVid._rvfcSeq || 0)) : ('v:' + curSec.toFixed(2)));
         const hoverKey = `${appState.hoveredSlotIndex}|${appState.lockedSlotIndex}|${appState.hoveredVehicleIndex}`;
         const camTf = (appState.extCamConfig && appState.extCamConfig.transform) || 'none';
-        const isNativeHwVideo = Boolean(!isApvVirtual && camTf === 'none' && upVid.readyState >= 2);
+        const isNativeHwVideo = Boolean(!isApvVirtual && camTf === 'none' && !upVid._forceCanvasDraw && upVid.readyState >= 2);
         const hasNewVideoFrame = (mediaKey !== lastDrawnMediaKey);
         const needCanvasDraw = isNativeHwVideo
           ? (
@@ -6971,6 +7024,7 @@
       apv.frameSpans = [];
       apv.base64Frames = [];
       apv.currentBitmap = null;
+      apv.lastDisplayedFrameIdx = -1;
       apv.file = null;
       apv.totalFrames = 0;
       apv.currentFrameIdx = 0;
@@ -6984,6 +7038,9 @@
         return Promise.resolve(apv.bitmapCache.get(idx));
       }
       if (apv.prefetchInFlight.has(idx)) {
+        return Promise.resolve(null);
+      }
+      if (apv.serverSessionId && apv.prefetchInFlight.size >= (isDisplayFrame ? 3 : 2)) {
         return Promise.resolve(null);
       }
       if (!isDisplayFrame && apv.prefetchInFlight.size >= 4) {
@@ -7021,8 +7078,8 @@
         while (apv.bitmapCache.size >= 16) {
           let evicted = false;
           for (const oldKey of apv.bitmapCache.keys()) {
-            if (oldKey !== apv.currentFrameIdx && Math.abs(oldKey - idx) > 4) {
-              const oldBmp = apv.bitmapCache.get(oldKey);
+            const oldBmp = apv.bitmapCache.get(oldKey);
+            if (oldKey !== apv.currentFrameIdx && oldKey !== apv.lastDisplayedFrameIdx && oldBmp !== apv.currentBitmap && Math.abs(oldKey - idx) > 4) {
               if (oldBmp && typeof oldBmp.close === 'function') {
                 try { oldBmp.close(); } catch (_) { }
               }
@@ -7032,13 +7089,20 @@
             }
           }
           if (!evicted) {
-            const firstKey = apv.bitmapCache.keys().next().value;
-            if (firstKey === undefined) break;
-            const firstBmp = apv.bitmapCache.get(firstKey);
+            let fallbackKey = undefined;
+            for (const candKey of apv.bitmapCache.keys()) {
+              const candBmp = apv.bitmapCache.get(candKey);
+              if (candKey !== apv.currentFrameIdx && candKey !== apv.lastDisplayedFrameIdx && candBmp !== apv.currentBitmap) {
+                fallbackKey = candKey;
+                break;
+              }
+            }
+            if (fallbackKey === undefined) break;
+            const firstBmp = apv.bitmapCache.get(fallbackKey);
             if (firstBmp && typeof firstBmp.close === 'function') {
               try { firstBmp.close(); } catch (_) { }
             }
-            apv.bitmapCache.delete(firstKey);
+            apv.bitmapCache.delete(fallbackKey);
           }
         }
         apv.bitmapCache.set(idx, bmp);
@@ -7061,6 +7125,7 @@
 
       if (apv.bitmapCache.has(clampedIdx)) {
         apv.currentBitmap = apv.bitmapCache.get(clampedIdx);
+        apv.lastDisplayedFrameIdx = clampedIdx;
         apv.decodingDisplayFrame = false;
         if (forceAnalyze && apv.currentBitmap) {
           const tsMs = (clampedIdx / Math.max(1, apv.fps || 30)) * 1000.0;
@@ -7076,6 +7141,7 @@
           if (!apv.active) return;
           if (bmp) {
             apv.currentBitmap = bmp;
+            apv.lastDisplayedFrameIdx = clampedIdx;
             if (forceAnalyze) {
               const tsMs = (clampedIdx / Math.max(1, apv.fps || 30)) * 1000.0;
               initAiBackgroundWorker();
@@ -7092,8 +7158,9 @@
         });
       }
 
-      // Prefetch next 4 frames in background
-      for (let look = 1; look <= 4; look++) {
+      // Prefetch upcoming frames in background (keep server queue bounded)
+      const lookMax = apv.serverSessionId ? 2 : 4;
+      for (let look = 1; look <= lookMax; look++) {
         if (apv.totalFrames <= 1) break;
         const nextIdx = (clampedIdx + look) % apv.totalFrames;
         if (!apv.bitmapCache.has(nextIdx)) {
@@ -7346,7 +7413,7 @@
       if (appState.user.sessionToken) {
         try {
           const uploadId = `up_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
-          const chunkBytes = 16 * 1024 * 1024;
+          const chunkBytes = 4 * 1024 * 1024;
           let offset = 0;
           let chunkOk = true;
           while (offset < file.size) {
@@ -7439,6 +7506,7 @@
       clearAllOverlayAndTrackingState({ resetTrackIds: true });
       startPatrolLap('video_upload', `video://${file.name}`);
       appState.uploadedVideoFileName = file.name;
+      appState.uploadedVideoFile = file;
       appState.activeSourceType = 'uploaded_video';
       _videoLoadedPerfMs = performance.now();
       renderCurrentFrameToCanvas();
@@ -7461,6 +7529,7 @@
       appState.uploadedVideoObjectUrl = objUrl;
 
       const upVid = document.getElementById('uploadedVideoElement');
+      upVid._forceCanvasDraw = false;
       if (upVid._rvfcId && typeof upVid.cancelVideoFrameCallback === 'function') {
         try { upVid.cancelVideoFrameCallback(upVid._rvfcId); } catch (_) { }
         upVid._rvfcId = null;

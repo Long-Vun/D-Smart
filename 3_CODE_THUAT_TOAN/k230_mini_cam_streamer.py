@@ -3236,10 +3236,20 @@ def run_k230_mini_onboard():
 
     sensor = None
     def _init_k230_sensor():
-        try:
-            return Sensor(width=1280, height=720, fps=30)
-        except Exception:
-            return Sensor(width=1280, height=720)
+        errs = []
+        for sid in (2, 1, 0):
+            try:
+                s_obj = Sensor(id=sid, width=1280, height=720, fps=30)
+                _k230_boot_log("[K230-CAM] Tim thay camera CSI id=%d (1280x720@30)" % sid)
+                return s_obj
+            except Exception as e1:
+                try:
+                    s_obj = Sensor(id=sid, width=1280, height=720)
+                    _k230_boot_log("[K230-CAM] Tim thay camera CSI id=%d (1280x720)" % sid)
+                    return s_obj
+                except Exception as e2:
+                    errs.append("id=%d:%s" % (sid, e2))
+        raise OSError("Khong tim thay camera CSI (%s)" % "; ".join(errs))
     try:
         # Giữ nguyên cảm biến đầu vào 1280x720@30fps cho chất lượng thu ảnh tối ưu
         sensor = _init_k230_sensor()
@@ -3506,6 +3516,7 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
         last_tel_sec = -10.0
         last_ctrl_sec = -10.0
         last_rtsp_reg_sec = -10.0
+        last_wifi_retry_sec = 0.0
         net_backoff_until = 0.0
         consec_net_err = 0
         last_vehicles_out = []
@@ -3570,6 +3581,16 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
                 if has_wifi and consec_net_err >= 8 and K230_HARDWARE and (not _k230_wifi_still_up()):
                     print("[K230-NET] Mat ket noi Wi-Fi! Tu dong khoi dong lai mang...")
                     return
+
+                if (not has_wifi) and RF_E01_ENABLED and K230_HARDWARE and (now_sec - last_wifi_retry_sec >= 20.0):
+                    last_wifi_retry_sec = now_sec
+                    try:
+                        new_ip = connect_k230_network(wait_forever=False, max_attempts=1)
+                        if new_ip:
+                            _k230_boot_log("[K230-NET] Wi-Fi da ket noi lai -> khoi dong lai luong stream")
+                            return
+                    except Exception:
+                        pass
 
                 if not stream_on and not tele_on:
                     raw_stream_cli.close()

@@ -1,0 +1,896 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Thuyết trình Dự án D-SMART-PARK V2 — UAV Smart Parking &amp; Edge AI</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg-stage: #0b1220;
+      --bg-slide: #ffffff;
+      --navy: #0f172a;
+      --blue: #1d4ed8;
+      --sky: #0284c7;
+      --emerald: #059669;
+      --amber: #d97706;
+      --rose: #e11d48;
+      --slate-600: #475569;
+      --slate-200: #e2e8f0;
+      --slate-50: #f8fafc;
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      --font-display: 'Plus Jakarta Sans', 'Inter', sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, Menlo, monospace;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: var(--bg-stage);
+      color: var(--navy);
+      font-family: var(--font-sans);
+      overflow: hidden;
+      -webkit-font-smoothing: antialiased;
+    }
+    .deck-viewport {
+      width: 100vw; height: 100vh;
+      display: flex; align-items: center; justify-content: center;
+      padding: 18px 22px 58px;
+      position: relative;
+    }
+    .slide {
+      display: none;
+      width: min(1280px, 100%);
+      height: min(720px, calc(100vh - 76px));
+      aspect-ratio: 16 / 9;
+      background: var(--bg-slide);
+      border-radius: 22px;
+      box-shadow: 0 28px 70px rgba(2, 6, 23, 0.55);
+      padding: 36px 46px 32px;
+      flex-direction: column;
+      justify-content: space-between;
+      position: relative;
+      overflow: hidden;
+    }
+    .slide.active { display: flex; }
+    .slide::before {
+      content: "";
+      position: absolute; top: 0; left: 0; right: 0; height: 6px;
+      background: linear-gradient(90deg, #1d4ed8 0%, #0284c7 52%, #059669 100%);
+    }
+    .slide.cover {
+      background: radial-gradient(circle at 85% 18%, rgba(56, 189, 248, 0.22) 0%, transparent 45%),
+                  radial-gradient(circle at 12% 85%, rgba(16, 185, 129, 0.16) 0%, transparent 42%),
+                  linear-gradient(135deg, #091326 0%, #0f1f3d 55%, #132a4f 100%);
+      color: #f8fafc;
+    }
+    .slide-header {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
+      border-bottom: 1.5px solid var(--slate-200); padding-bottom: 12px;
+    }
+    .slide.cover .slide-header { border-bottom-color: rgba(148, 163, 184, 0.24); }
+    .kicker {
+      font-family: var(--font-mono); font-size: 12px; font-weight: 700;
+      letter-spacing: 0.08em; text-transform: uppercase; color: var(--blue);
+      margin-bottom: 4px;
+    }
+    .slide.cover .kicker { color: #38bdf8; }
+    h1 {
+      font-family: var(--font-display); font-weight: 800; line-height: 1.15;
+    }
+    .slide.cover h1 { font-size: 40px; color: #ffffff; letter-spacing: -0.02em; }
+    h2 {
+      font-family: var(--font-display); font-size: 26px; font-weight: 800;
+      color: var(--navy); letter-spacing: -0.015em; line-height: 1.2;
+    }
+    h3 { font-family: var(--font-display); font-size: 16px; font-weight: 800; color: var(--navy); margin-bottom: 6px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 12px; border-radius: 999px;
+      font-family: var(--font-mono); font-size: 12px; font-weight: 700;
+      background: #eff6ff; color: var(--blue); border: 1px solid #bfdbfe;
+      white-space: nowrap;
+    }
+    .pill.green { background: #ecfdf5; color: #047857; border-color: #a7f3d0; }
+    .pill.amber { background: #fffbeb; color: #b45309; border-color: #fde68a; }
+    .pill.dark { background: rgba(15, 23, 42, 0.72); color: #7dd3fc; border-color: rgba(56, 189, 248, 0.35); }
+    .slide-body { flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 14px; padding: 14px 0 8px; min-height: 0; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: stretch; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; align-items: stretch; }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; align-items: stretch; }
+    .grid-12 { display: grid; grid-template-columns: 7fr 5fr; gap: 18px; align-items: stretch; }
+    .card {
+      background: var(--slate-50); border: 1px solid var(--slate-200);
+      border-radius: 16px; padding: 15px 18px;
+      display: flex; flex-direction: column; gap: 7px;
+    }
+    .card.accent-blue { border-left: 4px solid var(--blue); }
+    .card.accent-green { border-left: 4px solid var(--emerald); }
+    .card.accent-amber { border-left: 4px solid var(--amber); }
+    .card.accent-rose { border-left: 4px solid var(--rose); }
+    .card.dark-box {
+      background: #0f172a; border-color: #1e293b; color: #e2e8f0;
+    }
+    .card.dark-box h3 { color: #38bdf8; }
+    ul { padding-left: 18px; display: flex; flex-direction: column; gap: 6px; }
+    li { font-size: 13.5px; line-height: 1.45; color: #1e293b; }
+    .card.dark-box li { color: #cbd5e1; }
+    p.lead { font-size: 15px; line-height: 1.55; color: var(--slate-600); }
+    .slide.cover p.lead { color: #cbd5e1; font-size: 16.5px; max-width: 820px; }
+    code {
+      font-family: var(--font-mono); font-size: 12px; font-weight: 600;
+      background: #e2e8f0; color: #0f172a; padding: 1px 6px; border-radius: 5px;
+    }
+    .card.dark-box code { background: #1e293b; color: #7dd3fc; }
+    .stat-num { font-family: var(--font-mono); font-size: 28px; font-weight: 800; line-height: 1.1; }
+    .stat-label { font-size: 12px; font-weight: 600; color: var(--slate-600); text-transform: uppercase; letter-spacing: 0.04em; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.8px; }
+    th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--slate-200); }
+    th { font-family: var(--font-mono); font-size: 11.5px; color: var(--slate-600); text-transform: uppercase; background: #f1f5f9; }
+    .slide-footer {
+      display: flex; align-items: center; justify-content: space-between;
+      border-top: 1px solid var(--slate-200); padding-top: 8px;
+      font-size: 11.5px; color: var(--slate-600); font-family: var(--font-mono);
+    }
+    .slide.cover .slide-footer { border-top-color: rgba(148, 163, 184, 0.22); color: #94a3b8; }
+
+    /* Bottom presenter controls */
+    .controls {
+      position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%);
+      display: flex; align-items: center; gap: 10px;
+      background: rgba(15, 23, 42, 0.92); color: #f8fafc;
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      border-radius: 999px; padding: 6px 14px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+      z-index: 50;
+    }
+    .controls button {
+      background: #1e293b; color: #f8fafc; border: 1px solid #334155;
+      border-radius: 999px; padding: 5px 12px; font-size: 12px; font-weight: 700;
+      cursor: pointer; font-family: var(--font-sans);
+    }
+    .controls button:hover { background: #2563eb; border-color: #3b82f6; }
+    .controls .counter { font-family: var(--font-mono); font-size: 12px; color: #93c5fd; padding: 0 6px; }
+    .progress-bar {
+      position: fixed; top: 0; left: 0; height: 3px; background: #38bdf8;
+      transition: width 0.2s ease; z-index: 60;
+    }
+
+    /* Overview Grid */
+    .overview {
+      display: none; position: fixed; inset: 0; z-index: 80;
+      background: rgba(9, 15, 29, 0.95); padding: 28px; overflow-y: auto;
+    }
+    .overview.open { display: block; }
+    .overview-grid {
+      max-width: 1200px; margin: 16px auto 0;
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 14px;
+    }
+    .ov-card {
+      background: #1e293b; color: #f8fafc; border: 1px solid #334155;
+      border-radius: 14px; padding: 14px; cursor: pointer; text-align: left;
+    }
+    .ov-card:hover, .ov-card.current { border-color: #38bdf8; background: #0f294a; }
+    .ov-num { font-family: var(--font-mono); font-size: 11px; color: #38bdf8; margin-bottom: 4px; }
+    .ov-title { font-size: 14px; font-weight: 700; }
+
+    svg.diagram { width: 100%; height: auto; display: block; }
+
+    @media print {
+      @page { size: 1280px 720px; margin: 0; }
+      html, body { background: #fff; overflow: visible; height: auto; }
+      .controls, .progress-bar, .overview { display: none !important; }
+      .deck-viewport { display: block; padding: 0; width: auto; height: auto; }
+      .slide {
+        display: flex !important; width: 1280px; height: 720px;
+        border-radius: 0; box-shadow: none; page-break-after: always;
+        -webkit-print-color-adjust: exact; print-color-adjust: exact;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div id="progressBar" class="progress-bar" style="width: 8.33%;"></div>
+
+  <main class="deck-viewport">
+
+    <!-- SLIDE 1: COVER -->
+    <section class="slide cover active" data-title="Trang bìa &amp; Tổng quan Dự án">
+      <div class="slide-header">
+        <div>
+          <div class="kicker">BÁO CÁO ĐỒ ÁN / DỰ ÁN KỸ THUẬT</div>
+        </div>
+        <span class="pill dark">D-SMART-PARK V2 • PRODUCTION READY</span>
+      </div>
+      <div class="slide-body" style="gap: 20px;">
+        <div style="display:flex; gap:10px; flex-wrap:wrap;">
+          <span class="pill dark">Dual YOLO26n Edge AI</span>
+          <span class="pill dark">CanMV K230 Mini RISC-V + KPU</span>
+          <span class="pill dark">RF E01-2G4M27SX + ESP32</span>
+          <span class="pill dark">UAV GCS (ArduPilot MAVLink2)</span>
+        </div>
+        <h1>D-SMART-PARK V2<br/><span style="color:#38bdf8;">Hệ thống UAV Giám sát &amp; Điều phối Bãi đỗ xe Thông minh</span></h1>
+        <p class="lead">
+          Giải pháp tích hợp hoàn chỉnh từ <b>AI biên (Edge AI)</b> trên máy bay không người lái,
+          <b>truyền dẫn đa kênh</b> (H.264 Cloud WSS + RTSP/TCP + RF 2.4GHz 500mW) đến
+          <b>Trạm điều khiển mặt đất Web Cloud (UAV GCS)</b> và tổng hợp báo cáo tuần tra theo vòng.
+        </p>
+        <div class="grid-4" style="margin-top: 8px;">
+          <div class="card dark-box">
+            <div class="stat-num" style="color:#38bdf8;">2 × YOLO26n</div>
+            <div class="stat-label" style="color:#94a3b8;">Nhận diện Xe &amp; Vạch 3 lớp</div>
+          </div>
+          <div class="card dark-box">
+            <div class="stat-num" style="color:#34d399;">30 FPS</div>
+            <div class="stat-label" style="color:#94a3b8;">H.264 VENC + WebCodecs GPU</div>
+          </div>
+          <div class="card dark-box">
+            <div class="stat-num" style="color:#fbbf24;">18 Bytes</div>
+            <div class="stat-label" style="color:#94a3b8;">Gói RF E01 + CRC16 ngoài trời</div>
+          </div>
+          <div class="card dark-box">
+            <div class="stat-num" style="color:#a78bfa;">75 / 75</div>
+            <div class="stat-label" style="color:#94a3b8;">Unit Tests PASS &amp; Cloud Live</div>
+          </div>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>Server Cloud: https://d-smart-1.onrender.com</span>
+        <span>Phím điều khiển: ← → chuyển trang • F toàn màn hình • G mục lục • P xuất PDF</span>
+      </div>
+    </section>
+
+    <!-- SLIDE 2: PROBLEM & OBJECTIVES -->
+    <section class="slide" data-title="Bối cảnh, Bài toán &amp; Mục tiêu">
+      <div class="slide-header">
+        <div>
+          <div class="kicker">01 • ĐẶT VẤN ĐỀ &amp; MỤC TIÊU</div>
+          <h2>Tại sao cần UAV Edge AI cho Giám sát Bãi đỗ xe?</h2>
+        </div>
+        <span class="pill">Problem &amp; Motivation</span>
+      </div>
+      <div class="slide-body">
+        <div class="grid-2">
+          <div class="card accent-rose">
+            <h3>Hạn chế của giải pháp truyền thống</h3>
+            <ul>
+              <li><b>Cảm biến âm đất / siêu âm từng ô:</b> Chi phí thi công, đi dây nguồn &amp; bảo trì tăng tuyến tính theo số ô đỗ ngoài trời quy mô lớn.</li>
+              <li><b>Camera cố định góc thấp:</b> Dễ bị khuất tầm nhìn (xe lớn che xe nhỏ), cần lắp nhiều cột và khó tái cấu hình mặt bằng tạm/sự kiện.</li>
+              <li><b>Đẩy toàn bộ video HD lên server xử lý AI:</b> Ngốn băng thông đường truyền UAV, độ trễ cao và đòi hỏi GPU đắt tiền trên Cloud.</li>
+              <li><b>Mất Wi-Fi ngoài trời:</b> UAV bay bãi rộng ngoài tầm phủ Wi-Fi thì web truyền thống mất hoàn toàn dữ liệu đếm xe.</li>
+            </ul>
+          </div>
+          <div class="card accent-green">
+            <h3>Mục tiêu kỹ thuật của D-SMART-PARK V2</h3>
+            <ul>
+              <li><b>Xử lý AI ngay trên UAV (CanMV K230 Mini):</b> Chạy 2 model <code>.kmodel</code> trên KPU, tự lọc cảnh giả &amp; đối khớp vị trí đỗ theo thời gian thực.</li>
+              <li><b>Truyền thông lai đa kênh:</b> Có Wi-Fi/4G thì đẩy video <code>H.264 WSS</code> siêu mượt; mất Wi-Fi thì tự động giữ báo cáo qua sóng <code>RF E01-2G4M27SX</code>.</li>
+              <li><b>Tổng hợp đúng cả vòng bay:</b> Không lấy số xe ở lần quét cuối mà cộng dồn, khử trùng lặp cả bãi khi hoàn thành vòng <code>AUTO / RTL</code>.</li>
+              <li><b>Trạm Bay Web UAV GCS hợp nhất:</b> Điều khiển ArduPilot qua COM / Chrome Web Serial trực tiếp trên Cloud, an toàn cao với RBAC &amp; Observer-only.</li>
+            </ul>
+          </div>
+        </div>
+        <div class="card accent-blue" style="flex-direction: row; align-items: center; justify-content: space-between; padding: 12px 18px;">
+          <span style="font-size:13.5px; font-weight:700; color:#0f172a;">Triết lý thiết kế:</span>
+          <span style="font-size:13px; color:#334155;">Tính toán nặng đẩy xuống phần cứng biên (K230 KPU + VENC) &amp; GPU trình duyệt (WebCodecs) → Web Server Cloud nhẹ, chạy mượt ngay trên gói 512 MB RAM.</span>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>D-SMART-PARK V2 • Đặt vấn đề</span>
+        <span>Slide 2 / 12</span>
+      </div>
+    </section>
+
+    <!-- SLIDE 3: OVERALL 3-TIER ARCHITECTURE -->
+    <section class="slide" data-title="Kiến trúc Tổng thể 3 Tầng">
+      <div class="slide-header">
+        <div>
+          <div class="kicker">02 • KIẾN TRÚC HỆ THỐNG</div>
+          <h2>Kiến trúc Tổng thể 3 Tầng (UAV ↔ Truyền dẫn ↔ Web Cloud)</h2>
+        </div>
+        <span class="pill">System Architecture</span>
+      </div>
+      <div class="slide-body">
+        <svg class="diagram" viewBox="0 0 1160 400" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <marker id="arrB" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#1d4ed8"/></marker>
+            <marker id="arrG" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#059669"/></marker>
+            <marker id="arrA" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#d97706"/></marker>
+          </defs>
+          <!-- Tier 1: UAV -->
+          <rect x="12" y="18" width="320" height="364" rx="18" fill="#eff6ff" stroke="#93c5fd" stroke-width="2"/>
+          <text x="30" y="48" font-family="Plus Jakarta Sans, sans-serif" font-size="16" font-weight="800" fill="#1e3a8a">TẦNG 1: TRÊN UAV (AIRBORNE)</text>
+          <rect x="28" y="68" width="288" height="106" rx="12" fill="#ffffff" stroke="#bfdbfe" stroke-width="1.5"/>
+          <text x="42" y="92" font-size="14" font-weight="800" fill="#0f172a">CanMV K230 Mini (Edge AI)</text>
+          <text x="42" y="114" font-size="12" fill="#475569">• CSI 1280×720@30fps → VENC H.264 (512×288)</text>
+          <text x="42" y="133" font-size="12" fill="#475569">• KPU Xen kẽ: Car + Slot 3 lớp (.kmodel)</text>
+          <text x="42" y="152" font-size="12" fill="#475569">• Scene Guard + Lọc hình học + Wi-Fi/4G Auto</text>
+
+          <rect x="28" y="188" width="288" height="82" rx="12" fill="#ffffff" stroke="#fde68a" stroke-width="1.5"/>
+          <text x="42" y="212" font-size="14" font-weight="800" fill="#92400e">Module RF Ebyte E01-2G4M27SX</text>
+          <text x="42" y="233" font-size="12" fill="#475569">• nRF24L01P + PA/LNA 27dBm (CH108, 2508MHz)</text>
+          <text x="42" y="252" font-size="12" fill="#475569">• Gói 18B Binary + CRC16 (SoftSPI/UART)</text>
+
+          <rect x="28" y="284" width="288" height="82" rx="12" fill="#ffffff" stroke="#a7f3d0" stroke-width="1.5"/>
+          <text x="42" y="308" font-size="14" font-weight="800" fill="#065f46">Flight Controller (ArduPilot)</text>
+          <text x="42" y="329" font-size="12" fill="#475569">• Pixhawk / Cube + GPS GNSS + La bàn</text>
+          <text x="42" y="348" font-size="12" fill="#475569">• TELEM1 → SiK 433/915MHz (MAVLink2)</text>
+
+          <!-- Tier 2: Comms & Ground Relay -->
+          <rect x="380" y="18" width="380" height="364" rx="18" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2"/>
+          <text x="398" y="48" font-family="Plus Jakarta Sans, sans-serif" font-size="16" font-weight="800" fill="#0f172a">TẦNG 2: TRUYỀN DẪN &amp; TRẠM ĐẤT</text>
+
+          <rect x="396" y="68" width="348" height="90" rx="12" fill="#ffffff" stroke="#93c5fd" stroke-width="1.5"/>
+          <text x="410" y="92" font-size="13.5" font-weight="800" fill="#1d4ed8">Kênh 1: Wi-Fi / 4G (Xuyên NAT Cloud)</text>
+          <text x="410" y="113" font-size="12" fill="#475569">• WSS Outbound /ws/k230/ingest_h264 (Key Auth)</text>
+          <text x="410" y="132" font-size="12" fill="#475569">• HTTPS Telemetry JSON + RTSP/TCP LAN (RFC 6184)</text>
+
+          <rect x="396" y="172" width="348" height="92" rx="12" fill="#ffffff" stroke="#fcd34d" stroke-width="1.5"/>
+          <text x="410" y="196" font-size="13.5" font-weight="800" fill="#b45309">Kênh 2: RF Offline → ESP32-WROOM RX</text>
+          <text x="410" y="217" font-size="12" fill="#475569">• Giải mã gói 18B + Kiểm tra CRC16-CCITT</text>
+          <text x="410" y="236" font-size="12" fill="#475569">• Xuất JSON qua USB COM → Esp32RfSerialService</text>
+
+          <rect x="396" y="278" width="348" height="88" rx="12" fill="#ffffff" stroke="#6ee7b7" stroke-width="1.5"/>
+          <text x="410" y="302" font-size="13.5" font-weight="800" fill="#047857">Kênh 3: SiK / USB → Chrome Web Serial</text>
+          <text x="410" y="323" font-size="12" fill="#475569">• Cầu nối /ws/ardupilot/webserial ↔ TCP ↔ pymavlink</text>
+          <text x="410" y="342" font-size="12" fill="#475569">• Điều khiển FC cắm laptop ngay trên Web Cloud</text>
+
+          <!-- Tier 3: Server & Browser -->
+          <rect x="808" y="18" width="340" height="364" rx="18" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="2"/>
+          <text x="826" y="48" font-family="Plus Jakarta Sans, sans-serif" font-size="16" font-weight="800" fill="#065f46">TẦNG 3: WEB CLOUD &amp; GIAO DIỆN</text>
+
+          <rect x="824" y="68" width="308" height="142" rx="12" fill="#ffffff" stroke="#a7f3d0" stroke-width="1.5"/>
+          <text x="838" y="92" font-size="13.5" font-weight="800" fill="#0f172a">FastAPI Backend (Render Docker)</text>
+          <text x="838" y="114" font-size="12" fill="#475569">• DualParkingPipeline (PyTorch CPU / ONNX)</text>
+          <text x="838" y="133" font-size="12" fill="#475569">• PatrolLapManager (Chốt báo cáo cả vòng)</text>
+          <text x="838" y="152" font-size="12" fill="#475569">• ArduPilotMavlinkService + QGC WPL 110</text>
+          <text x="838" y="171" font-size="12" fill="#475569">• SQLite + RBAC Admin/Viewer + Security Headers</text>
+          <text x="838" y="190" font-size="12" fill="#475569">• H.264 WS Relay + MJPEG HTTP Fallback</text>
+
+          <rect x="824" y="224" width="308" height="142" rx="12" fill="#ffffff" stroke="#93c5fd" stroke-width="1.5"/>
+          <text x="838" y="248" font-size="13.5" font-weight="800" fill="#1d4ed8">Web Dashboard &amp; UAV GCS UI</text>
+          <text x="838" y="270" font-size="12" fill="#475569">• WebCodecs VideoDecoder + rAF Canvas 60FPS</text>
+          <text x="838" y="289" font-size="12" fill="#475569">• AI Background Worker dự phòng mượt video</text>
+          <text x="838" y="308" font-size="12" fill="#475569">• Google Maps 4 lớp + La bàn HUD + Slide ARM</text>
+          <text x="838" y="327" font-size="12" fill="#475569">• PiP Camera K230 + Lịch sử Báo cáo CSV/JSON</text>
+
+          <!-- Arrows -->
+          <line x1="316" y1="115" x2="392" y2="115" stroke="#1d4ed8" stroke-width="2.5" marker-end="url(#arrB)"/>
+          <line x1="316" y1="226" x2="392" y2="226" stroke="#d97706" stroke-width="2.5" marker-end="url(#arrA)"/>
+          <line x1="316" y1="322" x2="392" y2="322" stroke="#059669" stroke-width="2.5" marker-end="url(#arrG)"/>
+          <line x1="744" y1="115" x2="820" y2="115" stroke="#1d4ed8" stroke-width="2.5" marker-end="url(#arrB)"/>
+          <line x1="744" y1="218" x2="820" y2="160" stroke="#d97706" stroke-width="2.5" marker-end="url(#arrA)"/>
+          <line x1="744" y1="322" x2="820" y2="275" stroke="#059669" stroke-width="2.5" marker-end="url(#arrG)"/>
+        </svg>
+      </div>
+      <div class="slide-footer">
+        <span>D-SMART-PARK V2 • Kiến trúc 3 tầng</span>
+        <span>Slide 3 / 12</span>
+      </div>
+    </section>
+
+    <!-- SLIDE 4: HARDWARE STACK -->
+    <section class="slide" data-title="Phần cứng UAV &amp; Trạm Mặt Đất">
+      <div class="slide-header">
+        <div>
+          <div class="kicker">03 • HỆ THỐNG PHẦN CỨNG</div>
+          <h2>Cấu hình Phần cứng UAV &amp; Trạm Thu Mặt Đất</h2>
+        </div>
+        <span class="pill">Hardware Stack</span>
+      </div>
+      <div class="slide-body">
+        <div class="grid-2">
+          <div class="card accent-blue">
+            <h3>1. Bo mạch AI Biên: CanMV K230 Mini</h3>
+            <ul>
+              <li><b>Vi xử lý &amp; Tăng tốc:</b> Dual-core RISC-V + bộ tăng tốc NPU <b>KPU</b> (chạy <code>nncase .kmodel</code> trực tiếp trên chip).</li>
+              <li><b>Cảm biến CSI:</b> Thu gốc <code>1280×720@30fps</code>, chia 2 kênh song song: kênh VENC H.264 <code>512×288</code> và kênh AI <code>640×360 RGBP888</code>.</li>
+              <li><b>Mã hóa phần cứng:</b> VENC <code>H264_PROFILE_MAIN</code>, 8 buffer ra, truyền PTS tăng đơn điệu thực tế.</li>
+              <li><b>Lưu trữ &amp; Mạng:</b> Thẻ TF chứa <code>main.py</code>, 2 model <code>.kmodel</code> và nhật ký tự chẩn đoán <code>k230_boot.log</code>.</li>
+            </ul>
+          </div>
+          <div class="card accent-amber">
+            <h3>2. Cầu Truyền Dữ Liệu RF: E01-2G4M27SX + ESP32</h3>
+            <ul>
+              <li><b>Thu phát RF 2.4 GHz:</b> Chip nRF24L01P + khuếch đại công suất <b>PA/LNA 27 dBm (500 mW)</b>, kênh <code>CH108 (2508 MHz)</code> tránh băng Wi-Fi, địa chỉ pipe <code>DSP01</code>.</li>
+              <li><b>Ràng buộc nguồn nghiêm ngặt:</b> Bắt buộc nguồn <b>3.3V riêng $\ge$ 1.5A</b> + tụ lọc <code>100µF</code> sát chân VCC–GND (không dùng 5V).</li>
+              <li><b>Trạm thu mặt đất:</b> Bo <code>ESP32 Dev Module</code> (<code>115200 baud</code> USB) giải mã gói 18 byte + kiểm CRC16, xuất JSON chuẩn <code>dsmart.rf.e01.v1</code>.</li>
+            </ul>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card accent-green">
+            <h3>3. Hệ thống Bay Tự Động (ArduPilot FC)</h3>
+            <ul>
+              <li><b>Flight Controller:</b> Pixhawk / ArduPilot hỗ trợ MAVLink2 qua USB hoặc cầu vô tuyến <b>SiK Telemetry 433/915 MHz</b> (`57600 baud`).</li>
+              <li><b>Định vị:</b> GPS GNSS (`GPS_RAW_INT`, `GPS2_RAW` fallback, `GLOBAL_POSITION_INT`) + cảm biến thái độ bay (`ATTITUDE`).</li>
+            </ul>
+          </div>
+          <div class="card">
+            <h3>4. Chuẩn chống nhiễu &amp; Vận hành thực tế</h3>
+            <ul>
+              <li>Đặt anten <b>E01 (2.4 GHz)</b> cách xa anten GPS &amp; tay cầm RC tối thiểu <code>15–20 cm</code>; dùng <code>PA_LEVEL=1</code> khi thử bàn gần &lt; 3m, <code>PA_LEVEL=3</code> khi bay ngoài trời.</li>
+              <li>Cảnh báo sụt áp &amp; kiểm tra chiếm dụng cổng COM (Mission Planner / Arduino IDE) ngay trên Web.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>D-SMART-PARK V2 • Phần cứng UAV &amp; Trạm mặt đất</span>
+        <span>Slide 4 / 12</span>
+      </div>
+    </section>
+
+    <!-- SLIDE 5: DUAL YOLO26N & EDGE AI -->
+    <section class="slide" data-title="Thị giác Máy tính Dual YOLO26n &amp; KPU">
+      <div class="slide-header">
+        <div>
+          <div class="kicker">04 • TRÍ TUỆ NHÂN TẠO &amp; THỊ GIÁC MÁY TÍNH</div>
+          <h2>Kiến trúc Dual YOLO26n &amp; Lập lịch Xen kẽ trên K230 KPU</h2>
+        </div>
+        <span class="pill green">Dual AI Pipeline</span>
+      </div>
+      <div class="slide-body">
+        <div class="grid-12">
+          <div class="card" style="justify-content: space-between;">
+            <div>
+              <h3>Sơ đồ Hợp nhất 2 Mô hình Độc lập</h3>
+              <svg class="diagram" viewBox="0 0 640 245" xmlns="http://www.w3.org/2000/svg" style="margin-top:6px;">
+                <rect x="8" y="75" width="120" height="86" rx="12" fill="#f1f5f9" stroke="#94a3b8"/>
+                <text x="24" y="112" font-size="13" font-weight="800" fill="#0f172a">Khung hình</text>
+                <text x="24" y="132" font-size="11.5" fill="#475569">640×360 / 640×640</text>
+
+                <rect x="172" y="16" width="210" height="92" rx="12" fill="#ecfdf5" stroke="#10b981" stroke-width="1.5"/>
+                <text x="186" y="40" font-size="13" font-weight="800" fill="#065f46">Nhánh 1: Phát hiện Xe</text>
+                <text x="186" y="60" font-size="11.5" fill="#334155">car-baseline (.pt 5.21 MB)</text>
+                <text x="186" y="77" font-size="11.5" fill="#334155">car_yolo_k230.kmodel (3.26 MB)</text>
+                <text x="186" y="94" font-size="11.5" fill="#047857">Chu kỳ KPU: ~0.35s | Conf ≥ 0.48</text>
+
+                <rect x="172" y="134" width="210" height="96" rx="12" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5"/>
+                <text x="186" y="158" font-size="13" font-weight="800" fill="#1e3a8a">Nhánh 2: Vạch Ô Đỗ (3 lớp)</text>
+                <text x="186" y="178" font-size="11.5" fill="#334155">corner / horizontal / vertical line</text>
+                <text x="186" y="195" font-size="11.5" fill="#334155">slot_3class_yolo_k230.kmodel</text>
+                <text x="186" y="212" font-size="11.5" fill="#1d4ed8">Chu kỳ KPU: mỗi 2.0s | Conf ≥ 0.50</text>
+
+                <rect x="424" y="54" width="206" height="134" rx="14" fill="#0f172a"/>
+                <text x="440" y="80" font-size="13" font-weight="800" fill="#38bdf8">Hợp nhất &amp; Chống nhầm</text>
+                <text x="440" y="102" font-size="11.5" fill="#e2e8f0">1. Auto-AI Scene Guard</text>
+                <text x="440" y="121" font-size="11.5" fill="#e2e8f0">2. Kiểm định tứ giác 4 góc</text>
+                <text x="440" y="140" font-size="11.5" fill="#e2e8f0">3. Kiến trúc vạch sơn (Luma)</text>
+                <text x="440" y="159" font-size="11.5" fill="#e2e8f0">4. Khớp IoU + Tâm đáy xe</text>
+                <text x="440" y="178" font-size="11.5" fill="#34d399">→ Số Xe • Có xe • Ô trống</text>
+
+                <line x1="128" y1="100" x2="170" y2="62" stroke="#10b981" stroke-width="2"/>
+                <line x1="128" y1="136" x2="170" y2="180" stroke="#3b82f6" stroke-width="2"/>
+                <line x1="382" y1="62" x2="422" y2="105" stroke="#10b981" stroke-width="2"/>
+                <line x1="382" y1="180" x2="422" y2="145" stroke="#3b82f6" stroke-width="2"/>
+              </svg>
+            </div>
+            <div style="font-size:12.5px; color:#475569; border-top:1px solid #e2e8f0; padding-top:8px;">
+              <b>Điểm nhấn:</b> Chạy xen kẽ KPU nhường <b>&ge; 80%</b> tài nguyên DRAM/GIL cho luồng video phần cứng H.264 30 FPS không bị khựng.
+            </div>
+          </div>
+
+          <div class="card accent-blue">
+            <h3>Các lớp bảo vệ độ chính xác ngoài thực tế</h3>
+            <ul>
+              <li><b>Cơ sở dữ liệu vạch 3 lớp:</b> Tự tái dựng đa giác 4 đỉnh cho từng ô đỗ dù góc nghiêng camera FPV thay đổi khi UAV liệng.</li>
+              <li><b>Auto-AI Scene Guard:</b> Phân tích độ phẳng bề mặt, mật độ cạnh &amp; nền gạch/trần nhà → tự tạm ngắt nhận diện nếu camera đang ở trong phòng hoặc chưa bay vào bãi xe.</li>
+              <li><b>Chống nhận nhầm xe máy &amp; nội thất:</b> Lọc kích thước bbox xe bất thường (<code>oversized/undersized</code>), loại bỏ dải xe máy sát lề và yêu cầu ô trống phải có viền vạch sơn thực.</li>
+              <li><b>Giảm nhấp nháy khung hình:</b> Ổn định tracking qua các khung liên tiếp và bù trượt quang học nhẹ khi UAV rung lắc.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>D-SMART-PARK V2 • Dual YOLO26n &amp; Edge AI</span>
+        <span>Slide 5 / 12</span>
+      </div>
+    </section>
+
+    <!-- SLIDE 6: PATROL LAP AGGREGATION -->
+    <section class="slide" data-title="Thuật toán Tổng hợp Báo cáo Vòng Tuần Tra">
+      <div class="slide-header">
+        <div>
+          <div class="kicker">05 • THUẬT TOÁN TỔNG HỢP TOÀN BÃI</div>
+          <h2>PatrolLapManager — Chốt Báo cáo Tổng hợp Theo Vòng Bay</h2>
+        </div>
+        <span class="pill green">Bayesian + Constellation Tracking</span>
+      </div>
+      <div class="slide-body">
+        <div class="grid-2">
+          <div class="card accent-green">
+            <h3>Bài toán thực tế khi UAV quét bãi lớn</h3>
+            <ul>
+              <li>Camera UAV chỉ thấy <b>1 góc bãi ở mỗi thời điểm</b> → nếu chỉ lấy kết quả lần quét cuối sẽ bỏ sót hàng xe ở khu vực đã bay qua trước đó.</li>
+              <li>Ngược lại, nếu chỉ cộng dồn thô từng frame sẽ bị <b>đếm trùng hàng chục lần</b> cùng một chiếc xe khi UAV bay chậm hoặc lơ lửng.</li>
+              <li>Khi UAV bay hết dãy A rồi vòng ngược <b>180°</b> sang dãy B, xe có thể ra/vào ô trong lúc vòng bay diễn ra.</li>
+            </ul>
+          </div>
+          <div class="card accent-blue">
+            <h3>Cách giải quyết trong <code>patrol_lap_aggregator.py</code></h3>
+            <ul>
+              <li><b>Đối khớp chùm điểm không gian (Constellation / Descriptor):</b> Bù tịnh tiến giữa 2 khung liên tiếp + đối khớp hướng khi quay vòng 180°, không đếm trùng xe đứng yên hay khi UAV hover.</li>
+              <li><b>Cập nhật Xác suất Bayesian:</b> Ô đỗ chỉ được chốt trạng thái <i>Có xe / Trống</i> khi tích lũy đủ bằng chứng liên tục, tự loại nhiễu xe đang chạy ở làn giữa.</li>
+              <li><b>Kích hoạt tự động theo ArduPilot:</b> Tự bắt đầu vòng khi FC chuyển <code>AUTO</code> (ARMED) và tự chốt báo cáo cuối khi chuyển <code>AUTO → RTL/LOITER/LAND</code> hoặc hoàn thành hết Waypoint.</li>
+            </ul>
+          </div>
+        </div>
+        <div class="card" style="background:#0f172a; color:#f8fafc; padding:12px 18px;">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; font-family:var(--font-mono); font-size:12.5px;">
+            <span style="color:#38bdf8;">[1. Bắt đầu AUTO]</span><span>→</span>
+            <span>[2. Cộng dồn + Khử trùng lặp từng vùng]</span><span>→</span>
+            <span>[3. Suy luận Bayesian khi Revisit 180°]</span><span>→</span>
+            <span style="color:#34d399;">[4. Chốt Báo cáo: Tổng xe • Đã đỗ • Còn trống]</span>
+          </div>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>D-SMART-PARK V2 • PatrolLapManager</span>
+        <span>Slide 6 / 12</span>
+      </div>
+    </section>
+
+    <!-- SLIDE 7: VIDEO STREAMING & OFFLINE RF -->
+    <section class="slide" data-title="Luồng Video Siêu Mượt &amp; Truyền RF Ngoài Trời">
+      <div class="slide-header">
+        <div>
+          <div class="kicker">06 • TRUYỀN DẪN ĐA KÊNH</div>
+          <h2>Stream Video H.264 Xuyên NAT &amp; Kênh Dự phòng RF Ngoài Trời</h2>
+        </div>
+        <span class="pill amber">WSS H.264 + RF E01 18B</span>
+      </div>
+      <div class="slide-body">
+        <div class="grid-2">
+          <div class="card accent-blue">
+            <h3>Video H.264 Trực tiếp → Trình duyệt (0% tải AI Web)</h3>
+            <ul>
+              <li><b>Độ phân giải chuẩn bộ nhớ VENC:</b> <code>512×288@30fps</code> (tỷ lệ 16:9, <code>512×288 = 147,456 = 36 × 4096</code> byte, triệt để lỗi sọc cầu vồng do alignment 12 trên K230).</li>
+              <li><b>Profile H.264:</b> Bắt buộc <code>H264_PROFILE_MAIN</code> để sinh PPS chuẩn và truyền PTS đơn điệu tăng thực tế.</li>
+              <li><b>Xuyên NAT lên Cloud &amp; LAN chống kẹt Firewall:</b> Đẩy H.264 Annex-B qua <code>WSS Outbound</code> lên Cloud; tại LAN dùng bộ thu <code>RTSP/TCP Interleaved</code> thuần Python (RFC 6184, tránh treo UDP).</li>
+              <li><b>Chống vỡ GOP &amp; Mượt 60Hz:</b> Bảo vệ hàng đợi luôn bắt đầu từ Keyframe (IDR), giải mã GPU <code>WebCodecs VideoDecoder</code> + cờ dirty chỉ vẽ 1 lần mỗi <code>rAF</code>, có fallback <code>/api/k230/stream.mjpg</code> trên HTTP LAN.</li>
+            </ul>
+          </div>
+          <div class="card accent-amber">
+            <h3>Truyền Dữ liệu Bãi Đỗ Không Cần Wi-Fi (RF E01)</h3>
+            <ul>
+              <li>Khi UAV bay xa ngoài vùng Wi-Fi/4G, K230 vẫn chạy AI trên chip và phát bản tin nhị phân nhỏ gọn qua <b>E01-2G4M27SX</b> về <b>ESP32 USB</b>:</li>
+            </ul>
+            <table style="margin-top:4px;">
+              <thead><tr><th>Offset</th><th>Kích thước</th><th>Nội dung gói tin (18 Bytes)</th></tr></thead>
+              <tbody>
+                <tr><td><code>0..1</code></td><td>2 B</td><td>Header đồng bộ <code>0xAA 0x55</code></td></tr>
+                <tr><td><code>2..3</code></td><td>2 B</td><td><code>type</code> (LIVE=1 / LAP=2) + <code>lap_number</code></td></tr>
+                <tr><td><code>4..11</code></td><td>8 B</td><td><code>total_vehicles</code>, <code>total_slots</code>, <code>occupied</code>, <code>free</code>, <code>frames</code></td></tr>
+                <tr><td><code>12..15</code></td><td>4 B</td><td><code>duration_01s</code> (0.1s) + <code>seq</code> chống lặp</td></tr>
+                <tr><td><code>16..17</code></td><td>2 B</td><td><b>CRC16-CCITT (0x1021)</b> kiểm lỗi toàn vẹn</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>D-SMART-PARK V2 • Truyền Video &amp; RF E01</span>
+        <span>Slide 7 / 12</span>
+      </div>
+    </section>
+
+    <!-- SLIDE 8: UAV GCS WEB COCKPIT -->
+    <section class="slide" data-title="Trạm Bay UAV GCS Tích Hợp Web">
+      <div class="slide-header">
+        <div>
+          <div class="kicker">07 • TRẠM ĐIỀU KHIỂN BAY MẶT ĐẤT</div>
+          <h2>Trạm Bay UAV GCS trên Web (Thay thế Phần mềm Desktop)</h2>
+        </div>
+        <span class="pill green">UAV_GCS Web + Chrome Web Serial</span>
+      </div>
+      <div class="slide-body">
+        <div class="grid-3">
+          <div class="card accent-blue">
+            <h3>Mission chuẩn QGC WPL 110</h3>
+            <ul>
+              <li>Đọc / xuất file <code>.waypoints</code> đủ 12 cột (<code>TAKEOFF</code>, <code>WAYPOINT</code>, <code>SPLINE</code>, <code>LAND</code>, <code>RTL</code>).</li>
+              <li><b>2 Slot Mission nhanh</b> (<code>Mission 1</code> / <code>Mission 2</code>) nạp 1 bấm.</li>
+              <li><b>Đọc lại kiểm chứng FC:</b> Nạp xong tự tải lại từng item từ Pixhawk, kiểm tra sai lệch tọa độ $\le 0.5\text{ m}$ mới báo đạt.</li>
+              <li>Kéo thả trực tiếp marker phân màu trên bản đồ Google Maps 4 lớp.</li>
+            </ul>
+          </div>
+          <div class="card accent-amber">
+            <h3>HUD &amp; An toàn chuẩn GCS</h3>
+            <ul>
+              <li><b>La bàn &amp; Đường chân trời nhân tạo (Canvas):</b> Hiển thị trực tiếp góc Roll / Pitch / Heading &amp; 4 hướng N-E-S-W.</li>
+              <li><b>Slide-to-Confirm ARM/DISARM:</b> Phải kéo thanh trượt 100% để mở/ngắt động cơ, chống bấm nhầm.</li>
+              <li><b>Chế độ Chỉ giám sát (<code>Observer-only</code>):</b> Khóa cứng toàn bộ lệnh gửi FC ở cả Frontend lẫn Backend.</li>
+              <li>Menu chuột phải bản đồ + <b>PiP Camera K230</b>.</li>
+            </ul>
+          </div>
+          <div class="card accent-green">
+            <h3>Kết nối USB ngay trên Cloud!</h3>
+            <ul>
+              <li><b>Chrome Web Serial (<code>🌐 USB Trình duyệt</code>):</b> Cắm FC hoặc cục SiK vào laptop, mở <code>https://d-smart-1.onrender.com</code> là nối thẳng MAVLink2 2 chiều.</li>
+              <li>Kiến trúc cầu: <code>Web Serial API</code> ↔ <code>/ws/ardupilot/webserial</code> ↔ TCP Loopback ↔ <code>pymavlink</code>.</li>
+              <li>Tích hợp sẵn bộ mô phỏng <b><code>MOCK://SITL-DEMO</code></b> và quét COM tự động kể cả qua Windows Registry.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>D-SMART-PARK V2 • Trạm Bay UAV GCS</span>
+        <span>Slide 8 / 12</span>
+      </div>
+    </section>
+
+    <!-- SLIDE 9: SOFTWARE, SECURITY & CLOUD -->
+    <section class="slide" data-title="Kiến trúc Phần mềm, Bảo mật &amp; Cloud Deploy">
+      <div class="slide-header">
+        <div>
+          <div class="kicker">08 • PHẦN MỀM, BẢO MẬT &amp; DEPLOY</div>
+          <h2>Cấu trúc Gọn Nhẹ, Bảo mật Production &amp; Cloud Docker</h2>
+        </div>
+        <span class="pill">FastAPI + Docker + RBAC</span>
+      </div>
+      <div class="slide-body">
+        <div class="grid-2">
+          <div class="card accent-blue">
+            <h3>Tổ chức mã nguồn 1 nguồn duy nhất (6 module)</h3>
+            <ul>
+              <li><code>1_MO_WEB/</code>: FastAPI server + Giao diện HTML (<code>148 KB &lt; 160 KB</code>), tách JS theo vai trò (<code>dsmart_app.js</code>, <code>dsmart_ardupilot.js</code>, <code>dsmart_fpv_engine.js</code>).</li>
+              <li><code>2_MODELS/</code> &amp; <code>4_TRAIN_VA_XUAT_MODEL/</code>: Weights <code>.pt</code> / <code>.onnx</code> / <code>.kmodel</code>.</li>
+              <li><code>3_CODE_THUAT_TOAN/</code>: Dual-YOLO, PatrolLap, K230, ArduPilot MAVLink + QGC WPL, ESP32 E01.</li>
+              <li><code>5_DATASETS/</code> &amp; <code>6_KIEM_THU_TESTS/</code>: Bộ kiểm định SHA256 + 75 test tự động.</li>
+              <li><b>Render Docker tối ưu:</b> PyTorch CPU wheel, loại bỏ PyQt6 &amp; dataset nặng qua <code>.dockerignore</code>, giữ SQLite bền vững qua biến <code>DSMART_DB_PATH</code>.</li>
+            </ul>
+          </div>
+          <div class="card accent-rose">
+            <h3>Củng cố Bảo mật Sẵn sàng Deploy Internet</h3>
+            <ul>
+              <li><b>Phân quyền RBAC chặt chẽ:</b> Phân tách <code>admin</code> (cấu hình model, điều khiển bay/K230) và <code>viewer</code> (chỉ xem stream &amp; báo cáo; mọi API điều khiển trả <code>403</code>).</li>
+              <li><b>Mật khẩu &amp; Session:</b> Băm <code>PBKDF2-HMAC-SHA256</code> (260,000 vòng) + không lưu thông tin đăng nhập Admin trên trình duyệt.</li>
+              <li><b>Xác thực thiết bị biên:</b> <code>X-K230-Device-Key</code> so khớp bằng <code>hmac.compare_digest</code>, không ghi key thật vào Git.</li>
+              <li><b>Chống tiêm nhiễm &amp; Lỗ hổng:</b> Chặn Path Traversal, làm sạch RTSP URL, thoát CSV Formula Injection, Rate-Limit đăng nhập, Security Headers &amp; giới hạn kích thước payload.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>D-SMART-PARK V2 • Kiến trúc Phần mềm &amp; Bảo mật</span>
+        <span>Slide 9 / 12</span>
+      </div>
+    </section>
+
+    <!-- SLIDE 10: TEST & VERIFICATION RESULTS -->
+    <section class="slide" data-title="Kết quả Kiểm thử &amp; Đánh giá Thực nghiệm">
+      <div class="slide-header">
+        <div>
+          <div class="kicker">09 • KIỂM ĐỊNH &amp; KẾT QUẢ</div>
+          <h2>Kết quả Kiểm thử Tự động &amp; Đánh giá Tối ưu Thực tế</h2>
+        </div>
+        <span class="pill green">Verified Results</span>
+      </div>
+      <div class="slide-body">
+        <div class="grid-4">
+          <div class="card accent-green">
+            <div class="stat-num" style="color:#059669;">75 / 75</div>
+            <div class="stat-label">Unit Tests PASS</div>
+            <p style="font-size:12px; color:#475569; margin-top:4px;">Bao phủ Dual-YOLO, Web Integration, RBAC, Patrol Report, RF E01, Web Serial &amp; UAV GCS.</p>
+          </div>
+          <div class="card accent-blue">
+            <div class="stat-num" style="color:#1d4ed8;">7 / 7</div>
+            <div class="stat-label">Tệp SHA256 An toàn</div>
+            <p style="font-size:12px; color:#475569; margin-top:4px;"><code>verify_preserved.py</code> xác nhận 7 tệp lõi và model baseline <code>car-baseline</code> nguyên vẹn.</p>
+          </div>
+          <div class="card accent-amber">
+            <div class="stat-num" style="color:#d97706;">45 / 45</div>
+            <div class="stat-label">Khung UAV Đạt Chuẩn</div>
+            <p style="font-size:12px; color:#475569; margin-top:4px;">Scene Guard thông qua 100% ảnh bãi đỗ thật &amp; chặn <b>3/3</b> ảnh trong nhà (sàn gạch/bàn ghế).</p>
+          </div>
+          <div class="card">
+            <div class="stat-num" style="color:#0f172a;">148 KB</div>
+            <div class="stat-label">Web Bundle Siêu Gọn</div>
+            <p style="font-size:12px; color:#475569; margin-top:4px;">Nhỏ hơn ngưỡng 160 KB; không còn hiện tượng treo UI khi đổi video ↔ K230 hay hết GOP.</p>
+          </div>
+        </div>
+        <div class="card" style="margin-top:4px;">
+          <h3>Các vấn đề thực chiến đã giải quyết dứt điểm trong quá trình thử nghiệm</h3>
+          <div class="grid-2" style="gap:12px;">
+            <ul>
+              <li><b>Sọc cầu vồng đáy video K230:</b> Khắc phục triệt để bằng khung hình <code>512×288</code> chia hết cho <code>4096 byte</code> kết hợp <code>H264_PROFILE_MAIN</code>.</li>
+              <li><b>MicroPython TLS Cloud WSS:</b> Sửa giao tiếp <code>SSLSocket</code> dùng <code>.write()/.read()</code> &amp; lọc chờ IDR sau rớt gói.</li>
+            </ul>
+            <ul>
+              <li><b>Video Web bị khựng ở 00:04.7 trên Cloud CPU yếu:</b> Bổ sung cooldown 15s chuyển AI local worker + bộ giám sát tiến trình phát (stall watchdog).</li>
+              <li><b>Thay thế thành công QGC/Mission Planner cơ bản:</b> Đưa toàn bộ Mission WPL 110 + La bàn + Web Serial lên thẳng 1 trang Web.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>D-SMART-PARK V2 • Kết quả Kiểm thử</span>
+        <span>Slide 10 / 12</span>
+      </div>
+    </section>
+
+    <!-- SLIDE 11: LIVE DEMO SCRIPT -->
+    <section class="slide" data-title="Kịch bản Demo Trực tiếp">
+      <div class="slide-header">
+        <div>
+          <div class="kicker">10 • TRÌNH DIỄN HỆ THỐNG</div>
+          <h2>Kịch bản Demo Trực tiếp (3–4 Phút)</h2>
+        </div>
+        <span class="pill">Live Demo Flow</span>
+      </div>
+      <div class="slide-body">
+        <div class="grid-4">
+          <div class="card accent-blue">
+            <h3>Bước 1: Mở Web &amp; Phân quyền</h3>
+            <ul>
+              <li>Truy cập <code>https://d-smart-1.onrender.com</code> hoặc <code>http://127.0.0.1:8000</code>.</li>
+              <li>Minh họa tài khoản <b>Viewer</b> (bị khóa nút cấu hình/bay) → chuyển sang <b>Admin</b>.</li>
+            </ul>
+          </div>
+          <div class="card accent-green">
+            <h3>Bước 2: Giám sát AI &amp; K230</h3>
+            <ul>
+              <li>Chạy video mẫu / camera K230 tại <b>Bàn Giám sát Live</b>.</li>
+              <li>Chỉ rõ 2 lớp: đa giác ô đỗ 3 lớp + bbox xe, Auto-AI Scene Guard &amp; tốc độ 60 FPS giao diện.</li>
+            </ul>
+          </div>
+          <div class="card accent-amber">
+            <h3>Bước 3: Trạm Bay UAV GCS</h3>
+            <ul>
+              <li>Mở tab <b>Trạm Bay UAV GCS</b>, kết nối <code>🌐 USB Trình duyệt</code> (hoặc <code>🧪 SITL</code>).</li>
+              <li>Bấm <b>⚡ Mission 1</b>, kéo thả WP, mở <b>Slide-to-Confirm ARM</b> &amp; chạy <b>AUTO</b>.</li>
+            </ul>
+          </div>
+          <div class="card accent-rose">
+            <h3>Bước 4: Chốt Báo cáo &amp; RF E01</h3>
+            <ul>
+              <li>Khi UAV về <code>RTL</code>, xem báo cáo tổng hợp cả bãi tự sinh ở tab <b>Lịch sử &amp; Báo cáo</b> (xuất CSV).</li>
+              <li>Trình diễn gói <code>dsmart.rf.e01.v1</code> từ <b>ESP32 + E01</b> cập nhật lên 4 thẻ KPI.</li>
+            </ul>
+          </div>
+        </div>
+        <div class="card accent-blue">
+          <h3>Mẹo dự phòng khi thuyết trình trước hội đồng</h3>
+          <p style="font-size:13.5px; color:#334155;">
+            Nếu phòng bảo vệ không có tín hiệu GPS vệ tinh hoặc mắt camera CSI đang tháo kiểm tra, bật ngay <b><code>MOCK://SITL-DEMO</code></b> + <b><code>Mission 1</code></b> kết hợp video mẫu bãi đỗ trên Dashboard để trình diễn đủ 100% quy trình vòng bay <code>AUTO → RTL → Chốt báo cáo toàn bãi</code> không gián đoạn.
+          </p>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>D-SMART-PARK V2 • Kịch bản Demo</span>
+        <span>Slide 11 / 12</span>
+      </div>
+    </section>
+
+    <!-- SLIDE 12: LIMITATIONS & FUTURE WORK -->
+    <section class="slide cover" data-title="Hạn chế, Hướng phát triển &amp; Kết luận">
+      <div class="slide-header">
+        <div>
+          <div class="kicker">11 • ĐÁNH GIÁ &amp; HƯỚNG PHÁT TRIỂN</div>
+        </div>
+        <span class="pill dark">Conclusion &amp; Q&amp;A</span>
+      </div>
+      <div class="slide-body" style="gap: 18px;">
+        <h2 style="color:#ffffff; font-size:30px;">Hạn chế Hiện tại &amp; Lộ trình Mở rộng</h2>
+        <div class="grid-2">
+          <div class="card dark-box">
+            <h3>Hạn chế cần hoàn thiện thêm</h3>
+            <ul>
+              <li>Render Free Tier dùng 512 MB RAM nên cần cân nhắc gói cao hơn khi chạy nhiều luồng AI nặng đồng thời trên Cloud.</li>
+              <li>ESP32 E01 Web Serial hiện ưu tiên đọc qua bridge local; cần bổ sung thêm cầu Web Serial ESP32 trực tiếp cho trình duyệt khi dùng Cloud thuần.</li>
+              <li>Phụ thuộc chất lượng nguồn 3.3V riêng cho module công suất cao E01-2G4M27SX và cáp FPC camera CSI trên UAV rung động.</li>
+            </ul>
+          </div>
+          <div class="card dark-box" style="border-color:#0284c7;">
+            <h3>Hướng phát triển tiếp theo</h3>
+            <ul>
+              <li><b>Cầu MAVLink 4G qua K230 Mini:</b> Nối UART FC → K230 để điều khiển bay và truyền video qua 4G không cần cục Ground Telemetry.</li>
+              <li><b>Giám sát ban đêm &amp; Đa UAV:</b> Bổ sung camera hồng ngoại/nhiệt và điều phối đội bay (multi-UAV fleet) cho bãi xe quy mô khu công nghiệp.</li>
+              <li><b>API dẫn đường cho tài xế:</b> Xuất mã QR / bản đồ ô đỗ trống gần nhất trực tiếp từ báo cáo vòng tuần tra theo thời gian thực.</li>
+            </ul>
+          </div>
+        </div>
+        <div style="text-align:center; padding-top:8px;">
+          <div style="font-family:var(--font-display); font-size:26px; font-weight:800; color:#38bdf8;">Trân trọng cảm ơn Quý Thầy Cô &amp; Hội đồng đã lắng nghe!</div>
+          <div style="font-size:14px; color:#cbd5e1; margin-top:6px;">Sẵn sàng demo trực tiếp &amp; trả lời câu hỏi (Q&amp;A)</div>
+        </div>
+      </div>
+      <div class="slide-footer">
+        <span>D-SMART-PARK V2 • CanMV K230 + Dual YOLO26n + RF E01 + UAV GCS</span>
+        <span>Slide 12 / 12</span>
+      </div>
+    </section>
+
+  </main>
+
+  <div class="controls">
+    <button type="button" id="btnPrev">← Trước</button>
+    <span class="counter" id="slideCounter">1 / 12</span>
+    <button type="button" id="btnNext">Sau →</button>
+    <button type="button" id="btnOverview">Mục lục (G)</button>
+    <button type="button" id="btnPrint">Xuất PDF (P)</button>
+    <button type="button" id="btnFull">Toàn màn hình (F)</button>
+  </div>
+
+  <div id="overviewModal" class="overview">
+    <div style="max-width:1200px; margin:0 auto; display:flex; align-items:center; justify-content:space-between; color:#fff;">
+      <h2 style="color:#fff; font-size:20px;">Mục lục Slide Thuyết trình D-SMART-PARK V2</h2>
+      <button type="button" id="btnCloseOverview" style="background:#ef4444; color:#fff; border:none; border-radius:999px; padding:6px 14px; font-weight:700; cursor:pointer;">Đóng (Esc)</button>
+    </div>
+    <div id="overviewGrid" class="overview-grid"></div>
+  </div>
+
+  <script>
+    (function () {
+      const slides = Array.from(document.querySelectorAll('.slide'));
+      const counter = document.getElementById('slideCounter');
+      const bar = document.getElementById('progressBar');
+      const ovModal = document.getElementById('overviewModal');
+      const ovGrid = document.getElementById('overviewGrid');
+      let idx = 0;
+
+      function showSlide(n) {
+        idx = Math.max(0, Math.min(slides.length - 1, n));
+        slides.forEach((s, i) => s.classList.toggle('active', i === idx));
+        counter.textContent = `${idx + 1} / ${slides.length}`;
+        bar.style.width = `${((idx + 1) / slides.length) * 100}%`;
+        renderOverview();
+      }
+
+      function renderOverview() {
+        ovGrid.innerHTML = slides.map((s, i) => `
+          <button type="button" class="ov-card ${i === idx ? 'current' : ''}" data-ov-idx="${i}">
+            <div class="ov-num">SLIDE ${String(i + 1).padStart(2, '0')}</div>
+            <div class="ov-title">${s.getAttribute('data-title') || 'Slide'}</div>
+          </button>
+        `).join('');
+        ovGrid.querySelectorAll('[data-ov-idx]').forEach(btn => {
+          btn.addEventListener('click', () => {
+            showSlide(Number(btn.getAttribute('data-ov-idx')));
+            ovModal.classList.remove('open');
+          });
+        });
+      }
+
+      function toggleFullscreen() {
+        if (!document.fullscreenElement) {
+          document.documentElement.requestFullscreen().catch(() => {});
+        } else {
+          document.exitFullscreen().catch(() => {});
+        }
+      }
+
+      document.getElementById('btnPrev').addEventListener('click', () => showSlide(idx - 1));
+      document.getElementById('btnNext').addEventListener('click', () => showSlide(idx + 1));
+      document.getElementById('btnOverview').addEventListener('click', () => ovModal.classList.toggle('open'));
+      document.getElementById('btnCloseOverview').addEventListener('click', () => ovModal.classList.remove('open'));
+      document.getElementById('btnPrint').addEventListener('click', () => window.print());
+      document.getElementById('btnFull').addEventListener('click', toggleFullscreen);
+
+      document.addEventListener('keydown', (ev) => {
+        if (ev.key === 'ArrowRight' || ev.key === 'PageDown' || ev.key === ' ') {
+          if (!ovModal.classList.contains('open')) { ev.preventDefault(); showSlide(idx + 1); }
+        } else if (ev.key === 'ArrowLeft' || ev.key === 'PageUp') {
+          if (!ovModal.classList.contains('open')) { ev.preventDefault(); showSlide(idx - 1); }
+        } else if (ev.key === 'Home') {
+          showSlide(0);
+        } else if (ev.key === 'End') {
+          showSlide(slides.length - 1);
+        } else if (ev.key.toLowerCase() === 'g') {
+          ovModal.classList.toggle('open');
+        } else if (ev.key.toLowerCase() === 'f') {
+          toggleFullscreen();
+        } else if (ev.key.toLowerCase() === 'p') {
+          window.print();
+        } else if (ev.key === 'Escape') {
+          ovModal.classList.remove('open');
+        }
+      });
+
+      showSlide(0);
+    })();
+  </script>
+</body>
+</html>

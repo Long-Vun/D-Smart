@@ -1811,22 +1811,27 @@ def create_web_app(
             if idx in cache:
                 return Response(content=cache[idx], media_type="image/jpeg")
             cap = sess["cap"]
-            if idx != sess["last_idx"] + 1:
+            last_idx = int(sess.get("last_idx", -1))
+            delta = idx - last_idx
+            if 1 < delta <= 20:
+                for _ in range(delta - 1):
+                    if not cap.grab():
+                        break
+            elif delta != 1:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
             ok, frm = cap.read()
             if not ok or frm is None:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                 ok, frm = cap.read()
                 idx = 0
-            else:
-                sess["last_idx"] = idx
+            sess["last_idx"] = idx
             if not ok or frm is None:
                 raise HTTPException(status_code=422, detail="Không đọc được khung hình.")
             h, w = frm.shape[:2]
-            if w > 1280:
-                new_h = max(1, int(round(h * (1280.0 / w))))
-                frm = cv2.resize(frm, (1280, new_h), interpolation=cv2.INTER_AREA)
-            ok_enc, jpg_buf = cv2.imencode(".jpg", frm, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
+            if w > 960:
+                new_h = max(1, int(round(h * (960.0 / w))))
+                frm = cv2.resize(frm, (960, new_h), interpolation=cv2.INTER_AREA)
+            ok_enc, jpg_buf = cv2.imencode(".jpg", frm, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
             if not ok_enc:
                 raise HTTPException(status_code=500, detail="Lỗi mã hóa JPEG.")
             jpg_bytes = jpg_buf.tobytes()

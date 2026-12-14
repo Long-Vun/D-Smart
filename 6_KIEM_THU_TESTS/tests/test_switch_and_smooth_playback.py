@@ -166,7 +166,7 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
         html_src = (ROOT / "1_MO_WEB" / "d_smart_park_web.html").read_text(encoding="utf-8")
 
         self.assertLess(len(html_src.encode("utf-8")), 160000)
-        self.assertIn("dsmart_app.js?v=20261214f", html_src)
+        self.assertIn("dsmart_app.js?v=20261214h", html_src)
         self.assertIn("btnApWebSerial", html_src)
         self.assertIn("aspect-video", html_src)
         self.assertNotIn("max-w-[1031px]", html_src)
@@ -197,6 +197,69 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
         self.assertIn("getContext('2d', { alpha: true })", app_js)
         self.assertIn("_scheduleAsyncVideoMotionSample", app_js)
         self.assertIn("isNativeHwVideo", app_js)
+        self.assertIn("_forceCanvasDraw", app_js)
+        self.assertIn("frameFreezeCount", app_js)
+        self.assertIn("lastDecodedPerf", app_js)
+        self.assertIn("oldBmp !== apv.currentBitmap", app_js)
+
+        srv_src = (ROOT / "1_MO_WEB" / "d_smart_park_web_server.py").read_text(encoding="utf-8")
+        self.assertIn("cap.grab()", srv_src)
+
+    def test_server_video_chunk_session_sequential_and_forward_skip_frames(self):
+        import cv2
+        import numpy as np
+        from fastapi.testclient import TestClient
+
+        vid_path = self.root / "sample_freeze_test.avi"
+        fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+        writer = cv2.VideoWriter(str(vid_path), fourcc, 25.0, (160, 120))
+        try:
+            for idx in range(8):
+                frame = np.full((120, 160, 3), min(255, idx * 32), dtype=np.uint8)
+                writer.write(frame)
+        finally:
+            writer.release()
+
+        raw_bytes = vid_path.read_bytes()
+        with TestClient(self.app) as client:
+            tok = client.post(
+                "/api/auth/login",
+                json={"username": "admin_nitro", "password": "admin123"},
+            ).json()["token"]
+            hdrs = {"X-Session-Token": tok}
+
+            up_res = client.post(
+                "/api/video/upload_chunk?upload_id=ut_vid_1&offset=0&file_name=sample_freeze_test.avi",
+                headers={**hdrs, "Content-Type": "application/octet-stream"},
+                content=raw_bytes,
+            )
+            self.assertEqual(up_res.status_code, 200)
+
+            open_res = client.post(
+                "/api/video/open_session",
+                headers=hdrs,
+                json={"upload_id": "ut_vid_1", "file_name": "sample_freeze_test.avi"},
+            )
+            self.assertEqual(open_res.status_code, 200)
+            s_data = open_res.json()
+            sid = s_data["session_id"]
+            self.assertGreaterEqual(s_data["total_frames"], 6)
+
+            def _mean_luma(frame_idx: int) -> float:
+                r = client.get(f"/api/video/frame?session_id={sid}&frame_idx={frame_idx}", headers=hdrs)
+                self.assertEqual(r.status_code, 200)
+                arr = np.frombuffer(r.content, dtype=np.uint8)
+                img = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+                self.assertIsNotNone(img)
+                return float(np.mean(img))
+
+            lum0 = _mean_luma(0)
+            lum1 = _mean_luma(1)
+            lum5 = _mean_luma(5)  # forward skip delta=4 exercises cap.grab()
+            lum7 = _mean_luma(7)
+            self.assertLess(lum0, lum1)
+            self.assertLess(lum1, lum5)
+            self.assertLess(lum5, lum7)
 
 
 if __name__ == "__main__":
