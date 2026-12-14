@@ -170,8 +170,8 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
         html_src = (ROOT / "1_MO_WEB" / "d_smart_park_web.html").read_text(encoding="utf-8")
 
         self.assertLess(len(html_src.encode("utf-8")), 160000)
-        self.assertIn("dsmart_fpv_engine.js?v=20261214p", html_src)
-        self.assertIn("dsmart_app.js?v=20261214p", html_src)
+        self.assertIn("dsmart_fpv_engine.js?v=20261214q", html_src)
+        self.assertIn("dsmart_app.js?v=20261214q", html_src)
         self.assertIn("btnApWebSerial", html_src)
         self.assertIn("aspect-video", html_src)
         self.assertNotIn("max-w-[1031px]", html_src)
@@ -225,12 +225,14 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
         self.assertIn("'X-Reset-Cache'", app_js)
         self.assertIn("_aiWorkerReqSeq", app_js)
         self.assertIn("reqGen", app_js)
+        self.assertIn("strongConcretePaintLot", app_js)
         self.assertIn("videoFrameReadyForAi", app_js)
         self.assertNotIn("if (_lastBackendAppliedFrameId - frameId < 120)", app_js)
         self.assertNotIn("const curFrame = appState.dynamicVideoDetections?.frame_id || 0;", app_js)
 
         fpv_js = (ROOT / "1_MO_WEB" / "assets" / "dsmart_fpv_engine.js").read_text(encoding="utf-8")
         self.assertIn("reqGen, reqSeq", fpv_js)
+        self.assertIn("strongConcretePaintLot", fpv_js)
 
         srv_src = (ROOT / "1_MO_WEB" / "d_smart_park_web_server.py").read_text(encoding="utf-8")
         self.assertIn("cap.grab()", srv_src)

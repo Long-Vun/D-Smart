@@ -246,6 +246,38 @@ class DetectionOptimizationTests(unittest.TestCase):
         self.assertEqual(r_in.status_code, 200)
         self.assertFalse(r_in.json()["scene_guard"]["is_parking_lot"])
 
+        # 3. Sunlit concrete parking lot filled with white cars (overbright_ratio > 0.25, green_ratio == 0, strong paint edges) -> must pass
+        sunlit = np.full((360, 640, 3), 166, dtype=np.uint8)
+        for x in range(40, 600, 64):
+            cv2.line(sunlit, (x, 40), (x, 320), (245, 245, 245), 3)
+            cv2.rectangle(sunlit, (x + 8, 60), (x + 56, 155), (242, 242, 246), -1)
+            cv2.rectangle(sunlit, (x + 14, 78), (x + 50, 102), (48, 52, 58), -1)
+            cv2.rectangle(sunlit, (x + 8, 205), (x + 56, 300), (242, 242, 246), -1)
+            cv2.rectangle(sunlit, (x + 14, 224), (x + 50, 248), (48, 52, 58), -1)
+        ok_sun, buf_sun = cv2.imencode(".jpg", sunlit, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        self.assertTrue(ok_sun)
+        r_sun = self.client.post(
+            "/api/frame/infer_dual_raw",
+            content=buf_sun.tobytes(),
+            headers={"Content-Type": "image/jpeg", "X-Session-Token": self.token, "X-Reset-Cache": "1"},
+        )
+        self.assertEqual(r_sun.status_code, 200)
+        sg_sun = r_sun.json()["scene_guard"]
+        self.assertTrue(sg_sun["is_parking_lot"], f"Sunlit white-car lot rejected: {sg_sun}")
+
+        # 4. Overbright white indoor desk/wall without parking paint lattice -> must reject
+        wall = np.full((360, 640, 3), 240, dtype=np.uint8)
+        wall[220:360, :] = (165, 165, 165)
+        ok_wall, buf_wall = cv2.imencode(".jpg", wall, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        self.assertTrue(ok_wall)
+        r_wall = self.client.post(
+            "/api/frame/infer_dual_raw",
+            content=buf_wall.tobytes(),
+            headers={"Content-Type": "image/jpeg", "X-Session-Token": self.token, "X-Reset-Cache": "1"},
+        )
+        self.assertEqual(r_wall.status_code, 200)
+        self.assertFalse(r_wall.json()["scene_guard"]["is_parking_lot"])
+
     def test_uav_lot_rectangular_slots_and_no_tilted_outliers(self) -> None:
         img_dir = ROOT / "5_DATASETS" / "datasets" / "fpv_parking" / "images" / "test"
         p1 = img_dir / "test_1_f01785.jpg"

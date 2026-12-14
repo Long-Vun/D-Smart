@@ -2613,11 +2613,13 @@ function evalSceneGuard(imgData, ow, oh, isUploadedMedia) {
   const concreteRatio = concretePx / n, skinRatio = skinPx / n, overbrightRatio = overbrightPx / n, greenRatio = greenPx / n, paintEdgeRatio = paintEdgePx / n;
   const darkRatio = darkPx / n, vividNgRatio = vividNgPx / n, superVividRatio = superVividPx / n;
   const vividHueBins = (hb0 / n > 0.012 ? 1 : 0) + (hb1 / n > 0.012 ? 1 : 0) + (hb2 / n > 0.012 ? 1 : 0) + (hb3 / n > 0.012 ? 1 : 0);
+  const strongConcretePaintLot = (concreteRatio >= 0.30 && paintEdgeRatio >= 0.024 && skinRatio < 0.025 && superVividRatio < 0.035);
+  const effOverbrightThr = strongConcretePaintLot ? 0.44 : 0.22;
   const isIndoorOrNonParking = (
     (skinRatio >= 0.048) ||
     (superVividRatio >= 0.028) ||
     (vividHueBins >= 2 && vividNgRatio >= 0.065) ||
-    (overbrightRatio >= 0.22 && greenRatio < 0.04) ||
+    (overbrightRatio >= effOverbrightThr && greenRatio < 0.04) ||
     (darkRatio >= 0.42) ||
     (darkRatio >= 0.12 && vividNgRatio >= 0.06 && concreteRatio < 0.50) ||
     (concreteRatio < 0.20)
@@ -2628,7 +2630,7 @@ function evalSceneGuard(imgData, ow, oh, isUploadedMedia) {
   if (!isParkingLot) {
     if (skinRatio >= 0.048) reason = 'Phát hiện người / bàn tay / cận cảnh không phải bãi đỗ xe — Tự động TẮT vẽ Box AI';
     else if (superVividRatio >= 0.028 || (vividHueBins >= 2 && vividNgRatio >= 0.065)) reason = 'Phát hiện vật thể màu nổi / mô hình / đồ điện tử trong nhà — Tự động TẮT vẽ Box AI';
-    else if (overbrightRatio >= 0.22 && greenRatio < 0.04) reason = 'Phát hiện mặt bàn trắng / tường / trần đèn trong nhà — Tự động TẮT vẽ Box AI';
+    else if (overbrightRatio >= effOverbrightThr && greenRatio < 0.04) reason = 'Phát hiện mặt bàn trắng / tường / trần đèn trong nhà — Tự động TẮT vẽ Box AI';
     else reason = 'Khung hình không có mặt sân bê tông & vạch kẻ bãi đỗ xe — Tự động TẮT vẽ Box AI';
   }
   const conf = isParkingLot

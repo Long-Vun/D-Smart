@@ -2661,12 +2661,16 @@
           bestT.smoothedOccScore = (bestT.smoothedOccScore || 0) * 0.65 + newOccWeight * 0.35;
 
           if (bestT.occupancy === 'occupied') {
-            if (bestT.freeStreak >= 5 || bestT.smoothedOccScore < 0.22) {
+            const freeNeed = immediateConfirm ? 2 : 5;
+            const freeScoreLim = immediateConfirm ? 0.36 : 0.22;
+            if (bestT.freeStreak >= freeNeed || bestT.smoothedOccScore < freeScoreLim) {
               bestT.occupancy = 'free';
               bestT.candidate_vehicle_ids = [];
             }
           } else {
-            if (bestT.occStreak >= 2 || bestT.smoothedOccScore > 0.62) {
+            const occNeed = immediateConfirm ? 1 : 2;
+            const occScoreLim = immediateConfirm ? 0.48 : 0.62;
+            if (bestT.occStreak >= occNeed || bestT.smoothedOccScore > occScoreLim) {
               bestT.occupancy = 'occupied';
               bestT.candidate_vehicle_ids = ns.candidate_vehicle_ids || [];
             }
@@ -3062,12 +3066,14 @@
       const vividNgRatio = vividNgPx / n;
       const superVividRatio = superVividPx / n;
       const vividHueBins = (hb0 / n > 0.012 ? 1 : 0) + (hb1 / n > 0.012 ? 1 : 0) + (hb2 / n > 0.012 ? 1 : 0) + (hb3 / n > 0.012 ? 1 : 0);
+      const strongConcretePaintLot = (concreteRatio >= 0.30 && paintEdgeRatio >= 0.024 && skinRatio < 0.025 && superVividRatio < 0.035);
+      const effOverbrightThr = strongConcretePaintLot ? 0.44 : 0.22;
 
       const isIndoorOrNonParking = (
         (skinRatio >= 0.048) ||
         (superVividRatio >= 0.028) ||
         (vividHueBins >= 2 && vividNgRatio >= 0.065) ||
-        (overbrightRatio >= 0.22 && greenRatio < 0.04) ||
+        (overbrightRatio >= effOverbrightThr && greenRatio < 0.04) ||
         (darkRatio >= 0.42) ||
         (darkRatio >= 0.12 && vividNgRatio >= 0.06 && concreteRatio < 0.50) ||
         (concreteRatio < 0.20)
@@ -3081,7 +3087,7 @@
           reason = 'Phát hiện người / bàn tay / cận cảnh không phải bãi đỗ xe — Tự động TẮT vẽ Box AI';
         } else if (superVividRatio >= 0.028 || (vividHueBins >= 2 && vividNgRatio >= 0.065)) {
           reason = 'Phát hiện vật thể màu nổi / mô hình / đồ điện tử trong nhà — Tự động TẮT vẽ Box AI';
-        } else if (overbrightRatio >= 0.22 && greenRatio < 0.04) {
+        } else if (overbrightRatio >= effOverbrightThr && greenRatio < 0.04) {
           reason = 'Phát hiện mặt bàn trắng / tường / trần đèn trong nhà — Tự động TẮT vẽ Box AI';
         } else {
           reason = 'Khung hình không có mặt sân bê tông & vạch kẻ bãi đỗ xe — Tự động TẮT vẽ Box AI';
@@ -3234,7 +3240,7 @@
       const activeTokenFast = appState.user && appState.user.sessionToken;
       if (asyncWorkerMode && appState.backendConnected && activeTokenFast && offscreen) {
         const nowFast = performance.now();
-        const minInferGapMs = appState.isHeavyVideoMode ? 180 : 120;
+        const minInferGapMs = (_lastBackendRttMs >= 240 ? 0 : (appState.isHeavyVideoMode ? 75 : 45));
         const inferStuckMs = _lastBackendResultMs > 0
           ? (_lastBackendRttMs >= 450 ? 11000 : 5200)
           : 18000;
@@ -3544,7 +3550,8 @@
                 uploadCanvas = _backendUploadOc;
               }
               if (uploadCanvas && _preferRawInferEndpoint && typeof _backendUploadOc.convertToBlob === 'function') {
-                jpgBlobPromise = _backendUploadOc.convertToBlob({ type: 'image/jpeg', quality: 0.55 }).catch(() => null);
+                const qRaw = _lastBackendRttMs >= 350 ? 0.46 : 0.56;
+                jpgBlobPromise = _backendUploadOc.convertToBlob({ type: 'image/jpeg', quality: qRaw }).catch(() => null);
               }
             }
           }
@@ -3583,7 +3590,8 @@
 
         async function _postInferWithToken(tokVal) {
           if (_preferRawInferEndpoint) {
-            const jpgBlob = jpgBlobPromise ? await jpgBlobPromise : await _canvasToJpegBlob(uploadCanvas, 0.62);
+            const qRawFallback = _lastBackendRttMs >= 350 ? 0.46 : 0.56;
+            const jpgBlob = jpgBlobPromise ? await jpgBlobPromise : await _canvasToJpegBlob(uploadCanvas, qRawFallback);
             if (reqSeq !== _backendSyncSeq || inferAc.signal.aborted) return null;
             if (jpgBlob) {
               const rawRes = await fetch(`${baseUrl}/api/frame/infer_dual_raw`, {
@@ -3819,7 +3827,7 @@
             });
             const dedupedSrvSlots = nonMaxSuppressionSlots(srvSlots, 0.015, 42.0);
             const isSlowCloudBackend = _lastBackendRttMs >= 450;
-            const immediateConfirmNow = (reqSourceType === 'uploaded_image' || !appState.isStreaming || appState.userPausedVideo || isSlowCloudBackend);
+            const immediateConfirmNow = true;
             const smoothedSrv = smoothDetectionsTemporally(srvVehicles, dedupedSrvSlots, {
               camStepDx: detStepDx,
               camStepDy: detStepDy,
@@ -3887,9 +3895,39 @@
         }
       } finally {
         clearTimeout(reqTimeoutId);
+        const wasCurrentAc = (_backendInferAbort === inferAc);
         if (_backendInferAbort === inferAc) {
           _backendInferAbort = null;
           _backendInferInFlight = false;
+        }
+        if (
+          wasCurrentAc &&
+          reqSeq === _backendSyncSeq &&
+          appState.isStreaming &&
+          !appState.userPausedVideo &&
+          appState.activeSourceType === 'uploaded_video' &&
+          _lastBackendRttMs >= 200 &&
+          performance.now() >= _backendCooldownUntil
+        ) {
+          const chainSeq = _backendSyncSeq;
+          const chainGen = appState.streamGeneration;
+          requestAnimationFrame(() => {
+            if (
+              chainSeq !== _backendSyncSeq ||
+              chainGen !== appState.streamGeneration ||
+              _backendInferInFlight ||
+              !appState.isStreaming ||
+              appState.userPausedVideo ||
+              appState.activeSourceType !== 'uploaded_video'
+            ) {
+              return;
+            }
+            const vNow = document.getElementById('uploadedVideoElement');
+            if (vNow && vNow.readyState >= 2 && vNow.videoWidth > 0) {
+              const cs = vNow.currentTime || 0;
+              syncFrameWithBackendYoloModel(Math.round(cs * 30), cs * 1000.0, vNow);
+            }
+          });
         }
       }
     }
@@ -8208,6 +8246,10 @@
 
         initAiBackgroundWorker();
         appState.userPausedVideo = false;
+        if (upVid.readyState >= 2 && upVid.videoWidth > 0) {
+          appState.isStreaming = true;
+          analyzeMediaSourceFrame(upVid, 0, 0.0, true);
+        }
         upVid.play().then(() => {
           if (appState.streamGeneration !== uploadGen || appState.activeSourceType !== 'uploaded_video') return;
           upVid.onerror = null;
@@ -8218,6 +8260,7 @@
           startVideoPlaybackLoop();
         }).catch(() => {
           if (appState.streamGeneration !== uploadGen || appState.activeSourceType !== 'uploaded_video') return;
+          appState.isStreaming = false;
           // If autoplay was blocked or video is paused, seek to 0.01s to force frame decode and render
           try { upVid.currentTime = 0.01; } catch (_) { }
           requestAnimationFrame(() => {

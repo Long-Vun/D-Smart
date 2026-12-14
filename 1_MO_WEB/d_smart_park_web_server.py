@@ -3917,14 +3917,21 @@ def create_web_app(
                     vivid_hue_bins += 1
 
             strong_outdoor_lot = (concrete_ratio >= 0.28 and paint_edge_ratio >= 0.012 and green_ratio >= 0.04)
+            strong_concrete_paint_lot = (
+                concrete_ratio >= 0.30
+                and paint_edge_ratio >= 0.024
+                and skin_ratio < 0.025
+                and super_vivid_ratio < 0.035
+            )
             eff_skin_thr = 0.14 if strong_outdoor_lot else 0.048
             eff_vivid_thr = 0.065 if strong_outdoor_lot else 0.028
+            eff_overbright_thr = 0.44 if strong_concrete_paint_lot else 0.22
 
             is_non_parking = (
                 (skin_ratio >= eff_skin_thr)
                 or (super_vivid_ratio >= eff_vivid_thr)
                 or (vivid_hue_bins >= 2 and vivid_ng_ratio >= (0.12 if strong_outdoor_lot else 0.065))
-                or (overbright_ratio >= 0.22 and green_ratio < 0.04)
+                or (overbright_ratio >= eff_overbright_thr and green_ratio < 0.04)
                 or (dark_ratio >= 0.42)
                 or ((not strong_outdoor_lot) and dark_ratio >= 0.12 and vivid_ng_ratio >= 0.06 and concrete_ratio < 0.50)
                 or (concrete_ratio < 0.20)
@@ -3940,7 +3947,7 @@ def create_web_app(
             elif super_vivid_ratio >= eff_vivid_thr or (vivid_hue_bins >= 2 and vivid_ng_ratio >= (0.12 if strong_outdoor_lot else 0.065)):
                 reason = "Phát hiện vật thể màu nổi / mô hình / đồ điện tử trong nhà — Tự động TẮT vẽ Box AI"
                 conf_sg = max(0.02, 0.20 - super_vivid_ratio * 2.0)
-            elif overbright_ratio >= 0.22 and green_ratio < 0.04:
+            elif overbright_ratio >= eff_overbright_thr and green_ratio < 0.04:
                 reason = "Phát hiện mặt bàn trắng / tường / trần đèn trong nhà — Tự động TẮT vẽ Box AI"
                 conf_sg = max(0.02, 0.22 - overbright_ratio * 0.6)
             else:
@@ -4170,8 +4177,12 @@ def create_web_app(
             neural_slot_3c_raw_count = 0
             slot_3c_dets = []  # (cls_id, x1, y1, x2, y2, cx, cy, conf)
             # Active Thread-Safe PyTorch / CUDA + ONNX Dual-YOLO26n Inference (car-baseline + car_fpv_multialt + parking_slot_yolo26n_best)
+            if _is_stale_req():
+                return None
             try:
                 with _TORCH_INFER_LOCK:
+                    if _is_stale_req():
+                        return None
                     if '_TORCH_DEVICE' not in globals():
                         try:
                             import torch as _th_dev
@@ -4242,7 +4253,7 @@ def create_web_app(
                             _th_inf.backends.cudnn.benchmark = False
                         elif _is_cloud_cpu and not globals().get('_TORCH_CPU_THREADS_CONFIGURED', False):
                             try:
-                                _th_inf.set_num_threads(2)
+                                _th_inf.set_num_threads(max(2, min(4, int(os.cpu_count() or 2))))
                             except Exception:
                                 pass
                             globals()['_TORCH_CPU_THREADS_CONFIGURED'] = True
@@ -4259,21 +4270,32 @@ def create_web_app(
                     if _prev_slot_cache is not None and _prev_slot_cache[1].shape == _thumb_s.shape:
                         _cache_age_s = _now_perf_s - _prev_slot_cache[0]
                         _cache_diff = float(np.mean(np.abs(_thumb_s.astype(np.int16) - _prev_slot_cache[1].astype(np.int16))))
-                        _slot_cache_ttl = 2.8 if _t_dev == 'cpu' else 0.35
-                        _slot_cache_diff = 2.2 if _t_dev == 'cpu' else 1.8
-                        if _cache_age_s < _slot_cache_ttl and _cache_diff < _slot_cache_diff:
-                            _reuse_slot_cache = True
+                        if _is_cloud_cpu:
+                            _reuse_slot_cache = (_cache_age_s < 2.8 and _cache_diff < 2.2) or (_cache_age_s < 0.65 and _cache_diff < 4.5)
+                        else:
+                            _slot_cache_ttl = 2.8 if _t_dev == 'cpu' else 0.35
+                            _slot_cache_diff = 2.2 if _t_dev == 'cpu' else 1.8
+                            if _cache_age_s < _slot_cache_ttl and _cache_diff < _slot_cache_diff:
+                                _reuse_slot_cache = True
 
                     def _run_cloud_or_local_yolo():
                         _sz_slot = 512 if _is_cloud_cpu else 640
                         _sz_base = 512 if _is_cloud_cpu else 640
+                        _sz_multi = 576 if _is_cloud_cpu else 640
+                        if _is_stale_req():
+                            return None, None, None
                         if _reuse_slot_cache:
                             r_s = None
                             slot_3c_dets.extend(list(_prev_slot_cache[2]))
                         else:
-                            r_s = _t_slot.predict(img, device=_t_dev, imgsz=_sz_slot, conf=0.35, iou=0.45, save=False, verbose=False)[0] if _t_slot is not None else None
-                        r_cm = _t_car_multi.predict(img, device=_t_dev, imgsz=640, conf=0.22, iou=0.45, save=False, verbose=False)[0] if _t_car_multi is not None else None
-                        r_c = _t_car.predict(img, device=_t_dev, imgsz=_sz_base, conf=0.22, iou=0.45, save=False, verbose=False)[0] if _t_car is not None else None
+                            r_s = _t_slot.predict(img, device=_t_dev, imgsz=_sz_slot, conf=0.30, iou=0.45, save=False, verbose=False)[0] if _t_slot is not None else None
+                        if _is_stale_req():
+                            return None, None, None
+                        r_cm = _t_car_multi.predict(img, device=_t_dev, imgsz=_sz_multi, conf=0.18, iou=0.48, save=False, verbose=False)[0] if _t_car_multi is not None else None
+                        if _is_stale_req():
+                            return None, None, None
+                        _run_base_car = (not _is_cloud_cpu) or _reuse_slot_cache or (r_cm is None) or (r_cm.boxes is None) or (len(r_cm.boxes) < 6)
+                        r_c = _t_car.predict(img, device=_t_dev, imgsz=_sz_base, conf=0.18, iou=0.48, save=False, verbose=False)[0] if (_t_car is not None and _run_base_car) else None
                         return r_s, r_cm, r_c
 
                     if _th_inf is not None:
@@ -4281,6 +4303,8 @@ def create_web_app(
                             _res_s, _res_cm, _res_c = _run_cloud_or_local_yolo()
                     else:
                         _res_s, _res_cm, _res_c = _run_cloud_or_local_yolo()
+                    if _is_stale_req():
+                        return None
                     if _reuse_slot_cache:
                         neural_slot_3c_raw_count = len(slot_3c_dets)
 
@@ -4342,7 +4366,7 @@ def create_web_app(
                     _blue_ct = _ii_mean(_ii_blue_ct, _by1, _by2, _bx1, _bx2)
                     _teal_ct = _ii_mean(_ii_teal_ct, _by1, _by2, _bx1, _bx2)
                     _max_rd_in = 0.78 if _gl_r >= 0.05 else 0.68
-                    _max_gr_c = 0.42 if (_cf >= 0.24 and (_bc_ring >= 0.10 or _near_s3c)) else 0.30
+                    _max_gr_c = 0.48 if (_cf >= 0.19 and (_bc_ring >= 0.08 or _near_s3c or _rd_sur >= 0.12)) else 0.32
                     if ((_blue_ct > 0.14 or _teal_ct > 0.18) and _gl_r < 0.06) or _gr_r > _max_gr_c or _rd_r > _max_rd_in:
                         return False
                     _min_sur = 0.05 if (_cf >= 0.42 and _rd_wide >= 0.13) else (0.11 if _is_multi else 0.10)
@@ -4353,9 +4377,9 @@ def create_web_app(
                     _sub_l2 = _sub_l[::2, ::2]
                     _p10_n, _p90_n = _fast_p10_p90(_sub_l2 if _sub_l2.size >= 16 else _sub_l)
                     _cnt = _p90_n - _p10_n
-                    if _cnt < 32.0:
+                    if _cnt < 26.0:
                         return False
-                    if _is_multi and not (_gl_r >= 0.035 or _cl_r >= 0.11 or _dk_r >= 0.09 or _cf >= 0.46):
+                    if _is_multi and not (_gl_r >= 0.030 or _cl_r >= 0.095 or _dk_r >= 0.080 or _cf >= 0.42 or (_cf >= 0.20 and (_bc_ring >= 0.12 or _near_s3c))):
                         return False
                     if slot_3c_dets and _rectA > 14500 and _cf < 0.62 and not _near_s3c:
                         return False
@@ -4448,7 +4472,12 @@ def create_web_app(
                         _iy = max(0, min(_mc[3], _ex[3]) - max(_mc[1], _ex[1]))
                         _inter = _ix * _iy
                         _ea = max(1, (_ex[2] - _ex[0]) * (_ex[3] - _ex[1]))
-                        if _inter / max(1, _ma + _ea - _inter) > 0.36 or _inter / min(_ma, _ea) > 0.58:
+                        _cdist = math.hypot(0.5 * (_mc[0] + _mc[2]) - 0.5 * (_ex[0] + _ex[2]), 0.5 * (_mc[1] + _mc[3]) - 0.5 * (_ex[1] + _ex[3]))
+                        _min_w_n = min(_mc[2] - _mc[0], _ex[2] - _ex[0])
+                        _side_by_side_n = (_cdist >= max(24.0, 0.52 * _min_w_n)) and (0.42 <= (_ma / float(_ea)) <= 2.35)
+                        _iou_n_lim = 0.50 if _side_by_side_n else 0.36
+                        _ovm_n_lim = 0.70 if _side_by_side_n else 0.58
+                        if _inter / max(1, _ma + _ea - _inter) > _iou_n_lim or _inter / min(_ma, _ea) > _ovm_n_lim:
                             _is_dup_m = True
                             break
                         if _ma > 1.45 * _ea and _inter / _ea > 0.32:
@@ -4968,7 +4997,10 @@ def create_web_app(
                     ov_min_bk = inter / max(1, min(a1, a2))
                     # For neural YOLO detections, never merge distinct angled side-by-side cars!
                     if b_is_yolo and k_is_yolo:
-                        if iou_bk > 0.40 or ov_min_bk > 0.62:
+                        _cdist_k = math.hypot(0.5 * (b[0] + b[2]) - 0.5 * (k[0] + k[2]), 0.5 * (b[1] + b[3]) - 0.5 * (k[1] + k[3]))
+                        _min_wk = min(b[2] - b[0], k[2] - k[0])
+                        _side_by_side_k = (_cdist_k >= max(24.0, 0.52 * _min_wk)) and (0.42 <= (a1 / float(max(1, a2))) <= 2.35)
+                        if iou_bk > (0.50 if _side_by_side_k else 0.40) or ov_min_bk > (0.70 if _side_by_side_k else 0.62):
                             dup = True
                             break
                         continue
@@ -5015,8 +5047,8 @@ def create_web_app(
                     kept_cars.append(b)
 
             # Step 2: White L/T Paint Stroke Extraction (adaptive for bright sunlit concrete)
-            is_bright_concrete = (p75 >= 190.0)
-            paint_diff_thr = 7.5 if is_bright_concrete else 11.0
+            is_bright_concrete = (p75 >= 174.0)
+            paint_diff_thr = 7.0 if is_bright_concrete else 10.5
             paint_bg_hi = 240.0 if is_bright_concrete else 224.0
             paint_mask = (
                 (~is_green)
@@ -5172,6 +5204,8 @@ def create_web_app(
                 return snapped
 
             # Step 3A: Scale-Adaptive Oriented Line-Hugging Occupied Slots
+            if _is_stale_req():
+                return None
             fg_car_mask = (white_mask | color_mask | dark_mask | glass_mask).astype(np.uint8)
             # Exclude flat white screenshot HUD banners at top-left so car PCA under HUD overlays stays true to the vehicle body
             if int(np.count_nonzero((luma[:62, :290] >= 240) & (chr_c[:62, :290] <= 12))) >= 3200:
@@ -5766,7 +5800,8 @@ def create_web_app(
                         dy = sb['mcy'] - sa['mcy']
                         dist = math.hypot(dx, dy)
                         perp_offset = abs(dx * vx + dy * vy)
-                        if not (74.0 <= dist <= 236.0 and perp_offset <= 55.0):
+                        _max_perp = max(55.0, 0.46 * dist) if abs(dy) <= 44.0 else 55.0
+                        if not (74.0 <= dist <= 236.0 and perp_offset <= _max_perp):
                             continue
                         n_steps = 4 if dist >= 205.0 else (3 if dist >= 160.0 else 2)
                         for k_step in range(1, n_steps):
@@ -6047,8 +6082,15 @@ def create_web_app(
                 if is_single_huge_closeup:
                     return False
                 pts_arr = np.array(pts_640, dtype=np.float32)
-                if np.any(pts_arr[:, 0] < 4) or np.any(pts_arr[:, 0] > W - 18): return False
-                if np.any(pts_arr[:, 1] < 4) or np.any(pts_arr[:, 1] > H - 6): return False
+                center_q = np.mean(pts_arr, axis=0)
+                if center_q[0] < valid_x_min + 16 or center_q[0] > valid_x_max - 18: return False
+                if center_q[1] < valid_y_min + 16 or center_q[1] > valid_y_max - 16: return False
+                cl_x0, cl_x1 = max(2.0, valid_x_min + 1.0), min(float(W - 3), valid_x_max - 1.0)
+                cl_y0, cl_y1 = max(2.0, valid_y_min + 1.0), min(float(H - 3), valid_y_max - 1.0)
+                for _k_cl in range(len(pts_640)):
+                    pts_640[_k_cl][0] = float(max(cl_x0, min(cl_x1, pts_640[_k_cl][0])))
+                    pts_640[_k_cl][1] = float(max(cl_y0, min(cl_y1, pts_640[_k_cl][1])))
+                pts_arr = np.array(pts_640, dtype=np.float32)
                 x0, y0, bw_q, bh_q = cv2.boundingRect(pts_arr.astype(np.int32))
                 sx0, sy0 = max(0, x0), max(0, y0)
                 sx1, sy1 = min(W, x0 + bw_q), min(H, y0 + bh_q)
@@ -6162,6 +6204,8 @@ def create_web_app(
                 return True
 
             # Step 3B-1: Row-Aligned White-Line Empty Bay Search (dynamic altitude scaling + row-inherited pitch)
+            if _is_stale_req():
+                return None
             for info in car_slots_info:
                 if info['mcy'] <= 18 or info['mcy'] >= H - 22: continue
                 mcx, mcy = info['mcx'], info['mcy']
@@ -6184,7 +6228,7 @@ def create_web_app(
                 bay_w = np.median(eff_spacings) if has_row_sp else max(info['bay_w'], u1 - u0)
                 bay_w = max(36.0, min(92.0, float(bay_w)))
                 half_w = 0.47 * min(bay_w, u1 - u0 + 8.0)
-                mults_try = (1.0,) if (len(car_slots_info) >= 6 or not has_row_sp) else (1.0, 2.0)
+                mults_try = (1.0, 2.0) if has_row_sp else (1.0,)
                 for sign in (-1.0, 1.0):
                     for mult in mults_try:
                         probe_x = mcx + sign * mult * bay_w * step_wx
@@ -7123,12 +7167,15 @@ def create_web_app(
         if len(raw_bytes) > 4 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="Khung JPEG vượt quá giới hạn 4 MB.")
 
+        reset_cache_flag = ((x_reset_cache or "").strip() == "1")
+        is_latest_req = ((x_infer_latest or "").strip() == "1")
         my_live_seq: Optional[int] = None
-        if (x_infer_latest or "").strip() == "1":
+        if is_latest_req or reset_cache_flag:
             global _INFER_LIVE_SEQ
             with _INFER_LATEST_LOCK:
                 _INFER_LIVE_SEQ += 1
-                my_live_seq = _INFER_LIVE_SEQ
+                if is_latest_req:
+                    my_live_seq = _INFER_LIVE_SEQ
 
         if await request.is_disconnected():
             return {
@@ -7144,7 +7191,6 @@ def create_web_app(
 
         cancel_ev = threading.Event()
 
-        reset_cache_flag = ((x_reset_cache or "").strip() == "1")
         def _decode_and_infer_raw(
             data_bytes: bytes,
             lseq: Optional[int],
