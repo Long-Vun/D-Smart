@@ -170,8 +170,12 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
         html_src = (ROOT / "1_MO_WEB" / "d_smart_park_web.html").read_text(encoding="utf-8")
 
         self.assertLess(len(html_src.encode("utf-8")), 160000)
-        self.assertIn("dsmart_fpv_engine.js?v=20261214r", html_src)
-        self.assertIn("dsmart_app.js?v=20261214r", html_src)
+        self.assertIn("dsmart_fpv_engine.js?v=20261215b", html_src)
+        self.assertIn("dsmart_app.js?v=20261215b", html_src)
+        self.assertIn("object-fit:contain", html_src)
+        self.assertIn("BBox Xe (Inspector)", html_src)
+        chk_cars_attrs = html_src.split('id="chkShowCars"', 1)[1].split('>', 1)[0]
+        self.assertNotIn("checked", chk_cars_attrs.lower())
         self.assertIn("btnApWebSerial", html_src)
         self.assertIn("aspect-video", html_src)
         self.assertNotIn("max-w-[1031px]", html_src)
@@ -232,6 +236,21 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
         self.assertIn("videoFrameReadyForAi", app_js)
         self.assertNotIn("if (_lastBackendAppliedFrameId - frameId < 120)", app_js)
         self.assertNotIn("const curFrame = appState.dynamicVideoDetections?.frame_id || 0;", app_js)
+
+        # 8-point v20261215b accuracy, sync, Homography, Hungarian & clean pill/table invariants
+        self.assertIn("fitVideoToCanvas", app_js)
+        self.assertIn("_estimateHomography64x36", app_js)
+        self.assertIn("_applyHomographyPt", app_js)
+        self.assertIn("overlayConfAlpha", app_js)
+        self.assertIn("_rvfcMediaTimeMs", app_js)
+        self.assertIn("_detHistoryRing", app_js)
+        self.assertIn("_solveHungarianMaxWeight", app_js)
+        self.assertIn("_vehicleFootprintPoly", app_js)
+        self.assertIn("consistency_conflict", app_js)
+        self.assertIn("Đang trong khung hình", app_js)
+        self.assertIn("Ngoài khung hình", app_js)
+        self.assertIn("/4 góc", app_js)
+        self.assertNotIn("pathHCaps", app_js)
 
         fpv_js = (ROOT / "1_MO_WEB" / "assets" / "dsmart_fpv_engine.js").read_text(encoding="utf-8")
         self.assertIn("reqGen, reqSeq", fpv_js)
@@ -296,6 +315,35 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
             self.assertLess(lum0, lum1)
             self.assertLess(lum1, lum5)
             self.assertLess(lum5, lum7)
+
+    def test_hungarian_1to1_footprint_and_slot_iou_guard(self):
+        # 1. Ground footprint must shrink horizontally and toward lower body
+        poly, area, center = srv._vehicle_ground_footprint_1280([100.0, 200.0, 200.0, 300.0])
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        self.assertGreater(min(xs), 100.0)
+        self.assertLess(max(xs), 200.0)
+        self.assertGreater(min(ys), 200.0 + 0.25 * 100.0)
+        self.assertLess(max(ys), 300.0)
+        self.assertGreater(area, 0.0)
+        self.assertTrue(100.0 < center[0] < 200.0)
+
+        # 2. Hungarian maximizes total bipartite weight (beats greedy 0.90+0.10=1.00 with 0.85+0.80=1.65)
+        pairs = srv._solve_hungarian_max_weight([[0.90, 0.85], [0.80, 0.10]])
+        self.assertEqual([(r, c) for r, c, _ in pairs], [(0, 1), (1, 0)])
+        self.assertAlmostEqual(sum(sc for _, _, sc in pairs), 1.65, places=6)
+
+        # 3. Non-overlap IoU guard enforces IoU <= 0.10 across all kept slot pairs
+        s0 = {"slot_index": 1, "polygon_xy": [[100.0, 100.0], [200.0, 100.0], [200.0, 260.0], [100.0, 260.0]]}
+        s1 = {"slot_index": 2, "polygon_xy": [[150.0, 100.0], [250.0, 100.0], [250.0, 260.0], [150.0, 260.0]]}
+        s2 = {"slot_index": 3, "polygon_xy": [[400.0, 100.0], [500.0, 100.0], [500.0, 260.0], [400.0, 260.0]]}
+        kept = srv._enforce_slot_non_overlap_iou([s0, s1, s2], max_iou=0.10)
+        self.assertGreaterEqual(len(kept), 2)
+        self.assertTrue(any(k["slot_index"] == 3 for k in kept))
+        for i in range(len(kept)):
+            for j in range(i + 1, len(kept)):
+                iou = srv._compute_slot_pair_iou(kept[i]["polygon_xy"], kept[j]["polygon_xy"])
+                self.assertLessEqual(iou, 0.10 + 1e-6)
 
 
 if __name__ == "__main__":

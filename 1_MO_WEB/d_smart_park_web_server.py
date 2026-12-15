@@ -1005,6 +1005,216 @@ class RfConnectRequest(BaseModel):
     baud: int = 115200
 
 
+def _vehicle_ground_footprint_1280(bbox_xyxy: List[float]) -> Tuple[List[List[float]], float, Tuple[float, float]]:
+    """Return shrunken lower-body ground footprint polygon in 1280x720 to reduce aerial roof parallax."""
+    x1, y1, x2, y2 = float(bbox_xyxy[0]), float(bbox_xyxy[1]), float(bbox_xyxy[2]), float(bbox_xyxy[3])
+    bw = max(4.0, x2 - x1)
+    bh = max(4.0, y2 - y1)
+    fx1 = x1 + 0.16 * bw
+    fx2 = x2 - 0.16 * bw
+    if fx2 - fx1 < 8.0:
+        cx_m = 0.5 * (x1 + x2)
+        fx1, fx2 = cx_m - min(4.0, 0.4 * bw), cx_m + min(4.0, 0.4 * bw)
+    fy1 = y1 + 0.32 * bh
+    fy2 = y2 - 0.06 * bh
+    if fy2 - fy1 < 8.0:
+        cy_m = 0.5 * (y1 + y2)
+        fy1, fy2 = cy_m - min(4.0, 0.4 * bh), cy_m + min(4.0, 0.4 * bh)
+    poly = [[fx1, fy1], [fx2, fy1], [fx2, fy2], [fx1, fy2]]
+    area = max(1.0, (fx2 - fx1) * (fy2 - fy1))
+    center = (0.5 * (fx1 + fx2), 0.5 * (fy1 + fy2))
+    return poly, area, center
+
+
+def _solve_hungarian_max_weight(score_matrix: List[List[float]]) -> List[Tuple[int, int, float]]:
+    """Solve rectangular maximum-weight 1-to-1 bipartite assignment via O(N^3) Hungarian algorithm."""
+    rows = len(score_matrix)
+    if rows == 0:
+        return []
+    cols = max((len(r) for r in score_matrix), default=0)
+    if cols == 0:
+        return []
+    max_s = 0.0
+    for r in range(rows):
+        for c in range(cols):
+            val = float(score_matrix[r][c]) if c < len(score_matrix[r]) else 0.0
+            if val > max_s:
+                max_s = val
+    if max_s <= 0.0:
+        return []
+    n = max(rows, cols)
+    inf = 1e15
+    u = [0.0] * (n + 1)
+    v = [0.0] * (n + 1)
+    p = [0] * (n + 1)
+    way = [0] * (n + 1)
+    for i in range(1, n + 1):
+        p[0] = i
+        j0 = 0
+        minv = [inf] * (n + 1)
+        used = [False] * (n + 1)
+        row_scores = score_matrix[i - 1] if i - 1 < rows else None
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = inf
+            j1 = 0
+            r_sc = score_matrix[i0 - 1] if i0 - 1 < rows else None
+            for j in range(1, n + 1):
+                if not used[j]:
+                    s_val = float(r_sc[j - 1]) if (r_sc is not None and j - 1 < len(r_sc) and float(r_sc[j - 1]) > 0.0) else 0.0
+                    cur_cost = (max_s - s_val) - u[i0] - v[j]
+                    if cur_cost < minv[j]:
+                        minv[j] = cur_cost
+                        way[j] = j0
+                    if minv[j] < delta:
+                        delta = minv[j]
+                        j1 = j
+            for j in range(n + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+    out: List[Tuple[int, int, float]] = []
+    for j in range(1, n + 1):
+        i = p[j]
+        if 1 <= i <= rows and 1 <= j <= cols:
+            sc = float(score_matrix[i - 1][j - 1])
+            if sc > 0.0:
+                out.append((i - 1, j - 1, sc))
+    out.sort(key=lambda t: t[0])
+    return out
+
+
+def _compute_slot_pair_iou(poly_a: List[List[float]], poly_b: List[List[float]]) -> float:
+    """Compute intersection-over-union between two convex slot polygons."""
+    import cv2
+    import numpy as np
+    if not poly_a or not poly_b or len(poly_a) < 3 or len(poly_b) < 3:
+        return 0.0
+    ha = cv2.convexHull(np.array(poly_a, dtype=np.float32).reshape(-1, 1, 2))
+    hb = cv2.convexHull(np.array(poly_b, dtype=np.float32).reshape(-1, 1, 2))
+    aa = float(cv2.contourArea(ha))
+    ab = float(cv2.contourArea(hb))
+    if aa <= 1.0 or ab <= 1.0:
+        return 0.0
+    inter, _ = cv2.intersectConvexConvex(ha, hb)
+    inter_f = max(0.0, float(inter))
+    union = max(1.0, aa + ab - inter_f)
+    return inter_f / union
+
+
+def _slot_local_frame(poly_pts: List[List[float]]) -> Optional[Dict[str, float]]:
+    import numpy as np
+    if not poly_pts or len(poly_pts) < 4:
+        return None
+    pts = np.array(poly_pts[:4], dtype=np.float32)
+    cx, cy = float(np.mean(pts[:, 0])), float(np.mean(pts[:, 1]))
+    angles = np.arctan2(pts[:, 1] - cy, pts[:, 0] - cx)
+    q = pts[np.argsort(angles)]
+    e0, e1 = q[1] - q[0], q[2] - q[1]
+    e2, e3 = q[3] - q[2], q[0] - q[3]
+    ax_a, ax_b = e0 - e2, e1 - e3
+    span_a = 0.5 * (float(np.linalg.norm(e0)) + float(np.linalg.norm(e2)))
+    span_b = 0.5 * (float(np.linalg.norm(e1)) + float(np.linalg.norm(e3)))
+    v = ax_a if span_a >= span_b else ax_b
+    nv = float(np.linalg.norm(v))
+    if nv < 1e-4:
+        return None
+    vx, vy = float(v[0] / nv), float(v[1] / nv)
+    if vy < 0 or (abs(vy) < 1e-4 and vx < 0):
+        vx, vy = -vx, -vy
+    wx, wy = vy, -vx
+    us = (q[:, 0] - cx) * wx + (q[:, 1] - cy) * wy
+    vs = (q[:, 0] - cx) * vx + (q[:, 1] - cy) * vy
+    u0, u1 = float(np.min(us)), float(np.max(us))
+    v0, v1 = float(np.min(vs)), float(np.max(vs))
+    return {"cx": cx, "cy": cy, "vx": vx, "vy": vy, "wx": wx, "wy": wy, "u0": u0, "u1": u1, "v0": v0, "v1": v1}
+
+
+def _local_frame_to_poly(fr: Dict[str, float]) -> List[List[float]]:
+    cx, cy = fr["cx"], fr["cy"]
+    wx, wy, vx, vy = fr["wx"], fr["wy"], fr["vx"], fr["vy"]
+    u0, u1, v0, v1 = fr["u0"], fr["u1"], fr["v0"], fr["v1"]
+    return [
+        [round(cx + u0 * wx + v0 * vx, 1), round(cy + u0 * wy + v0 * vy, 1)],
+        [round(cx + u1 * wx + v0 * vx, 1), round(cy + u1 * wy + v0 * vy, 1)],
+        [round(cx + u1 * wx + v1 * vx, 1), round(cy + u1 * wy + v1 * vy, 1)],
+        [round(cx + u0 * wx + v1 * vx, 1), round(cy + u0 * wy + v1 * vy, 1)],
+    ]
+
+
+def _enforce_slot_non_overlap_iou(slots: List[Dict[str, Any]], max_iou: float = 0.10) -> List[Dict[str, Any]]:
+    """Guarantee all slot pairs satisfy IoU <= max_iou by shrinking encroaching pairs or dropping duplicates."""
+    import cv2
+    import numpy as np
+    kept: List[Dict[str, Any]] = []
+    for raw_s in slots:
+        s = dict(raw_s)
+        poly = s.get("polygon_xy") or s.get("corners") or []
+        if len(poly) < 3:
+            continue
+        poly = [[float(p[0]), float(p[1])] for p in poly]
+        drop_s = False
+        for k in kept:
+            k_poly = k.get("polygon_xy") or k.get("corners") or []
+            iou = _compute_slot_pair_iou(poly, k_poly)
+            if iou <= max_iou:
+                continue
+            fr_c = _slot_local_frame(poly)
+            fr_k = _slot_local_frame(k_poly)
+            shrunk_ok = False
+            if fr_c is not None and fr_k is not None:
+                k_arr = np.array(k_poly, dtype=np.float32)
+                du = (fr_c["cx"] - fr_k["cx"]) * fr_c["wx"] + (fr_c["cy"] - fr_k["cy"]) * fr_c["wy"]
+                dv = (fr_c["cx"] - fr_k["cx"]) * fr_c["vx"] + (fr_c["cy"] - fr_k["cy"]) * fr_c["vy"]
+                cw_span = max(1.0, fr_c["u1"] - fr_c["u0"])
+                cl_span = max(1.0, fr_c["v1"] - fr_c["v0"])
+                if abs(du) / cw_span >= abs(dv) / cl_span:
+                    ku = (k_arr[:, 0] - fr_c["cx"]) * fr_c["wx"] + (k_arr[:, 1] - fr_c["cy"]) * fr_c["wy"]
+                    if du >= 0:
+                        fr_c["u0"] = max(fr_c["u0"], float(np.max(ku)) + 2.0)
+                    else:
+                        fr_c["u1"] = min(fr_c["u1"], float(np.min(ku)) - 2.0)
+                else:
+                    kv = (k_arr[:, 0] - fr_c["cx"]) * fr_c["vx"] + (k_arr[:, 1] - fr_c["cy"]) * fr_c["vy"]
+                    if dv >= 0:
+                        fr_c["v0"] = max(fr_c["v0"], float(np.max(kv)) + 2.0)
+                    else:
+                        fr_c["v1"] = min(fr_c["v1"], float(np.min(kv)) - 2.0)
+                if (fr_c["u1"] - fr_c["u0"]) >= 28.0 and (fr_c["v1"] - fr_c["v0"]) >= 40.0:
+                    cand_poly = _local_frame_to_poly(fr_c)
+                    cand_hull = cv2.convexHull(np.array(cand_poly, dtype=np.float32).reshape(-1, 1, 2))
+                    if float(cv2.contourArea(cand_hull)) >= 1400.0 and _compute_slot_pair_iou(cand_poly, k_poly) <= max_iou:
+                        poly = cand_poly
+                        shrunk_ok = True
+            if not shrunk_ok:
+                drop_s = True
+                break
+        if not drop_s:
+            for k in kept:
+                if _compute_slot_pair_iou(poly, k.get("polygon_xy") or k.get("corners") or []) > max_iou:
+                    drop_s = True
+                    break
+        if not drop_s:
+            s["polygon_xy"] = poly
+            s["corners"] = poly
+            if isinstance(s.get("source_result"), dict):
+                s["source_result"] = {**s["source_result"], "corners_xy": poly}
+            kept.append(s)
+    return kept
+
+
 def create_web_app(
     db_path: Path | str = DEFAULT_DB_PATH,
     config_path: Path | str = (
@@ -3521,32 +3731,15 @@ def create_web_app(
         except (WebSocketDisconnect, Exception):  # noqa: BLE001
             pass
 
-    @app.websocket("/ws/ardupilot/webserial")
-    async def ws_ardupilot_webserial(
+    async def _run_tcp_ws_mavlink_bridge(
         websocket: WebSocket,
-        token: Optional[str] = None,
-        baud: int = 57600,
-        label: str = "WEBSERIAL://USB-FC",
+        baud_i: int,
+        clean_lbl: str,
+        heartbeat_timeout_sec: float = 6.0,
     ) -> None:
-        """Cầu nối MAVLink 2 chiều qua Chrome Web Serial API (dùng FC/SiK USB ngay cả trên Cloud Render)."""
+        """Shared bidirectional TCP<->WebSocket MAVLink2 bridge helper for Web Serial & K230 Wi-Fi."""
         import asyncio as _aio
-        import re as _re_ws
         import socket as _sock_ws
-
-        eff_tok = (token or "").strip()
-        sess = _resolve_session(eff_tok)
-        if sess is None:
-            await websocket.close(code=4401)
-            return
-        try:
-            check_permission(sess, "control_stream")
-        except PermissionError:
-            await websocket.close(code=4403)
-            return
-
-        baud_i = max(9600, min(921600, int(baud or 57600)))
-        clean_lbl = _re_ws.sub(r"[^A-Za-z0-9:/._-]", "", str(label or ""))[:48] or "WEBSERIAL://USB-FC"
-        await websocket.accept()
 
         loop = _aio.get_running_loop()
         srv_sock = _sock_ws.socket(_sock_ws.AF_INET, _sock_ws.SOCK_STREAM)
@@ -3565,6 +3758,7 @@ def create_web_app(
                     f"tcp:127.0.0.1:{bridge_port}",
                     baud=baud_i,
                     display_port=clean_lbl,
+                    heartbeat_timeout_sec=heartbeat_timeout_sec,
                 ),
             )
             peer_sock, _ = await loop.run_in_executor(None, srv_sock.accept)
@@ -3659,6 +3853,51 @@ def create_web_app(
                     peer_sock.close()
                 except Exception:
                     pass
+
+    @app.websocket("/ws/ardupilot/webserial")
+    async def ws_ardupilot_webserial(
+        websocket: WebSocket,
+        token: Optional[str] = None,
+        baud: int = 57600,
+        label: str = "WEBSERIAL://USB-FC",
+    ) -> None:
+        """Cầu nối MAVLink 2 chiều qua Chrome Web Serial API (dùng FC/SiK USB ngay cả trên Cloud Render)."""
+        import re as _re_ws
+
+        eff_tok = (token or "").strip()
+        sess = _resolve_session(eff_tok)
+        if sess is None:
+            await websocket.close(code=4401)
+            return
+        try:
+            check_permission(sess, "control_stream")
+        except PermissionError:
+            await websocket.close(code=4403)
+            return
+
+        baud_i = max(9600, min(921600, int(baud or 57600)))
+        clean_lbl = _re_ws.sub(r"[^A-Za-z0-9:/._-]", "", str(label or ""))[:48] or "WEBSERIAL://USB-FC"
+        await websocket.accept()
+        await _run_tcp_ws_mavlink_bridge(websocket, baud_i, clean_lbl, heartbeat_timeout_sec=6.0)
+
+    @app.websocket("/ws/k230/mavlink")
+    async def ws_k230_mavlink_bridge(
+        websocket: WebSocket,
+        baud: int = 57600,
+        board_id: str = "canmv-k230-mini-01",
+    ) -> None:
+        """Cầu nối MAVLink2 không dây 2 chiều: SpeedyBee F405 Mini UART <-> K230 Mini <-> Wi-Fi/4G WebSocket."""
+        import re as _re_k230
+
+        key_q = (websocket.query_params.get("key") or websocket.headers.get("x-k230-device-key") or "").strip()
+        if not key_q or not hmac.compare_digest(key_q, K230_TRUSTED_DEVICE_KEY):
+            await websocket.close(code=4401)
+            return
+        baud_i = max(9600, min(921600, int(baud or 57600)))
+        clean_bid = _re_k230.sub(r"[^A-Za-z0-9._-]", "", str(board_id or ""))[:32] or "canmv-k230-mini-01"
+        clean_lbl = f"K230-WIFI://{clean_bid}"
+        await websocket.accept()
+        await _run_tcp_ws_mavlink_bridge(websocket, baud_i, clean_lbl, heartbeat_timeout_sec=12.0)
 
     @app.post("/api/patrol/start")
     def api_patrol_start(
@@ -4319,7 +4558,7 @@ def create_web_app(
                     _bx2, _by2 = min(W, _bx2), min(H, _by2)
                     _bw, _bh = _bx2 - _bx1, _by2 - _by1
                     _rectA = _bw * _bh
-                    if not (16 <= _bw <= 360 and 22 <= _bh <= 230 and 680 <= _rectA <= 42000):
+                    if not (18 <= _bw <= 360 and 18 <= _bh <= 230 and 850 <= _rectA <= 42000):
                         return False
                     _mcx_t, _mcy_t = 0.5 * (_bx1 + _bx2), 0.5 * (_by1 + _by2)
                     if _has_black_border:
@@ -4349,7 +4588,7 @@ def create_web_app(
                     # Reject giant near-square rooftop / non-car blobs in overview lots
                     if _rectA > 11000 and max(_bw, _bh) / max(1, min(_bw, _bh)) < 1.15 and _cf < 0.75:
                         return False
-                    if max(_bw, _bh) / max(1, min(_bw, _bh)) > 3.25:
+                    if max(_bw, _bh) / max(1, min(_bw, _bh)) > 2.55:
                         return False
                     if is_skid(_bx1, _by1, _bx2 - 1, _by2 - 1, _bw, _bh, _rectA):
                         return False
@@ -4378,6 +4617,8 @@ def create_web_app(
                         if _bc_ring < 0.05 and _rd_sur < 0.08:
                             return False
                     if _is_multi and _cf < 0.26 and not (_near_s3c or _bc_ring >= 0.10 or _rd_sur >= 0.16):
+                        return False
+                    if _cf < 0.60 and (not _near_s3c) and _bc_ring < 0.14:
                         return False
                     _wy0, _wy1 = max(0, _by1 - 68), min(H, _by2 + 68)
                     _wx0, _wx1 = max(0, _bx1 - 68), min(W, _bx2 + 68)
@@ -7010,7 +7251,7 @@ def create_web_app(
             }
         kept_cars, computed_slots, paint_cnt, neural_car_cnt, neural_slot_cnt, scene_guard_eval, active_b640 = raw_det_res
 
-        # Scale kept_cars from 640x360 to 1280x720 and associate cleanly 1-to-1 (preventing angled AABB corner grazes from triggering false ambiguity)
+        # Scale kept_cars from 640x360 to 1280x720 and associate strictly 1-to-1 via ground footprint + Hungarian algorithm
         car_scale_x = 1280.0 / 640.0
         car_scale_y = 720.0 / 360.0
         slot_hulls = []
@@ -7020,52 +7261,57 @@ def create_web_app(
             sa = max(1.0, float(cv2.contourArea(sh))) if sh is not None else 1.0
             slot_hulls.append((sh, sa))
 
-        car_geoms = []
-        car_primary_slot: Dict[int, int] = {}
-        for c_idx, c in enumerate(kept_cars):
+        car_footprints = []
+        for c in kept_cars:
             cx1, cy1 = float(c[0]) * car_scale_x, float(c[1]) * car_scale_y
             cx2, cy2 = float(c[2]) * car_scale_x, float(c[3]) * car_scale_y
-            c_poly = np.array([[cx1, cy1], [cx2, cy1], [cx2, cy2], [cx1, cy2]], dtype=np.float32)
-            c_hull = cv2.convexHull(c_poly.reshape(-1, 1, 2))
-            c_area = max(1.0, float(cv2.contourArea(c_hull)))
-            c_center = (0.5 * (cx1 + cx2), 0.5 * (cy1 + cy2))
-            car_geoms.append((c_hull, c_area, c_center))
-            for s_idx, (sh, _) in enumerate(slot_hulls):
-                if sh is not None and cv2.pointPolygonTest(sh, c_center, False) >= 0:
-                    car_primary_slot[c_idx] = s_idx
-                    break
+            fp_poly, fp_area, fp_center = _vehicle_ground_footprint_1280([cx1, cy1, cx2, cy2])
+            fp_hull = cv2.convexHull(np.array(fp_poly, dtype=np.float32).reshape(-1, 1, 2))
+            car_footprints.append((fp_hull, max(1.0, float(cv2.contourArea(fp_hull))), fp_center))
 
-        for s_idx, s_item in enumerate(computed_slots):
-            s_hull, s_area = slot_hulls[s_idx]
-            matched_cars = []
-            for c_idx, (c_hull, c_area, c_center) in enumerate(car_geoms):
-                if s_hull is None:
+        score_matrix: List[List[float]] = []
+        pair_metrics: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        for c_idx, (fp_hull, fp_area, fp_center) in enumerate(car_footprints):
+            row_scores = []
+            for s_idx, (sh, s_area) in enumerate(slot_hulls):
+                if sh is None:
+                    row_scores.append(0.0)
                     continue
-                inter_c, _ = cv2.intersectConvexConvex(s_hull, c_hull)
-                if inter_c <= 0:
+                inter_c, _ = cv2.intersectConvexConvex(sh, fp_hull)
+                if inter_c <= 0.0:
+                    row_scores.append(0.0)
                     continue
-                car_ov = float(inter_c) / c_area
+                car_ov = float(inter_c) / fp_area
                 slot_ov = float(inter_c) / s_area
-                is_inside = cv2.pointPolygonTest(s_hull, c_center, False) >= 0
-                prim_s = car_primary_slot.get(c_idx)
-                # Ignore neighbor AABB corner grazes when that car's center already sits inside its own bay
-                if (not is_inside) and (prim_s is not None and prim_s != s_idx) and car_ov < 0.52:
-                    continue
-                if is_inside or car_ov >= 0.30 or slot_ov >= 0.32:
-                    matched_cars.append({
+                is_inside = cv2.pointPolygonTest(sh, fp_center, False) >= 0
+                if (is_inside and car_ov >= 0.14) or car_ov >= 0.24 or slot_ov >= 0.30:
+                    sc = car_ov + (0.08 if is_inside else 0.0)
+                    row_scores.append(sc)
+                    pair_metrics[(c_idx, s_idx)] = {
                         "vehicle_index": c_idx,
-                        "car_overlap": round(car_ov, 4),
-                        "slot_overlap": round(slot_ov, 4),
+                        "car_overlap": round(min(1.0, car_ov), 4),
+                        "slot_overlap": round(min(1.0, slot_ov), 4),
                         "center_inside": bool(is_inside),
                         "candidate": True,
-                    })
-            inside_cars = [m for m in matched_cars if m["center_inside"]]
-            if len(inside_cars) == 1 and len(matched_cars) > 1:
-                matched_cars = [m for m in matched_cars if m["center_inside"] or m["car_overlap"] >= 0.55]
-            cand_v_ids = [m["vehicle_index"] for m in matched_cars]
-            is_occ = len(matched_cars) > 0 or (s_item.get("occupancy") == "occupied")
+                    }
+                else:
+                    row_scores.append(0.0)
+            score_matrix.append(row_scores)
+
+        slot_to_car_match: Dict[int, Dict[str, Any]] = {}
+        for c_idx, s_idx, _ in _solve_hungarian_max_weight(score_matrix):
+            m_info = pair_metrics.get((c_idx, s_idx))
+            if m_info is not None:
+                slot_to_car_match[s_idx] = m_info
+
+        for s_idx, s_item in enumerate(computed_slots):
+            poly_xy = s_item.get("polygon_xy", [])
+            m_info = slot_to_car_match.get(s_idx)
+            matched_cars = [m_info] if m_info is not None else []
+            cand_v_ids = [m_info["vehicle_index"]] if m_info is not None else []
+            is_occ = len(matched_cars) > 0
             s_item["occupancy"] = "occupied" if is_occ else "free"
-            s_item["association_ambiguous"] = bool(len(cand_v_ids) > 1)
+            s_item["association_ambiguous"] = False
             s_item["vehicle_matches"] = matched_cars
             s_item["candidate_overlaps"] = matched_cars
             s_item["candidate_vehicle_ids"] = cand_v_ids
@@ -7080,7 +7326,7 @@ def create_web_app(
                 "verified_horizontal_edges": 2,
                 "verified_vertical_edges": 2,
                 "confidence_score": conf_s,
-                "reason": "Ô đỗ có xe (Bám sát hướng đỗ & vạch sơn L/T quanh thân xe)." if is_occ else "Ô đỗ trống hợp lệ (Bám sát vạch sơn L/T trên nền bê tông).",
+                "reason": "Ô đỗ có xe (Khớp 1-1 vùng chân xe & vạch sơn L/T)." if is_occ else "Ô đỗ trống hợp lệ (Bám sát vạch sơn L/T trên nền bê tông).",
             })
             s_item.setdefault("source", "BAI DO XE (4/4 GOC)")
             s_item.setdefault("matched_corners_count", 4)
@@ -7089,39 +7335,7 @@ def create_web_app(
             s_item.setdefault("out_of_bounds", False)
             s_item.setdefault("association_ambiguous", False)
 
-        # Final vehicle-aware strict non-overlap pass (zero crossing / duplicate car association)
-        clean_slots = []
-        clean_meta = []
-        for s in computed_slots:
-            s_poly = np.array(s.get("polygon_xy", []), dtype=np.float32)
-            if len(s_poly) < 3:
-                continue
-            sh = cv2.convexHull(s_poly.reshape(-1, 1, 2))
-            sa = float(cv2.contourArea(sh))
-            sc = np.mean(sh.reshape(-1, 2), axis=0)
-            s_pts2 = sh.reshape(-1, 2)
-            sbb = (float(s_pts2[:, 0].min()), float(s_pts2[:, 1].min()), float(s_pts2[:, 0].max()), float(s_pts2[:, 1].max()))
-            sv = set(s.get("candidate_vehicle_ids") or [])
-            is_dup = False
-            for ph, pa, pc, pbb, pv in clean_meta:
-                dist = float(np.linalg.norm(sc - pc))
-                if dist < 38.0:
-                    is_dup = True
-                    break
-                no_bb_ov = (sbb[2] < pbb[0] or pbb[2] < sbb[0] or sbb[3] < pbb[1] or pbb[3] < sbb[1])
-                inter = 0.0 if no_bb_ov else float(cv2.intersectConvexConvex(sh, ph)[0])
-                if inter > 1.0:
-                    iou = inter / max(1.0, sa + pa - inter)
-                    if iou > 0.018 or (inter / min(sa, pa)) > 0.020:
-                        is_dup = True
-                        break
-                if sv and pv and sv.intersection(pv):
-                    if dist < 110.0 or inter > 0.0:
-                        is_dup = True
-                        break
-            if not is_dup:
-                clean_slots.append(s)
-                clean_meta.append((sh, sa, sc, sbb, sv))
+        clean_slots = _enforce_slot_non_overlap_iou(computed_slots, max_iou=0.10)
         # Scale BOTH slots and vehicles consistently into original frame coordinates (w_orig x h_orig) and clamp inside frame
         sx_slot = w_orig / 1280.0
         sy_slot = h_orig / 720.0
