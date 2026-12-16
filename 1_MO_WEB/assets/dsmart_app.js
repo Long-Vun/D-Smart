@@ -1392,6 +1392,9 @@
       _canvasPathsKey = '';
     }
 
+    let _lastOverlayClearPerf = 0;
+    let _backendEverSucceeded = false;
+
     function clearAllOverlayAndTrackingState(opts = {}) {
       const resetIds = Boolean(opts && opts.resetTrackIds);
       _backendSyncSeq += 1;
@@ -1403,7 +1406,7 @@
       _aiWorkerReqSeq += 1;
       _aiWorkerBusy = false;
       _aiWorkerReqGen = -1;
-      if (resetIds && _aiBgWorker) {
+      if (Boolean(opts && opts.terminateWorker) && _aiBgWorker) {
         try { _aiBgWorker.terminate(); } catch (_) { }
         _aiBgWorker = null;
       }
@@ -1415,7 +1418,9 @@
       _backendTimeoutStreak = 0;
       _backendCooldownUntil = 0;
       _backendResetCacheNext = true;
-      _videoLoadedPerfMs = performance.now();
+      const nowClrPerf = performance.now();
+      _lastOverlayClearPerf = nowClrPerf;
+      _videoLoadedPerfMs = nowClrPerf;
       appState.hoveredSlotIndex = null;
       appState.lockedSlotIndex = null;
       appState.hoveredVehicleIndex = null;
@@ -3993,7 +3998,7 @@
       if (asyncWorkerMode && appState.backendConnected && activeTokenFast && offscreen) {
         const nowFast = performance.now();
         const minInferGapMs = (_lastBackendRttMs >= 240 ? 0 : (appState.isHeavyVideoMode ? 75 : 45));
-        const inferStuckMs = _lastBackendResultMs > 0
+        const inferStuckMs = (_lastBackendResultMs > 0 || _backendEverSucceeded)
           ? (_lastBackendRttMs >= 450 ? 11000 : 5200)
           : 18000;
         const inferStuckNow = (nowFast - _lastBackInferLaunchPerf) > 5200 && (nowFast - _lastBackInferLaunchPerf) > inferStuckMs;
@@ -4010,7 +4015,8 @@
           }
           const warmHoldMs = _lastBackendRttMs >= 450 ? 14000 : 8000;
           const backendWarmNow = (_lastBackendResultMs > 0) && ((nowFast - _lastBackendResultMs) < warmHoldMs);
-          const inHeadStart = (_lastBackendResultMs === 0) && appState.isStreaming && appState.activeSourceType !== 'uploaded_image' && ((nowFast - _videoLoadedPerfMs) < 20000);
+          const headStartLimitMs = _lastBackendRttMs >= 450 ? 900 : 1800;
+          const inHeadStart = (_lastBackendResultMs === 0) && appState.isStreaming && appState.activeSourceType !== 'uploaded_image' && ((nowFast - _videoLoadedPerfMs) < headStartLimitMs);
           if (backendWarmNow || inHeadStart) {
             _backendAuthoritativeUntil = Math.max(_backendAuthoritativeUntil, nowFast + warmHoldMs);
             syncFrameWithBackendYoloModel(frameId, timestampMs, sourceEl);
@@ -4260,8 +4266,8 @@
       const inferAc = new AbortController();
       _backendInferAbort = inferAc;
       let reqTimedOut = false;
-      const reqTimeoutMs = (_lastBackendResultMs > 0)
-        ? (_lastBackendRttMs >= 450 ? 10500 : 6500)
+      const reqTimeoutMs = (_lastBackendResultMs > 0 || _backendEverSucceeded)
+        ? (_lastBackendRttMs >= 450 ? 9000 : 5500)
         : 17000;
       const reqTimeoutId = setTimeout(() => { reqTimedOut = true; try { inferAc.abort(); } catch (_) { } }, reqTimeoutMs);
       const reqCapCumDx = _motionState.cumDx1280 || 0.0;
@@ -4490,6 +4496,7 @@
             }
             const rttNow = Math.max(1, performance.now() - inferStartPerf);
             _lastBackendRttMs = _lastBackendRttMs > 0 ? (_lastBackendRttMs * 0.65 + rttNow * 0.35) : rttNow;
+            _backendEverSucceeded = true;
             _backendTimeoutStreak = 0;
             _backendCooldownUntil = 0;
             _lastBackendResultMs = performance.now();
@@ -6876,6 +6883,7 @@
             if (_patrolLap.active && _patrolLap.validFrames >= 2) {
               completePatrolLap('video_full_lap_complete', { autoStartNext: true });
             }
+            upVid._suppressNextSeekClearUntil = performance.now() + 900;
             clearAllOverlayAndTrackingState({ resetTrackIds: true, clearCanvas: true });
             lastAnalyzedVideoSec = -999;
             lastObservedVideoSec = 0;
@@ -6950,10 +6958,11 @@
           activeMediaSource = apv.currentBitmap || upVid;
         } else {
           curSec = upVid.currentTime || 0;
-          if (lastObservedVideoSec > 0.5 && curSec < lastObservedVideoSec - 0.5) {
+          if (lastObservedVideoSec > 0.5 && curSec < lastObservedVideoSec - 0.5 && (!upVid._suppressNextSeekClearUntil || nowPerf > upVid._suppressNextSeekClearUntil)) {
             if (_patrolLap.active && _patrolLap.validFrames >= 2) {
               completePatrolLap('video_full_lap_complete', { autoStartNext: true });
             }
+            upVid._suppressNextSeekClearUntil = nowPerf + 900;
             clearAllOverlayAndTrackingState({ resetTrackIds: true, clearCanvas: true });
             lastAnalyzedVideoSec = -999;
           }
@@ -6982,6 +6991,7 @@
               if (_patrolLap.active && _patrolLap.validFrames >= 2) {
                 completePatrolLap('video_full_lap_complete', { autoStartNext: true });
               }
+              upVid._suppressNextSeekClearUntil = performance.now() + 900;
               clearAllOverlayAndTrackingState({ resetTrackIds: true, clearCanvas: true });
               lastAnalyzedVideoSec = -999;
               lastObservedVideoSec = 0;
@@ -9316,7 +9326,11 @@
       upVid.oncanplay = onVideoReadyToPlay;
 
       upVid.onseeked = () => {
-        clearAllOverlayAndTrackingState({ resetTrackIds: false });
+        const nowSeekPerf = performance.now();
+        const suppressedSeek = (upVid._suppressNextSeekClearUntil && nowSeekPerf < upVid._suppressNextSeekClearUntil) || (nowSeekPerf - _lastOverlayClearPerf < 350);
+        if (!suppressedSeek) {
+          clearAllOverlayAndTrackingState({ resetTrackIds: false });
+        }
         if (appState.activeSourceType !== 'uploaded_video') return;
         if (_seekRafPending) return;
         _seekRafPending = true;
@@ -9327,9 +9341,11 @@
           const fid = Math.round(curSec * 30);
           const tsMs = curSec * 1000.0;
           document.getElementById('videoTimeDisplay').textContent = `${formatSeconds(curSec)} / ${formatSeconds(durSec)}`;
-          if (upVid.paused) {
-            initAiBackgroundWorker();
+          initAiBackgroundWorker();
+          if (upVid.readyState >= 2 && upVid.videoWidth > 0) {
             analyzeMediaSourceFrame(upVid, fid, tsMs, true);
+          }
+          if (upVid.paused) {
             refreshUI(true);
           } else {
             renderCurrentFrameToCanvas();
@@ -10031,6 +10047,7 @@
             appState.streamGeneration += 1;
             appState.streamId = `vid-seek-s${appState.streamGeneration}`;
             clearAllOverlayAndTrackingState({ resetTrackIds: false });
+            upVid._suppressNextSeekClearUntil = performance.now() + 700;
             upVid.currentTime = (val / 1000.0) * upVid.duration;
           }
         }

@@ -170,8 +170,8 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
         html_src = (ROOT / "1_MO_WEB" / "d_smart_park_web.html").read_text(encoding="utf-8")
 
         self.assertLess(len(html_src.encode("utf-8")), 160000)
-        self.assertIn("dsmart_fpv_engine.js?v=20261215c", html_src)
-        self.assertIn("dsmart_app.js?v=20261215c", html_src)
+        self.assertIn("dsmart_fpv_engine.js?v=20261215d", html_src)
+        self.assertIn("dsmart_app.js?v=20261215d", html_src)
         self.assertIn("object-fit:contain", html_src)
         self.assertIn("BBox Xe (Inspector)", html_src)
         chk_cars_attrs = html_src.split('id="chkShowCars"', 1)[1].split('>', 1)[0]
@@ -253,6 +253,11 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
         self.assertIn("_isSlotCentroidOut", app_js)
         self.assertIn("manualConflict", app_js)
         self.assertIn("| Cần rà:", app_js)
+        self.assertIn("_suppressNextSeekClearUntil", app_js)
+        self.assertIn("_lastOverlayClearPerf", app_js)
+        self.assertIn("headStartLimitMs", app_js)
+        self.assertIn("_backendEverSucceeded", app_js)
+        self.assertNotIn("((nowFast - _videoLoadedPerfMs) < 20000)", app_js)
         self.assertNotIn("pathHCaps", app_js)
 
         fpv_js = (ROOT / "1_MO_WEB" / "assets" / "dsmart_fpv_engine.js").read_text(encoding="utf-8")

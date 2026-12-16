@@ -4655,9 +4655,12 @@ def create_web_app(
                                 _reuse_slot_cache = True
 
                     def _run_cloud_or_local_yolo():
-                        _sz_slot = 512 if _is_cloud_cpu else 640
-                        _sz_base = 512 if _is_cloud_cpu else 640
-                        _sz_multi = 576 if _is_cloud_cpu else 640
+                        if _is_cloud_cpu and reset_cache:
+                            _sz_slot, _sz_base, _sz_multi = 416, 416, 448
+                        else:
+                            _sz_slot = 512 if _is_cloud_cpu else 640
+                            _sz_base = 512 if _is_cloud_cpu else 640
+                            _sz_multi = 576 if _is_cloud_cpu else 640
                         if _is_stale_req():
                             return None, None, None
                         if _reuse_slot_cache:
@@ -4670,7 +4673,11 @@ def create_web_app(
                         r_cm = _t_car_multi.predict(img, device=_t_dev, imgsz=_sz_multi, conf=0.22, iou=0.48, save=False, verbose=False)[0] if _t_car_multi is not None else None
                         if _is_stale_req():
                             return None, None, None
-                        _run_base_car = (not _is_cloud_cpu) or _reuse_slot_cache or (r_cm is None) or (r_cm.boxes is None) or (len(r_cm.boxes) < 6)
+                        _run_base_car = (
+                            (not _is_cloud_cpu)
+                            or (_t_car_multi is None)
+                            or (not reset_cache and (_reuse_slot_cache or (r_cm is None) or (r_cm.boxes is None) or (len(r_cm.boxes) < 6)))
+                        )
                         r_c = _t_car.predict(img, device=_t_dev, imgsz=_sz_base, conf=0.22, iou=0.48, save=False, verbose=False)[0] if (_t_car is not None and _run_base_car) else None
                         return r_s, r_cm, r_c
 
