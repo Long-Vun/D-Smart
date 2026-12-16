@@ -49,6 +49,7 @@
       flight_path: [],
       mission_waypoints: [],
       status_log: [],
+      prearm_warnings: [],
       mapMode: 'view', // 'view' | 'goto' | 'mission'
       mapLayer: 'hybrid', // 'hybrid' | 'road' | 'sat' | 'terrain'
       followUav: true,
@@ -497,6 +498,10 @@
     function _apOpenArmSlideModal() {
       if (!requireAdminControl('ARM / DISARM động cơ UAV')) return;
       if (!_apCheckObserverGuard()) return;
+      if (!apState.connected) {
+        showToast('Chưa kết nối FC SpeedyBee F405 Mini! Hãy cắm USB hoặc bật cầu nối không dây K230 Wi-Fi MAVLink.', 'warning');
+        return;
+      }
       const old = document.getElementById('apArmSlideModal');
       if (old) old.remove();
 
@@ -504,18 +509,49 @@
       modal.id = 'apArmSlideModal';
       modal.className = 'fixed inset-0 z-[9999] bg-slate-950/65 flex items-center justify-center p-4';
       const defaultAct = apState.armed ? 'DISARM' : 'ARM';
+      const curMode = String(apState.flight_mode || 'UNKNOWN').toUpperCase();
+      const gpsFix = Number(apState.gps_fix_type || 0);
+      const gpsLabel = String(apState.gps_fix_label || 'No GPS');
+      const batV = Number(apState.battery_v || 0);
+      const prearmList = Array.isArray(apState.prearm_warnings) && apState.prearm_warnings.length
+        ? apState.prearm_warnings
+        : (Array.isArray(apState.status_log) ? apState.status_log.slice(-20).reverse().filter(it => {
+          const t = String((it && it.text) || '');
+          return t.startsWith('[FC]') && (/prearm|arm|gyro|ekf|compass/i.test(t) || Number(it.severity ?? 6) <= 4);
+        }).slice(0, 3).map(it => it.text) : []);
+      const needStabilizeHint = !apState.armed && gpsFix < 3 && ['AUTO', 'RTL', 'LAND', 'GUIDED', 'LOITER', 'POSHOLD'].includes(curMode);
+      const prearmHtml = prearmList.length
+        ? prearmList.map(w => `<div class="truncate">• ${_apEscHtml(w)}</div>`).join('')
+        : (batV < 6.0
+          ? '<div class="text-amber-300">• Lưu ý: Nếu FC chỉ cắm USB (chưa cắm pin LiPo) hoặc đang chờ GPS 3D Fix, ArduPilot có thể chặn ARM chuẩn.</div>'
+          : '<div class="text-emerald-300">• Chưa ghi nhận cảnh báo PreArm gần đây từ FC.</div>');
+
       modal.innerHTML = `
         <div class="w-full max-w-md rounded-3xl bg-slate-900 text-white border border-slate-700 shadow-2xl p-5 flex flex-col gap-3.5">
           <div class="flex items-center justify-between">
             <h3 class="text-sm font-extrabold">🔒 Xác nhận ARM / DISARM (Slide-to-Confirm)</h3>
             <button type="button" id="btnCloseArmModal" class="w-7 h-7 rounded-full bg-slate-800 hover:bg-slate-700 text-xs font-bold">✕</button>
           </div>
+          <div class="rounded-2xl bg-slate-800/80 border border-slate-700 px-3 py-2 text-[11px] font-mono-code flex flex-wrap gap-x-3 gap-y-1 text-slate-200">
+            <span>Mode: <b class="text-sky-300">${_apEscHtml(curMode)}</b></span>
+            <span>GPS: <b class="${gpsFix >= 3 ? 'text-emerald-300' : 'text-amber-300'}">${_apEscHtml(gpsLabel)} (${Number(apState.satellites || 0)} sats)</b></span>
+            <span>Pin: <b class="${batV >= 6.0 ? 'text-emerald-300' : 'text-amber-300'}">${batV.toFixed(2)}V</b></span>
+            <span class="w-full truncate text-slate-400">Link: ${_apEscHtml(apState.port || '--')}</span>
+          </div>
+          <div id="apArmPrearmBox" class="rounded-2xl bg-slate-950/70 border border-amber-500/35 px-3 py-2 text-[11px] text-amber-200 flex flex-col gap-1">
+            ${prearmHtml}
+          </div>
+          ${needStabilizeHint ? `<button type="button" id="btnArmQuickStabilize" class="w-full px-3 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold transition">🧭 Chuyển STABILIZE (ARM test bàn không cần GPS)</button>` : ''}
           <label class="text-xs font-semibold text-slate-300 flex flex-col gap-1.5">
             Chọn lệnh điều khiển động cơ:
             <select id="apArmSlideSelect" class="rounded-xl bg-slate-800 border border-slate-600 px-3 py-2 text-xs font-mono-code font-bold text-white">
               <option value="ARM" ${defaultAct === 'ARM' ? 'selected' : ''}>ARM (Kích hoạt động cơ)</option>
               <option value="DISARM" ${defaultAct === 'DISARM' ? 'selected' : ''}>DISARM (Ngắt động cơ)</option>
             </select>
+          </label>
+          <label id="apForceArmWrap" class="flex items-start gap-2 rounded-xl bg-rose-950/40 border border-rose-500/40 px-3 py-2 text-[11px] text-rose-200 cursor-pointer ${defaultAct === 'DISARM' ? 'hidden' : ''}">
+            <input id="chkApForceArm" type="checkbox" class="mt-0.5 accent-rose-500" />
+            <span><b>⚡ Force ARM</b> (Bỏ qua Pre-Arm check — CHỈ bật khi <u>đã tháo cánh quạt</u> để test bàn trong nhà).</span>
           </label>
           <div id="apArmSlideHint" class="text-center text-xs font-bold text-amber-400">
             Kéo hết sang phải (100%) để xác nhận lệnh ${defaultAct}
@@ -533,21 +569,41 @@
       const sel = document.getElementById('apArmSlideSelect');
       const hint = document.getElementById('apArmSlideHint');
       const rng = document.getElementById('apArmSlideRange');
+      const forceWrap = document.getElementById('apForceArmWrap');
+      const chkForce = document.getElementById('chkApForceArm');
+      const quickStab = document.getElementById('btnArmQuickStabilize');
+      if (quickStab) {
+        quickStab.addEventListener('click', async () => {
+          quickStab.disabled = true;
+          const resM = await apApiPost('/api/ardupilot/mode', { mode: 'STABILIZE' }, 'chuyển Flight Mode -> STABILIZE');
+          if (resM) {
+            showToast('Đã chuyển Flight Mode -> STABILIZE! Kéo thanh trượt sang phải để ARM.', 'success');
+            quickStab.textContent = '✅ Đã chuyển STABILIZE';
+          } else {
+            quickStab.disabled = false;
+          }
+        });
+      }
       const updateHint = () => {
         const act = sel.value;
         hint.textContent = `Kéo hết sang phải (100%) để xác nhận lệnh ${act}`;
         hint.className = act === 'DISARM' ? 'text-center text-xs font-bold text-rose-400' : 'text-center text-xs font-bold text-amber-400';
+        if (forceWrap) forceWrap.classList.toggle('hidden', act === 'DISARM');
       };
       sel.addEventListener('change', () => { rng.value = '0'; updateHint(); });
       const closeModal = () => modal.remove();
       document.getElementById('btnCloseArmModal').addEventListener('click', closeModal);
       document.getElementById('btnCancelArmModal').addEventListener('click', closeModal);
+      let submitted = false;
       const releaseFn = async () => {
+        if (submitted) return;
         if (Number(rng.value) >= 100) {
+          submitted = true;
           const act = sel.value;
+          const forceArm = (act === 'ARM') && Boolean(chkForce && chkForce.checked);
           closeModal();
-          const res = await apApiPost('/api/ardupilot/arm', { arm: act === 'ARM', force: false, confirm: true }, `${act} động cơ UAV`);
-          if (res) showToast(`Đã gửi lệnh ${act} động cơ!`, act === 'ARM' ? 'success' : 'info');
+          const res = await apApiPost('/api/ardupilot/arm', { arm: act === 'ARM', force: forceArm, confirm: true }, `${act} động cơ UAV`);
+          if (res) showToast(`Đã gửi lệnh ${act}${forceArm ? ' (Force)' : ''} động cơ!`, act === 'ARM' ? 'success' : 'info');
         } else {
           rng.value = '0';
         }
@@ -1136,9 +1192,10 @@
           connBadge.textContent = 'DISCONNECTED';
           connBadge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-mono-code font-bold bg-slate-100 text-slate-700 border border-slate-300';
         } else {
+          const isK230Wifi = String(apState.port || '').startsWith('K230-WIFI://');
           connBadge.textContent = apState.is_mock
             ? `CONNECTED • MOCK SITL`
-            : `CONNECTED • ${apState.port} @ ${apState.baud}`;
+            : `${isK230Wifi ? '📶 ' : ''}CONNECTED • ${apState.port} @ ${apState.baud}`;
           connBadge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-mono-code font-bold bg-emerald-100 text-emerald-800 border border-emerald-300';
         }
       }

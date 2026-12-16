@@ -690,6 +690,210 @@ class TestArduPilotIntegration(unittest.TestCase):
         self.assertEqual(res_v["state"]["mission_current_seq"], 1)
         svc._conn = None
 
+    def test_k230_wireless_mavlink_ws_bridge_and_arm_prearm_diagnostics(self):
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from pymavlink.dialects.v20 import ardupilotmega as mav_apm
+        import k230_mini_cam_streamer as ks
+
+        svc = self.app.state.ardupilot
+        svc.disconnect(silent=True)
+
+        # 1. Backend /ws/k230/mavlink rejects invalid device key and bridges 2-way MAVLink2 when valid
+        with TestClient(self.app) as client:
+            with self.assertRaises(Exception):
+                with client.websocket_connect("/ws/k230/mavlink?key=WRONG-KEY&baud=57600"):
+                    pass
+
+            a_tok = client.post(
+                "/api/auth/login",
+                json={"username": "admin_nitro", "password": "admin123"},
+            ).json()["token"]
+
+            mav_fc = mav_apm.MAVLink(None, srcSystem=1, srcComponent=1)
+            hb_pkt = mav_fc.heartbeat_encode(
+                type=mav_apm.MAV_TYPE_QUADROTOR,
+                autopilot=mav_apm.MAV_AUTOPILOT_ARDUPILOTMEGA,
+                base_mode=mav_apm.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+                custom_mode=0,  # STABILIZE
+                system_status=mav_apm.MAV_STATE_STANDBY,
+            ).pack(mav_fc)
+            ack_pkt = mav_fc.command_ack_encode(
+                command=mav_apm.MAV_CMD_COMPONENT_ARM_DISARM,
+                result=mav_apm.MAV_RESULT_ACCEPTED,
+            ).pack(mav_fc)
+
+            with client.websocket_connect("/ws/k230/mavlink?key=K230-EDGE-KEY-2026&baud=57600&board_id=canmv-k230-mini-01") as ws:
+                ready_msg = ws.receive_json()
+                self.assertEqual(ready_msg.get("type"), "bridge_ready")
+                self.assertEqual(ready_msg.get("port"), "K230-WIFI://canmv-k230-mini-01")
+
+                ws.send_bytes(hb_pkt)
+                conn_msg = None
+                for _ in range(30):
+                    pkt = ws.receive()
+                    if pkt.get("text"):
+                        data = json.loads(pkt["text"])
+                        if data.get("type") == "connected":
+                            conn_msg = data
+                            break
+                        if data.get("type") == "error":
+                            self.fail(f"K230 MAVLink WS bridge error: {data}")
+                self.assertIsNotNone(conn_msg)
+                self.assertEqual(conn_msg["ardupilot"]["port"], "K230-WIFI://canmv-k230-mini-01")
+                self.assertEqual(conn_msg["ardupilot"]["flight_mode"], "STABILIZE")
+
+                # Trigger POST /api/ardupilot/arm in worker thread and verify binary MAVLink command reaches K230 WS
+                arm_result = {}
+
+                def _call_arm():
+                    arm_result["resp"] = client.post(
+                        "/api/ardupilot/arm",
+                        headers={"X-Session-Token": a_tok},
+                        json={"arm": True, "force": True, "confirm": True},
+                    )
+
+                t_arm = threading.Thread(target=_call_arm, daemon=True)
+                t_arm.start()
+                got_arm_bytes = False
+                rx_parser = mav_apm.MAVLink(None)
+                for _ in range(40):
+                    pkt_out = ws.receive()
+                    if pkt_out.get("bytes"):
+                        for b in pkt_out["bytes"]:
+                            m_out = rx_parser.parse_char(bytes([b]))
+                            if m_out is not None and m_out.get_type() == "COMMAND_LONG" and int(m_out.command) == int(mav_apm.MAV_CMD_COMPONENT_ARM_DISARM):
+                                self.assertEqual(float(m_out.param1), 1.0)
+                                self.assertEqual(float(m_out.param2), 21196.0)
+                                got_arm_bytes = True
+                                ws.send_bytes(ack_pkt)
+                        if got_arm_bytes:
+                            break
+                t_arm.join(timeout=5.0)
+                self.assertTrue(got_arm_bytes)
+                self.assertIn("resp", arm_result)
+                self.assertEqual(arm_result["resp"].status_code, 200)
+                self.assertEqual(arm_result["resp"].json()["ack"], "ACCEPTED")
+
+        # 2. Direct ArduPilotMavlinkService PreArm STATUSTEXT diagnostic & force_arm p2=21196 check
+        svc.disconnect(silent=True)
+        with svc._state_lock:
+            svc._state["connected"] = True
+            svc._state["is_mock"] = False
+
+        recorded_cmds = []
+
+        class _ArmStubMav:
+            def command_long_send(self, t_sys, t_comp, cmd_id, conf, p1, p2, p3, p4, p5, p6, p7):
+                recorded_cmds.append((cmd_id, p1, p2))
+                def _reply():
+                    time.sleep(0.02)
+                    if p2 == 0.0:
+                        svc._handle_mavlink_message(SimpleNamespace(get_type=lambda: "STATUSTEXT", text=b"PreArm: Need 3D Fix\x00", severity=4))
+                        svc._handle_mavlink_message(SimpleNamespace(get_type=lambda: "COMMAND_ACK", command=cmd_id, result=4))
+                    else:
+                        svc._handle_mavlink_message(SimpleNamespace(get_type=lambda: "COMMAND_ACK", command=cmd_id, result=0))
+                threading.Thread(target=_reply, daemon=True).start()
+
+        svc._conn = SimpleNamespace(mav=_ArmStubMav())
+        with self.assertRaises(RuntimeError) as ctx_err:
+            svc.arm_disarm(arm=True, force=False, confirm=True)
+        self.assertIn("PreArm: Need 3D Fix", str(ctx_err.exception))
+        self.assertIn("Force ARM", str(ctx_err.exception))
+
+        ok_force = svc.arm_disarm(arm=True, force=True, confirm=True)
+        self.assertEqual(ok_force["ack"], "ACCEPTED")
+        self.assertEqual(recorded_cmds[-1][2], 21196.0)
+        svc._conn = None
+
+        # 3. K230 Firmware _K230MavlinkWsBridge UART <-> WS binary forwarding
+        class _FakeUart:
+            def __init__(self):
+                self._rx = bytearray()
+                self.tx = bytearray()
+
+            def feed_from_fc(self, data: bytes):
+                self._rx.extend(data)
+
+            def any(self):
+                return len(self._rx)
+
+            def read(self, n=-1):
+                if n is None or n < 0:
+                    out = bytes(self._rx)
+                    self._rx.clear()
+                    return out
+                out = bytes(self._rx[:n])
+                del self._rx[:n]
+                return out
+
+            def write(self, data):
+                self.tx.extend(data)
+                return len(data)
+
+        cmd_from_web = b"\xfd\x09\x00\x00\x01\xff\xbe\x4c\x00\x00\x00\x00"
+        srv_ws_bin = bytes([0x82, len(cmd_from_web)]) + cmd_from_web
+
+        class _FakeMpWsSock:
+            def __init__(self, rx_bytes: bytes):
+                self._rx = bytearray(rx_bytes)
+                self.tx = bytearray()
+
+            def write(self, data):
+                self.tx.extend(data)
+                return len(data)
+
+            def read(self, n=-1):
+                if n is None or n < 0:
+                    out = bytes(self._rx)
+                    self._rx.clear()
+                    return out
+                out = bytes(self._rx[:n])
+                del self._rx[:n]
+                return out
+
+            def readline(self):
+                idx = self._rx.find(b"\n")
+                if idx < 0:
+                    out = bytes(self._rx)
+                    self._rx.clear()
+                    return out
+                out = bytes(self._rx[: idx + 1])
+                del self._rx[: idx + 1]
+                return out
+
+            def close(self):
+                pass
+
+        fake_uart = _FakeUart()
+        fake_sock = _FakeMpWsSock(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" + srv_ws_bin
+        )
+        bridge = ks._K230MavlinkWsBridge("https://d-smart-1.onrender.com", device_key="K230-EDGE-KEY-2026", uart_obj=fake_uart)
+        # Boot noise without MAVLink start byte must NOT connect prematurely
+        fake_uart.feed_from_fc(b"BOOT_NOISE")
+        self.assertFalse(bridge.step())
+        self.assertFalse(bridge.seen_mavlink)
+
+        # Feed real MAVLink v2 packet starting with 0xFD
+        fc_mav = b"\xfd\x09\x00\x00\x00\x01\x01\x00\x00\x00HEARTBEAT_XY"
+        fake_uart.feed_from_fc(fc_mav)
+
+        class _PollAll:
+            def register(self, *_a):
+                pass
+            def poll(self, _t=0):
+                return [(fake_sock, 1)] if len(fake_sock._rx) > 0 else []
+
+        with patch.object(ks, "_open_k230_tcp_socket", return_value=fake_sock), \
+             patch.dict(sys.modules, {"select": SimpleNamespace(poll=lambda: _PollAll(), POLLIN=1)}):
+            self.assertTrue(bridge.step())
+        self.assertTrue(bridge.seen_mavlink)
+        self.assertIn(fc_mav, bytes(fake_sock.tx))
+        self.assertEqual(bytes(fake_uart.tx), cmd_from_web)
+        self.assertGreaterEqual(bridge.tx_packets, 1)
+        self.assertEqual(bridge.rx_packets, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -406,6 +406,30 @@ class ArduPilotMavlinkService:
         with self._state_lock:
             self._status_log.append(entry)
 
+    def _recent_prearm_reasons_locked(self, since_ts: float = 0.0, limit: int = 3) -> List[str]:
+        cutoff = since_ts if since_ts > 0.0 else (time.time() - 15.0)
+        out: List[str] = []
+        seen: set[str] = set()
+        for entry in reversed(self._status_log):
+            if float(entry.get("ts", 0.0)) < cutoff:
+                continue
+            txt = str(entry.get("text", "") or "").strip()
+            if not txt.startswith("[FC]"):
+                continue
+            low = txt.lower()
+            sev = int(entry.get("severity", 6))
+            if ("prearm" in low) or ("arm" in low) or ("gyro" in low) or ("ekf" in low) or ("compass" in low) or (sev <= 4):
+                if txt not in seen:
+                    seen.add(txt)
+                    out.append(txt)
+                    if len(out) >= limit:
+                        break
+        return out
+
+    def _recent_prearm_reasons(self, since_ts: float = 0.0, limit: int = 3) -> List[str]:
+        with self._state_lock:
+            return self._recent_prearm_reasons_locked(since_ts=since_ts, limit=limit)
+
     def _reset_state_disconnected(self, keep_error: str = "") -> None:
         with self._state_lock:
             self._state = self._build_initial_state()
@@ -421,7 +445,13 @@ class ArduPilotMavlinkService:
             self._mission_uploading = False
             self._mission_downloading = False
 
-    def connect(self, port: str, baud: int = 57600, display_port: Optional[str] = None) -> Dict[str, Any]:
+    def connect(
+        self,
+        port: str,
+        baud: int = 57600,
+        display_port: Optional[str] = None,
+        heartbeat_timeout_sec: float = 6.0,
+    ) -> Dict[str, Any]:
         port_clean = str(port or "").strip()
         if not port_clean:
             raise ValueError("Chưa chọn cổng COM hoặc địa chỉ MAVLink để kết nối.")
@@ -467,9 +497,10 @@ class ArduPilotMavlinkService:
                 ) from exc
             raise RuntimeError(f"Lỗi mở cổng MAVLink '{port_clean}': {msg}") from exc
 
-        # Wait up to 6s for a non-GCS HEARTBEAT
+        # Wait for a non-GCS HEARTBEAT (6s local, up to 12s for wireless bridges)
         hb = None
-        deadline = time.monotonic() + 6.0
+        hb_wait = max(2.0, min(15.0, float(heartbeat_timeout_sec or 6.0)))
+        deadline = time.monotonic() + hb_wait
         try:
             while time.monotonic() < deadline:
                 remain = max(0.1, deadline - time.monotonic())
@@ -1325,6 +1356,7 @@ class ArduPilotMavlinkService:
             mavutil.mavlink.MAV_CMD_DO_SET_MODE,
             float(mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED),
             float(mode_id),
+            timeout_sec=3.0,
         )
         if ack is None:
             with self._tx_lock:
@@ -1357,13 +1389,27 @@ class ArduPilotMavlinkService:
 
         p1 = 1.0 if arm else 0.0
         p2 = 21196.0 if force else 0.0
+        cmd_ts = time.time() - 0.5
         ack = self._send_command_long_with_ack(
             mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
             p1,
             p2,
+            timeout_sec=3.0,
         )
         if ack in ("DENIED", "FAILED", "TEMPORARILY_REJECTED"):
-            raise RuntimeError(f"FC từ chối lệnh {'ARM' if arm else 'DISARM'}: {ack} (Kiểm tra GPS/Pre-arm check).")
+            if arm:
+                time.sleep(0.15)
+                reasons = self._recent_prearm_reasons(since_ts=cmd_ts, limit=3)
+                if reasons:
+                    reason_str = " | ".join(reasons)
+                    raise RuntimeError(
+                        f"FC từ chối lệnh ARM: {ack} — {reason_str} "
+                        "(Gợi ý: thử chuyển STABILIZE hoặc bật Force ARM khi đã tháo cánh để test bàn)."
+                    )
+            raise RuntimeError(
+                f"FC từ chối lệnh {'ARM' if arm else 'DISARM'}: {ack} "
+                "(Kiểm tra GPS/Pre-arm check trên FC, thử STABILIZE hoặc bật Force ARM khi đã tháo cánh)."
+            )
         self._append_status(f"Lệnh {'ARM' if arm else 'DISARM'}: {ack or 'SENT'}.", severity=5 if arm else 6)
         return {"status": "ok", "armed": bool(arm), "ack": ack or "SENT", "state": self.get_state()}
 
@@ -1396,6 +1442,7 @@ class ArduPilotMavlinkService:
             0.0,
             0.0,
             float(alt),
+            timeout_sec=3.0,
         )
         if ack in ("DENIED", "FAILED", "TEMPORARILY_REJECTED"):
             raise RuntimeError(f"FC từ chối lệnh Takeoff: {ack}.")
@@ -1947,6 +1994,7 @@ class ArduPilotMavlinkService:
             snap["mission_waypoints"] = [dict(wp) for wp in self._state["mission_waypoints"]]
             snap["mission_home_item"] = dict(self._state.get("mission_home_item") or make_home_item(0.0, 0.0, 0.0))
             snap["status_log"] = list(self._status_log)
+            snap["prearm_warnings"] = self._recent_prearm_reasons_locked(since_ts=time.time() - 30.0, limit=4)
             # Sanitize numeric values against NaN/Inf
             for k in (
                 "lat",

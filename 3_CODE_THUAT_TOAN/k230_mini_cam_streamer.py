@@ -123,6 +123,17 @@ RF_E01_UART_ID = 2
 RF_E01_UART_BAUD = 115200
 
 # ==============================================================================
+# CAU NOI MAVLINK2 KHONG DAY 2 CHIEU: SPEEDYBEE F405 MINI UART <-> K230 MINI <-> WEB (WI-FI/4G)
+#   Day noi (chi can 3 day): FC TX -> K230 RX (GPIO4) | FC RX -> K230 TX (GPIO3) | GND <-> GND
+#   ArduPilot Mission Planner: SERIALx_PROTOCOL = 2 (MAVLink2), SERIALx_BAUD = 57 (57600)
+# ==============================================================================
+MAVLINK_BRIDGE_ENABLED = True
+MAVLINK_UART_ID = 1
+MAVLINK_UART_TX_PIN = 3
+MAVLINK_UART_RX_PIN = 4
+MAVLINK_UART_BAUD = 57600
+
+# ==============================================================================
 # BẢNG ĐIỀU KHIỂN BẬT/TẮT 2 KÊNH ĐỘC LẬP (dùng 1 trong 2 hoặc cả 2 cùng hoạt động)
 #   - STREAM_ENABLED    : gửi luồng hình ảnh MJPEG về web (/api/k230/push_raw)
 #   - TELEMETRY_ENABLED : chạy KPU + gửi dữ liệu số Xe/Ô trống về web (/api/k230/telemetry)
@@ -2511,6 +2522,289 @@ class _K230CloudH264WsPusher:
         return False
 
 
+class _K230MavlinkWsBridge:
+    """
+    Cau noi MAVLink2 khong day 2 chieu tren CanMV K230 Mini:
+      SpeedyBee F405 Mini UART (TX/RX) <-> K230 UART <-> WebSocket (/ws/k230/mavlink) <-> Web GCS.
+    Chi kich hoat ket noi WebSocket khi phat hien du lieu MAVLink that (0xFD/0xFE) tren cong UART.
+    """
+
+    def __init__(
+        self,
+        server_url,
+        device_key=DEVICE_KEY,
+        board_id=BOARD_ID,
+        uart_id=MAVLINK_UART_ID,
+        tx_pin=MAVLINK_UART_TX_PIN,
+        rx_pin=MAVLINK_UART_RX_PIN,
+        baud=MAVLINK_UART_BAUD,
+        uart_obj=None,
+    ):
+        self.server_url = ""
+        self.use_tls = False
+        self.host = ""
+        self.port = 80
+        self.path = "/ws/k230/mavlink"
+        self.host_hdr = ""
+        self.device_key = device_key
+        self.board_id = board_id
+        self.uart_id = int(uart_id)
+        self.tx_pin = int(tx_pin)
+        self.rx_pin = int(rx_pin)
+        self.baud = int(baud)
+        self.uart = uart_obj
+        self.uart_ok = uart_obj is not None
+        self.sock = None
+        self.backoff_until = 0.0
+        self.last_err_log_ts = 0.0
+        self.seen_mavlink = False
+        self.tx_buf = bytearray()
+        self.tx_packets = 0
+        self.rx_packets = 0
+        self.update_server_url(server_url)
+        if self.uart is None and K230_HARDWARE:
+            self._init_uart()
+
+    def _init_uart(self):
+        try:
+            from machine import FPIOA, UART  # type: ignore
+            fp = FPIOA()
+            tx_fn = getattr(fp, "UART%d_TXD" % self.uart_id, None)
+            rx_fn = getattr(fp, "UART%d_RXD" % self.uart_id, None)
+            if tx_fn is not None:
+                fp.set_function(self.tx_pin, tx_fn)
+            if rx_fn is not None:
+                fp.set_function(self.rx_pin, rx_fn)
+            self.uart = UART(self.uart_id, baudrate=self.baud)
+            self.uart_ok = True
+            _k230_boot_log("[K230-MAV] UART%d READY (TX=GPIO%d, RX=GPIO%d, baud=%d)" % (
+                self.uart_id, self.tx_pin, self.rx_pin, self.baud
+            ))
+        except Exception as exc_u:
+            self.uart = None
+            self.uart_ok = False
+            _k230_boot_log("[K230-MAV] Khong khoi tao duoc UART%d: %s" % (self.uart_id, exc_u))
+
+    def update_server_url(self, server_url):
+        norm = str(server_url or "").rstrip("/")
+        if norm == self.server_url and self.host:
+            return
+        self.close()
+        self.server_url = norm
+        if not norm:
+            self.host = ""
+            return
+        self.use_tls, self.host, self.port, base_path = _parse_http_url(norm + "/ws/k230/mavlink")
+        prefix = "" if base_path == "/ws/k230/mavlink" else base_path.rstrip("/")
+        ep = prefix if prefix.endswith("/ws/k230/mavlink") else "/ws/k230/mavlink"
+        self.path = "%s?key=%s&baud=%d&board_id=%s" % (ep, self.device_key, self.baud, self.board_id)
+        self.host_hdr = _format_host_header(self.host, self.port, self.use_tls)
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+            self.sock = None
+
+    def _pack_ws_frame(self, payload, opcode=0x82):
+        n = len(payload)
+        if n < 126:
+            hdr = bytes([opcode, 0x80 | n, 0, 0, 0, 0])
+        elif n < 65536:
+            hdr = bytes([opcode, 0x80 | 126, (n >> 8) & 0xFF, n & 0xFF, 0, 0, 0, 0])
+        else:
+            hdr = bytes([
+                opcode,
+                0x80 | 127,
+                0, 0, 0, 0,
+                (n >> 24) & 0xFF, (n >> 16) & 0xFF, (n >> 8) & 0xFF, n & 0xFF,
+                0, 0, 0, 0,
+            ])
+        return hdr + payload
+
+    def _connect_ws(self):
+        s = _open_k230_tcp_socket(self.host, self.port, use_tls=self.use_tls, timeout=3.5)
+        hs = (
+            "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nX-K230-Device-Key: %s\r\n\r\n"
+            % (self.path, self.host_hdr, self.device_key)
+        ).encode("ascii")
+        _socket_send_all(s, hs)
+        resp = b""
+        if hasattr(s, "recv"):
+            while b"\r\n\r\n" not in resp and len(resp) < 4096:
+                chunk = s.recv(512)
+                if not chunk:
+                    break
+                resp += chunk
+        else:
+            while len(resp) < 4096:
+                ln = s.readline()
+                if not ln:
+                    break
+                resp += ln
+                if ln == b"\r\n" or ln == b"\n":
+                    break
+        first_ln = resp.split(b"\r\n", 1)[0]
+        if b"101" not in first_ln:
+            s.close()
+            raise RuntimeError("MAV WS handshake failed: %s" % first_ln)
+        self.sock = s
+        _k230_boot_log("[K230-MAV-WS] Da noi cau MAVLink -> %s" % self.host)
+
+    def _has_ws_readable(self):
+        if self.sock is None:
+            return False
+        if hasattr(self.sock, "recv") and hasattr(self.sock, "settimeout"):
+            return True
+        try:
+            sel_mod = None
+            for m_sel in ("select", "uselect"):
+                try:
+                    sel_mod = __import__(m_sel)
+                    break
+                except Exception:
+                    pass
+            if sel_mod is None or not hasattr(sel_mod, "poll"):
+                return False
+            p_obj = sel_mod.poll()
+            p_obj.register(self.sock, getattr(sel_mod, "POLLIN", 1))
+            return bool(p_obj.poll(0))
+        except Exception:
+            return False
+
+    def _try_recv_ws_frame(self):
+        if self.sock is None:
+            return None, None
+        has_nb = hasattr(self.sock, "recv") and hasattr(self.sock, "settimeout")
+        if has_nb:
+            try:
+                self.sock.settimeout(0.0)
+                h2 = self.sock.recv(2)
+            except Exception:
+                try:
+                    self.sock.settimeout(3.5)
+                except Exception:
+                    pass
+                return None, None
+            if not h2:
+                raise EOFError("WS EOF")
+            if len(h2) == 1:
+                self.sock.settimeout(0.5)
+                h2 = h2 + _sock_read_exact(self.sock, 1)
+            self.sock.settimeout(1.5)
+        else:
+            if not self._has_ws_readable():
+                return None, None
+            h2 = _sock_read_exact(self.sock, 2)
+            if len(h2) < 2:
+                raise EOFError("WS EOF")
+
+        op = h2[0] & 0x0F
+        masked = bool(h2[1] & 0x80)
+        plen = h2[1] & 0x7F
+        if plen == 126:
+            ext = _sock_read_exact(self.sock, 2)
+            if len(ext) < 2:
+                raise EOFError("WS len EOF")
+            plen = (ext[0] << 8) | ext[1]
+        elif plen == 127:
+            ext8 = _sock_read_exact(self.sock, 8)
+            if len(ext8) < 8:
+                raise EOFError("WS len8 EOF")
+            plen = ((ext8[4] << 24) | (ext8[5] << 16) | (ext8[6] << 8) | ext8[7])
+        mask_k = _sock_read_exact(self.sock, 4) if masked else b""
+        payload = _sock_read_exact(self.sock, plen) if plen > 0 else b""
+        if len(payload) < plen:
+            raise EOFError("WS payload EOF")
+        if masked and len(mask_k) == 4 and plen > 0:
+            unm = bytearray(plen)
+            for i_m in range(plen):
+                unm[i_m] = payload[i_m] ^ mask_k[i_m & 3]
+            payload = bytes(unm)
+        if has_nb:
+            try:
+                self.sock.settimeout(3.5)
+            except Exception:
+                pass
+        return op, payload
+
+    def _poll_uart_rx(self):
+        if (not self.uart_ok) or self.uart is None:
+            return
+        try:
+            avail = self.uart.any() if hasattr(self.uart, "any") else 1
+        except Exception:
+            avail = 0
+        if not avail:
+            return
+        try:
+            chunk = self.uart.read(512) if hasattr(self.uart, "read") else None
+        except TypeError:
+            chunk = self.uart.read()
+        except Exception:
+            chunk = None
+        if not chunk:
+            return
+        raw = bytes(chunk)
+        if not self.seen_mavlink:
+            if (0xFD in raw) or (0xFE in raw):
+                self.seen_mavlink = True
+        if self.seen_mavlink:
+            if len(self.tx_buf) + len(raw) > 2048:
+                self.tx_buf = bytearray(raw[-1024:])
+            else:
+                self.tx_buf.extend(raw)
+
+    def step(self):
+        self._poll_uart_rx()
+        if (not self.seen_mavlink) or (not self.host):
+            return False
+        now_s = time.ticks_ms() / 1000.0 if hasattr(time, "ticks_ms") else time.time()
+        if self.sock is None:
+            if now_s < self.backoff_until:
+                return False
+            try:
+                self._connect_ws()
+            except Exception as exc_c:
+                self.close()
+                self.backoff_until = now_s + 2.0
+                if (now_s - self.last_err_log_ts) >= 6.0:
+                    self.last_err_log_ts = now_s
+                    _k230_boot_log("[K230-MAV-WS] Chua noi duoc cau MAVLink (%s): %s" % (self.host, exc_c))
+                return False
+
+        try:
+            if len(self.tx_buf) > 0:
+                send_chunk = bytes(self.tx_buf[:512])
+                self.tx_buf = bytearray(self.tx_buf[len(send_chunk):])
+                _socket_send_all(self.sock, self._pack_ws_frame(send_chunk, opcode=0x82))
+                self.tx_packets += 1
+
+            for _ in range(8):
+                op, payload = self._try_recv_ws_frame()
+                if op is None:
+                    break
+                if op == 0x02 and payload and self.uart is not None:
+                    self.uart.write(payload)
+                    self.rx_packets += 1
+                elif op == 0x09:
+                    _socket_send_all(self.sock, self._pack_ws_frame(payload or b"", opcode=0x8A))
+                elif op == 0x08:
+                    self.close()
+                    self.backoff_until = now_s + 2.0
+                    break
+            return True
+        except Exception as exc_io:
+            self.close()
+            self.backoff_until = now_s + 2.0
+            if (now_s - self.last_err_log_ts) >= 6.0:
+                self.last_err_log_ts = now_s
+                _k230_boot_log("[K230-MAV-WS] Mat ket noi cau MAVLink (%s): %s" % (self.host, exc_io))
+            return False
+
+
 class _K230UdpServerDiscoverer:
     """Lắng nghe gói UDP broadcast `DSMART_WEB:<port>` từ máy tính để K230 tự động cập nhật WEB_SERVER_URL khi đổi Wi-Fi."""
 
@@ -3507,6 +3801,33 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
 
         raw_stream_cli = _KeepAliveRawStreamClient(active_srv_url, DEVICE_KEY)
         rf_tx = K230E01Transmitter() if RF_E01_ENABLED else None
+        mav_bridge = _K230MavlinkWsBridge(active_srv_url, DEVICE_KEY, BOARD_ID) if (MAVLINK_BRIDGE_ENABLED and has_wifi) else None
+        mav_stop = [False]
+        if mav_bridge is not None and mav_bridge.uart_ok:
+            def _mav_bridge_worker():
+                while not mav_stop[0]:
+                    try:
+                        mav_bridge.step()
+                    except Exception:
+                        pass
+                    if hasattr(time, "sleep_ms"):
+                        time.sleep_ms(15)
+                    else:
+                        time.sleep(0.015)
+
+            started_mav_thr = False
+            try:
+                import _thread as _uth
+                _uth.start_new_thread(_mav_bridge_worker, ())
+                started_mav_thr = True
+            except Exception:
+                pass
+            if not started_mav_thr:
+                try:
+                    import threading as _pyth
+                    _pyth.Thread(target=_mav_bridge_worker, name="k230-mav-bridge", daemon=True).start()
+                except Exception:
+                    pass
         last_rf_live_sec = -10.0
         frame_idx = 0
         t_boot = time.ticks_ms() if hasattr(time, "ticks_ms") else int(time.time() * 1000)
@@ -3551,6 +3872,8 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
                     raw_stream_cli = _KeepAliveRawStreamClient(active_srv_url, DEVICE_KEY)
                     if rtsp_active and rtsp_streamer.cloud_pusher is not None:
                         rtsp_streamer.cloud_pusher.update_server_url(active_srv_url)
+                    if mav_bridge is not None:
+                        mav_bridge.update_server_url(active_srv_url)
                     net_backoff_until = 0.0
                     last_rtsp_reg_sec = -10.0
                     if rtsp_active and (not _is_cloud_url(active_srv_url)):
@@ -3772,6 +4095,9 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
                 if frame_idx % 240 == 0:
                     gc.collect()
         finally:
+            mav_stop[0] = True
+            if mav_bridge is not None:
+                mav_bridge.close()
             raw_stream_cli.close()
             udp_disc.close()
 
