@@ -1309,6 +1309,10 @@
             } else {
               _motionState.homographyConfidence = Math.max(0.0, Math.min(1.0, 1.0 - Math.max(0, step.bestMad - 8.0) / 24.0));
             }
+          } else {
+            _motionState.lastMotionMad = Math.max(28.0, Number(step.bestMad) || 32.0);
+            _motionState.homographyConfidence = Math.max(0.0, (_motionState.homographyConfidence != null ? _motionState.homographyConfidence : 0.5) * 0.45);
+            _motionState.dirty = true;
           }
         }
       }
@@ -1455,6 +1459,7 @@
         vehicles: [],
         slots: []
       };
+      _motionState.dirty = true;
       _detRenderVersion += 1;
       invalidatePacketCache();
     }
@@ -4010,16 +4015,22 @@
           _backendInferInFlight = false;
         }
         if (nowFast >= _backendCooldownUntil) {
-          if (_backendInferInFlight || (nowFast - _lastBackInferLaunchPerf) < minInferGapMs) {
-            return;
-          }
           const warmHoldMs = _lastBackendRttMs >= 450 ? 14000 : 8000;
           const backendWarmNow = (_lastBackendResultMs > 0) && ((nowFast - _lastBackendResultMs) < warmHoldMs);
-          const headStartLimitMs = _lastBackendRttMs >= 450 ? 900 : 1800;
+          const headStartLimitMs = _lastBackendRttMs >= 450 ? 400 : 900;
           const inHeadStart = (_lastBackendResultMs === 0) && appState.isStreaming && appState.activeSourceType !== 'uploaded_image' && ((nowFast - _videoLoadedPerfMs) < headStartLimitMs);
-          if (backendWarmNow || inHeadStart) {
+          if (backendWarmNow) {
+            if (_backendInferInFlight || (nowFast - _lastBackInferLaunchPerf) < minInferGapMs) {
+              return;
+            }
             _backendAuthoritativeUntil = Math.max(_backendAuthoritativeUntil, nowFast + warmHoldMs);
             syncFrameWithBackendYoloModel(frameId, timestampMs, sourceEl);
+            return;
+          }
+          if (!_backendInferInFlight && (nowFast - _lastBackInferLaunchPerf) >= minInferGapMs) {
+            syncFrameWithBackendYoloModel(frameId, timestampMs, sourceEl);
+          }
+          if (inHeadStart) {
             return;
           }
         }
@@ -5492,6 +5503,16 @@
       if (isMotionTrackableMedia && isLivePlaying) {
         if (lastMad > 30.0 || hConf < 0.18) overlayConfAlpha = 0.0;
         else if (lastMad > 20.0 || hConf < 0.45) overlayConfAlpha = Math.max(0.25, Math.min(0.85, hConf));
+        if (appState.activeSourceType === 'uploaded_video' && !isApvNow && upVidEl) {
+          const curVidMtMs = Number.isFinite(upVidEl._rvfcMediaTimeMs) ? upVidEl._rvfcMediaTimeMs : ((upVidEl.currentTime || 0) * 1000.0);
+          const detTsRefMs = Number((pkt.raw_detections && pkt.raw_detections.media_time_ms != null) ? pkt.raw_detections.media_time_ms : pkt.timestamp_ms) || 0;
+          const detAgeMs = (detTsRefMs > curVidMtMs + 500.0) ? 9999.0 : Math.max(0.0, curVidMtMs - detTsRefMs);
+          if (detAgeMs > 2600.0 && hConf < 0.72) {
+            overlayConfAlpha = 0.0;
+          } else if (detAgeMs > 1800.0 && hConf < 0.85) {
+            overlayConfAlpha = Math.min(overlayConfAlpha, Math.max(0.0, 1.0 - (detAgeMs - 1800.0) / 900.0));
+          }
+        }
       }
       const _xformCanvasPt = (px1280, py720) => {
         const hp = _applyHomographyPt(dispH, px1280, py720);

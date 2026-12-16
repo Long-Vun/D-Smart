@@ -4566,23 +4566,7 @@ def create_web_app(
                         except Exception:
                             globals()['_TORCH_DEVICE'] = 'cpu'
                     _t_dev = globals().get('_TORCH_DEVICE', 'cpu')
-
-                    if '_TORCH_CAR_MODEL' not in globals():
-                        globals()['_TORCH_CAR_MODEL'] = None
-                        try:
-                            from ultralytics import YOLO as _YOLO
-                            for _c_pt in (
-                                ROOT / 'weights' / 'car-baseline-85cc33d3868c.pt',
-                                ROOT / '2_MODELS' / 'weights' / 'car-baseline-85cc33d3868c.pt',
-                                ROOT / 'weights' / 'car_fpv_multialt_yolo26n.pt',
-                            ):
-                                if _c_pt.is_file():
-                                    _m = _YOLO(str(_c_pt))
-                                    _m.predict(np.zeros((360, 640, 3), dtype=np.uint8), device=_t_dev, conf=0.5, save=False, verbose=False)
-                                    globals()['_TORCH_CAR_MODEL'] = _m
-                                    break
-                        except Exception:
-                            pass
+                    _is_cloud_cpu = (_t_dev == 'cpu' and os.environ.get('DSMART_CLOUD_MODE', '') == '1')
 
                     if '_TORCH_CAR_MULTI_MODEL' not in globals():
                         globals()['_TORCH_CAR_MULTI_MODEL'] = None
@@ -4593,12 +4577,26 @@ def create_web_app(
                                 ROOT / '2_MODELS' / 'weights' / 'car_fpv_multialt_yolo26n.pt',
                             ):
                                 if _cm_pt.is_file():
-                                    _mm = _YOLO(str(_cm_pt))
-                                    _mm.predict(np.zeros((360, 640, 3), dtype=np.uint8), device=_t_dev, conf=0.5, save=False, verbose=False)
-                                    globals()['_TORCH_CAR_MULTI_MODEL'] = _mm
+                                    globals()['_TORCH_CAR_MULTI_MODEL'] = _YOLO(str(_cm_pt))
                                     break
                         except Exception:
                             pass
+
+                    if '_TORCH_CAR_MODEL' not in globals():
+                        globals()['_TORCH_CAR_MODEL'] = None
+                        if not (_is_cloud_cpu and globals().get('_TORCH_CAR_MULTI_MODEL') is not None):
+                            try:
+                                from ultralytics import YOLO as _YOLO
+                                for _c_pt in (
+                                    ROOT / 'weights' / 'car-baseline-85cc33d3868c.pt',
+                                    ROOT / '2_MODELS' / 'weights' / 'car-baseline-85cc33d3868c.pt',
+                                    ROOT / 'weights' / 'car_fpv_multialt_yolo26n.pt',
+                                ):
+                                    if _c_pt.is_file():
+                                        globals()['_TORCH_CAR_MODEL'] = _YOLO(str(_c_pt))
+                                        break
+                            except Exception:
+                                pass
 
                     if '_TORCH_SLOT_MODEL' not in globals():
                         globals()['_TORCH_SLOT_MODEL'] = None
@@ -4609,9 +4607,7 @@ def create_web_app(
                                 ROOT / '2_MODELS' / 'weights' / 'parking_slot_yolo26n_best.pt',
                             ):
                                 if _s_pt.is_file():
-                                    _sm = _YOLO(str(_s_pt))
-                                    _sm.predict(np.zeros((360, 640, 3), dtype=np.uint8), device=_t_dev, conf=0.5, save=False, verbose=False)
-                                    globals()['_TORCH_SLOT_MODEL'] = _sm
+                                    globals()['_TORCH_SLOT_MODEL'] = _YOLO(str(_s_pt))
                                     break
                         except Exception:
                             pass
@@ -4621,7 +4617,6 @@ def create_web_app(
                     _t_slot = globals().get('_TORCH_SLOT_MODEL')
                     globals()['_INFER_FRAME_SEQ'] = int(globals().get('_INFER_FRAME_SEQ', 0)) + 1
                     _seq_now = globals()['_INFER_FRAME_SEQ']
-                    _is_cloud_cpu = (_t_dev == 'cpu' and os.environ.get('DSMART_CLOUD_MODE', '') == '1')
 
                     try:
                         import torch as _th_inf
@@ -4901,7 +4896,7 @@ def create_web_app(
             except Exception:
                 pass
 
-            if not raw_cars and globals().get('_TORCH_CAR_MODEL') is None and not globals().get('_ORT_UNAVAILABLE', False):
+            if not raw_cars and globals().get('_TORCH_CAR_MODEL') is None and globals().get('_TORCH_CAR_MULTI_MODEL') is None and not globals().get('_ORT_UNAVAILABLE', False):
                 try:
                     import onnxruntime as _ort
                     if '_ORT_CAR_SESS' not in globals():
