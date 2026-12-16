@@ -1275,7 +1275,7 @@ def _split_oversized_wide_slots(slots: List[Dict[str, Any]]) -> List[Dict[str, A
         w_span = u1 - u0
         l_span = v1 - v0
 
-        if 1.55 * med_w <= w_span <= 3.25 * med_w and 0.62 * med_l <= l_span <= 1.48 * med_l:
+        if 1.55 * med_w <= w_span <= 3.25 * med_w and 0.72 * med_l <= l_span <= 1.48 * med_l and min(w_span, l_span) >= 0.72 * med_l:
             n_split = 2 if w_span < 2.45 * med_w else 3
             step = w_span / float(n_split)
             sub_list: List[Dict[str, Any]] = []

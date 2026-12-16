@@ -357,20 +357,26 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
         def _rect_poly(x0, y0, w, h):
             return [[x0, y0], [x0 + w, y0], [x0 + w, y0 + h], [x0, y0 + h]]
 
-        # 1. Wide 170x160 double-car polygon merged next to 4 normal 80x160 bays must split along bay width into 2 bays (~84x160 each)
+        # 1. Wide 170x160 double-car polygon merged next to 4 normal 80x160 bays must split into 2 bays,
+        # while a perpendicular 160x80 single-car bay must stay intact (not sliced in half).
         slots_in = [
             {"slot_index": i, "polygon_xy": _rect_poly(60.0 + i * 90.0, 80.0, 80.0, 160.0)}
             for i in range(4)
         ] + [
             {"slot_index": 4, "polygon_xy": _rect_poly(430.0, 80.0, 170.0, 160.0)},
+            {"slot_index": 5, "polygon_xy": _rect_poly(630.0, 80.0, 160.0, 80.0)},
         ]
         split_out = srv._split_oversized_wide_slots(slots_in)
-        self.assertEqual(len(split_out), 6)
-        for s in split_out[4:]:
+        self.assertEqual(len(split_out), 7)
+        for s in split_out[4:6]:
             xs = [p[0] for p in s["polygon_xy"]]
             ys = [p[1] for p in s["polygon_xy"]]
             self.assertTrue(75.0 <= (max(xs) - min(xs)) <= 90.0)
             self.assertAlmostEqual(max(ys) - min(ys), 160.0, places=1)
+        xs_perp = [p[0] for p in split_out[6]["polygon_xy"]]
+        ys_perp = [p[1] for p in split_out[6]["polygon_xy"]]
+        self.assertAlmostEqual(max(xs_perp) - min(xs_perp), 160.0, places=1)
+        self.assertAlmostEqual(max(ys_perp) - min(ys_perp), 80.0, places=1)
 
         # 2. Isolated unoccupied aisle slot jutting in front of a parked row must be dropped while row slots remain intact
         row_slots = [
