@@ -1099,6 +1099,7 @@ def _solve_hungarian_max_weight(score_matrix: List[List[float]]) -> List[Tuple[i
 def _compute_slot_pair_iou(poly_a: List[List[float]], poly_b: List[List[float]]) -> float:
     """Compute intersection-over-union between two convex slot polygons."""
     import cv2
+    import math
     import numpy as np
     if not poly_a or not poly_b or len(poly_a) < 3 or len(poly_b) < 3:
         return 0.0
@@ -1157,6 +1158,7 @@ def _local_frame_to_poly(fr: Dict[str, float]) -> List[List[float]]:
 def _enforce_slot_non_overlap_iou(slots: List[Dict[str, Any]], max_iou: float = 0.10) -> List[Dict[str, Any]]:
     """Guarantee all slot pairs satisfy IoU <= max_iou by shrinking encroaching pairs or dropping duplicates."""
     import cv2
+    import math
     import numpy as np
     kept: List[Dict[str, Any]] = []
     for raw_s in slots:
@@ -1212,6 +1214,135 @@ def _enforce_slot_non_overlap_iou(slots: List[Dict[str, Any]], max_iou: float = 
             if isinstance(s.get("source_result"), dict):
                 s["source_result"] = {**s["source_result"], "corners_xy": poly}
             kept.append(s)
+    return kept
+
+
+def _split_oversized_wide_slots(slots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Split oversized wide polygons covering 2+ side-by-side cars using dominant single-bay width."""
+    if not slots or len(slots) < 4:
+        return slots
+    import cv2
+    import math
+    import numpy as np
+
+    normal_ws: List[float] = []
+    normal_ls: List[float] = []
+    normal_vecs: List[Tuple[float, float]] = []
+    for s in slots:
+        poly = s.get("polygon_xy") or s.get("corners") or []
+        if len(poly) < 4:
+            continue
+        fr = _slot_local_frame(poly)
+        if fr is None:
+            continue
+        w_span = fr["u1"] - fr["u0"]
+        l_span = fr["v1"] - fr["v0"]
+        if w_span >= 28.0 and (l_span / max(1.0, w_span)) >= 1.22:
+            normal_ws.append(w_span)
+            normal_ls.append(l_span)
+            normal_vecs.append((fr["vx"], fr["vy"]))
+    if len(normal_ws) < 3:
+        return slots
+
+    med_w = float(np.median(normal_ws))
+    med_l = float(np.median(normal_ls))
+    if med_w < 28.0 or med_l < 40.0:
+        return slots
+
+    angles = [math.atan2(vy, vx) for vx, vy in normal_vecs]
+    mean_ang = 0.5 * math.atan2(
+        sum(math.sin(2.0 * a) for a in angles),
+        sum(math.cos(2.0 * a) for a in angles),
+    )
+    dom_vx = math.cos(mean_ang)
+    dom_vy = math.sin(mean_ang)
+    if dom_vy < 0 or (abs(dom_vy) < 1e-4 and dom_vx < 0):
+        dom_vx, dom_vy = -dom_vx, -dom_vy
+    dom_wx, dom_wy = dom_vy, -dom_vx
+
+    out: List[Dict[str, Any]] = []
+    for s in slots:
+        poly = s.get("polygon_xy") or s.get("corners") or []
+        if len(poly) < 4:
+            out.append(s)
+            continue
+        pts = np.array(poly[:4], dtype=np.float32)
+        cx, cy = float(np.mean(pts[:, 0])), float(np.mean(pts[:, 1]))
+        us = (pts[:, 0] - cx) * dom_wx + (pts[:, 1] - cy) * dom_wy
+        vs = (pts[:, 0] - cx) * dom_vx + (pts[:, 1] - cy) * dom_vy
+        u0, u1 = float(np.min(us)), float(np.max(us))
+        v0, v1 = float(np.min(vs)), float(np.max(vs))
+        w_span = u1 - u0
+        l_span = v1 - v0
+
+        if 1.55 * med_w <= w_span <= 3.25 * med_w and 0.62 * med_l <= l_span <= 1.48 * med_l:
+            n_split = 2 if w_span < 2.45 * med_w else 3
+            step = w_span / float(n_split)
+            sub_list: List[Dict[str, Any]] = []
+            for k in range(n_split):
+                sub_u0 = u0 + k * step + (1.0 if k > 0 else 0.0)
+                sub_u1 = u0 + (k + 1) * step - (1.0 if k + 1 < n_split else 0.0)
+                if sub_u1 - sub_u0 < 26.0:
+                    continue
+                sub_poly = _local_frame_to_poly({
+                    "cx": cx,
+                    "cy": cy,
+                    "vx": dom_vx,
+                    "vy": dom_vy,
+                    "wx": dom_wx,
+                    "wy": dom_wy,
+                    "u0": sub_u0,
+                    "u1": sub_u1,
+                    "v0": v0,
+                    "v1": v1,
+                })
+                if float(cv2.contourArea(np.array(sub_poly, dtype=np.float32))) < 1400.0:
+                    continue
+                sub_s = dict(s)
+                sub_s["polygon_xy"] = sub_poly
+                sub_s["corners"] = sub_poly
+                if isinstance(s.get("source_result"), dict):
+                    sub_s["source_result"] = {**s["source_result"], "corners_xy": sub_poly}
+                sub_list.append(sub_s)
+            if len(sub_list) == n_split:
+                out.extend(sub_list)
+                continue
+        out.append(s)
+    return out
+
+
+def _filter_aisle_protruding_slots(slots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop isolated unoccupied phantom slots jutting into the driving aisle in front of a real row."""
+    if not slots or len(slots) < 6:
+        return slots
+    frames = [_slot_local_frame(s.get("polygon_xy") or s.get("corners") or []) for s in slots]
+    kept: List[Dict[str, Any]] = []
+    for i, s in enumerate(slots):
+        if s.get("occupancy") == "occupied" or s.get("candidate_vehicle_ids"):
+            kept.append(s)
+            continue
+        fr_i = frames[i]
+        if fr_i is None:
+            kept.append(s)
+            continue
+        w_i = max(1.0, fr_i["u1"] - fr_i["u0"])
+        l_i = max(1.0, fr_i["v1"] - fr_i["v0"])
+        has_lateral_neighbor = False
+        has_stacked_row_parent = False
+        for j, fr_j in enumerate(frames):
+            if j == i or fr_j is None:
+                continue
+            dx = fr_j["cx"] - fr_i["cx"]
+            dy = fr_j["cy"] - fr_i["cy"]
+            du = dx * fr_i["wx"] + dy * fr_i["wy"]
+            dv = dx * fr_i["vx"] + dy * fr_i["vy"]
+            if abs(dv) <= 0.48 * l_i and 0.55 * w_i <= abs(du) <= 2.35 * w_i:
+                has_lateral_neighbor = True
+            if abs(du) <= 0.60 * w_i and 0.62 * l_i <= abs(dv) <= 1.45 * l_i:
+                has_stacked_row_parent = True
+        if not has_lateral_neighbor and has_stacked_row_parent:
+            continue
+        kept.append(s)
     return kept
 
 
@@ -7250,6 +7381,7 @@ def create_web_app(
                 "exec_ms": 0.0,
             }
         kept_cars, computed_slots, paint_cnt, neural_car_cnt, neural_slot_cnt, scene_guard_eval, active_b640 = raw_det_res
+        computed_slots = _split_oversized_wide_slots(computed_slots)
 
         # Scale kept_cars from 640x360 to 1280x720 and associate strictly 1-to-1 via ground footprint + Hungarian algorithm
         car_scale_x = 1280.0 / 640.0
@@ -7335,6 +7467,7 @@ def create_web_app(
             s_item.setdefault("out_of_bounds", False)
             s_item.setdefault("association_ambiguous", False)
 
+        computed_slots = _filter_aisle_protruding_slots(computed_slots)
         clean_slots = _enforce_slot_non_overlap_iou(computed_slots, max_iou=0.10)
         # Scale BOTH slots and vehicles consistently into original frame coordinates (w_orig x h_orig) and clamp inside frame
         sx_slot = w_orig / 1280.0

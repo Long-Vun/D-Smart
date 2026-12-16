@@ -170,8 +170,8 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
         html_src = (ROOT / "1_MO_WEB" / "d_smart_park_web.html").read_text(encoding="utf-8")
 
         self.assertLess(len(html_src.encode("utf-8")), 160000)
-        self.assertIn("dsmart_fpv_engine.js?v=20261215b", html_src)
-        self.assertIn("dsmart_app.js?v=20261215b", html_src)
+        self.assertIn("dsmart_fpv_engine.js?v=20261215c", html_src)
+        self.assertIn("dsmart_app.js?v=20261215c", html_src)
         self.assertIn("object-fit:contain", html_src)
         self.assertIn("BBox Xe (Inspector)", html_src)
         chk_cars_attrs = html_src.split('id="chkShowCars"', 1)[1].split('>', 1)[0]
@@ -250,6 +250,9 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
         self.assertIn("Đang trong khung hình", app_js)
         self.assertIn("Ngoài khung hình", app_js)
         self.assertIn("/4 góc", app_js)
+        self.assertIn("_isSlotCentroidOut", app_js)
+        self.assertIn("manualConflict", app_js)
+        self.assertIn("| Cần rà:", app_js)
         self.assertNotIn("pathHCaps", app_js)
 
         fpv_js = (ROOT / "1_MO_WEB" / "assets" / "dsmart_fpv_engine.js").read_text(encoding="utf-8")
@@ -344,6 +347,44 @@ class SwitchAndSmoothPlaybackTests(unittest.TestCase):
             for j in range(i + 1, len(kept)):
                 iou = srv._compute_slot_pair_iou(kept[i]["polygon_xy"], kept[j]["polygon_xy"])
                 self.assertLessEqual(iou, 0.10 + 1e-6)
+
+    def test_wide_slot_splitting_and_aisle_protruding_filter(self):
+        def _rect_poly(x0, y0, w, h):
+            return [[x0, y0], [x0 + w, y0], [x0 + w, y0 + h], [x0, y0 + h]]
+
+        # 1. Wide 170x160 double-car polygon merged next to 4 normal 80x160 bays must split along bay width into 2 bays (~84x160 each)
+        slots_in = [
+            {"slot_index": i, "polygon_xy": _rect_poly(60.0 + i * 90.0, 80.0, 80.0, 160.0)}
+            for i in range(4)
+        ] + [
+            {"slot_index": 4, "polygon_xy": _rect_poly(430.0, 80.0, 170.0, 160.0)},
+        ]
+        split_out = srv._split_oversized_wide_slots(slots_in)
+        self.assertEqual(len(split_out), 6)
+        for s in split_out[4:]:
+            xs = [p[0] for p in s["polygon_xy"]]
+            ys = [p[1] for p in s["polygon_xy"]]
+            self.assertTrue(75.0 <= (max(xs) - min(xs)) <= 90.0)
+            self.assertAlmostEqual(max(ys) - min(ys), 160.0, places=1)
+
+        # 2. Isolated unoccupied aisle slot jutting in front of a parked row must be dropped while row slots remain intact
+        row_slots = [
+            {
+                "slot_index": i,
+                "occupancy": "occupied",
+                "candidate_vehicle_ids": [i],
+                "polygon_xy": _rect_poly(80.0 + i * 95.0, 60.0, 80.0, 160.0),
+            }
+            for i in range(6)
+        ]
+        aisle_phantom = {
+            "slot_index": 6,
+            "occupancy": "free",
+            "candidate_vehicle_ids": [],
+            "polygon_xy": _rect_poly(270.0, 226.0, 80.0, 160.0),
+        }
+        filtered = srv._filter_aisle_protruding_slots(row_slots + [aisle_phantom])
+        self.assertEqual([s["slot_index"] for s in filtered], [0, 1, 2, 3, 4, 5])
 
 
 if __name__ == "__main__":

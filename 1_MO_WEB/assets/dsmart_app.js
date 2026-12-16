@@ -2762,14 +2762,17 @@
       return res;
     }
 
-    function _isSlotEdgeUnknown(pts, activeBounds) {
+    function _isSlotCentroidOut(pts, activeBounds) {
       if (!pts || pts.length < 3) return true;
       const ab = activeBounds || [0.0, 0.0, 1280.0, 720.0];
       const [cx, cy] = globalPolyCentroid(pts);
-      const margin = 12.0;
-      if (cx < ab[0] + margin || cx > ab[2] - margin || cy < ab[1] + margin || cy > ab[3] - margin) {
-        return true;
-      }
+      const margin = 6.0;
+      return cx < ab[0] + margin || cx > ab[2] - margin || cy < ab[1] + margin || cy > ab[3] - margin;
+    }
+
+    function _isSlotEdgeUnknown(pts, activeBounds) {
+      if (_isSlotCentroidOut(pts, activeBounds)) return true;
+      const ab = activeBounds || [0.0, 0.0, 1280.0, 720.0];
       let edgeTouch = 0;
       for (let i = 0; i < pts.length; i++) {
         const px = pts[i][0], py = pts[i][1];
@@ -2777,7 +2780,11 @@
           edgeTouch += 1;
         }
       }
-      return edgeTouch >= 2;
+      if (edgeTouch >= 3) return true;
+      if (edgeTouch >= 2) {
+        return globalPolyArea(pts) < 4200.0;
+      }
+      return false;
     }
 
     function _isValidDisplayCar(v, matchedIdSet = null) {
@@ -3378,8 +3385,9 @@
           }
 
           // Occupancy debounce & hysteresis (5-8 consecutive frames + third state unknown near edges)
-          const edgeUnknownNow = _isSlotEdgeUnknown(bestT.polygon_xy, _motionState.activeBounds);
           const isOccNow = (ns.occupancy === 'occupied') || ((ns.candidate_vehicle_ids || []).length > 0);
+          const strongCarNow = Boolean(isOccNow && !_isSlotCentroidOut(bestT.polygon_xy, _motionState.activeBounds));
+          const edgeUnknownNow = strongCarNow ? false : _isSlotEdgeUnknown(bestT.polygon_xy, _motionState.activeBounds);
           bestT.rawAutoOcc = edgeUnknownNow ? 'unknown' : (isOccNow ? 'occupied' : 'free');
           if (edgeUnknownNow) {
             bestT.isEdgeUnknown = true;
@@ -3624,7 +3632,9 @@
         const mInfo = slotAssignedMatch.get(sIdx);
         const remappedMatches = mInfo ? [mInfo] : [];
         const remappedIds = mInfo ? [mInfo.vehicle_index] : [];
-        const isEdgeUnk = Boolean(st.isEdgeUnknown || _isSlotEdgeUnknown(sPoly, _motionState.activeBounds) || st.missed >= 2);
+        const strictlyOut = _isSlotCentroidOut(sPoly, _motionState.activeBounds);
+        const strongTrackedCar = Boolean(mInfo && (mInfo.center_inside || mInfo.car_overlap >= 0.42) && !strictlyOut);
+        const isEdgeUnk = Boolean(strictlyOut || (!strongTrackedCar && (st.isEdgeUnknown || _isSlotEdgeUnknown(sPoly, _motionState.activeBounds))));
         const finalOcc = isEdgeUnk
           ? 'unknown'
           : ((remappedIds.length > 0 || st.occupancy === 'occupied') ? (remappedIds.length > 0 ? 'occupied' : (st.hits >= 3 ? st.occupancy : 'free')) : 'free');
@@ -4752,7 +4762,9 @@
           .filter(m => m.candidate !== false && (m.candidate || m.center_inside || m.car_overlap >= 0.24))
           .map(m => m.vehicle_index);
         const isAmbig = Boolean(s.association_ambiguous || candIds.length > 1);
-        const isEdgeUnk = Boolean(s.is_edge_unknown || s.out_of_bounds || _isSlotEdgeUnknown(poly, _motionState.activeBounds) || s.occupancy === 'unknown');
+        const hasStrongCar = candIds.length === 1 && rawMatches.some(m => m.center_inside || m.car_overlap >= 0.42);
+        const strictlyOut = _isSlotCentroidOut(poly, _motionState.activeBounds);
+        const isEdgeUnk = Boolean(strictlyOut || (!hasStrongCar && (s.is_edge_unknown || s.out_of_bounds || _isSlotEdgeUnknown(poly, _motionState.activeBounds) || s.occupancy === 'unknown')));
         const srcRes = s.source_result || {};
 
         const overrideKey = `${appState.activeSourceType}_${appState.sampleIndex}_slot_${sIdx}`;
@@ -4800,11 +4812,13 @@
           }
         }
 
+        const manualConflict = Boolean(
+          (manualVal === 'occupied' && candIds.length === 0) ||
+          (manualVal === 'free' && candIds.length > 0)
+        );
         const consistencyConflict = Boolean(
-          isEdgeUnk ||
+          manualConflict ||
           isAmbig ||
-          (confirmedOccupancy === 'occupied' && candIds.length === 0) ||
-          (confirmedOccupancy === 'free' && candIds.length > 0) ||
           confirmedOccupancy === 'unknown'
         );
         const displayState = consistencyConflict
@@ -5683,6 +5697,20 @@
       }
 
       const cp = _cachedCanvasPaths;
+      let _slotFreeCnt = 0, _slotOccCnt = 0, _slotRevCnt = 0;
+      if (showSlots && pkt.health.slots.status === 'ok' && slotsList.length > 0) {
+        for (let idx = 0; idx < slotsList.length; idx++) {
+          const s = slotsList[idx];
+          const ds = String(s.display_state || '');
+          const isRev = ds === 'review' || ds === 'unknown' || Boolean(s.consistency_conflict) || Boolean(s.association_ambiguous) || s.occupancy === 'unknown';
+          const isOcc = !isRev && (ds === 'occupied' || s.occupancy === 'occupied' || (s.occupancy !== 'free' && (s.candidate_vehicle_ids || []).length > 0));
+          if (isRev) _slotRevCnt += 1;
+          else if (isOcc) _slotOccCnt += 1;
+          else _slotFreeCnt += 1;
+        }
+      }
+      const _badgeX = 12 * fit.dpr, _badgeY = 62 * fit.dpr, _badgeH = 28 * fit.dpr;
+      const _badgeW = (_slotRevCnt > 0 ? 336 : 242) * fit.dpr;
       if (showSlots && pkt.health.slots.status === 'ok' && slotsList.length > 0 && overlayConfAlpha > 0.01) {
         ctx.save();
         ctx.beginPath();
@@ -5739,6 +5767,7 @@
           const xs = [tp0[0], tp1[0], tp2[0], tp3[0]];
           const ys = [tp0[1], tp1[1], tp2[1], tp3[1]];
           const minY = Math.min(...ys);
+          const maxY = Math.max(...ys);
           const minX = Math.min(...xs);
           const maxX = Math.max(...xs);
           let topSumX = 0, topCnt = 0;
@@ -5756,7 +5785,16 @@
           const text = `#${slot.slot_index} ${icon}`;
           const pillH = Math.round((fontCss + 6) * fit.dpr);
           const pillW = Math.max(ctx.measureText(text).width + 10 * fit.dpr, 38 * fit.dpr);
-          const anchorY = Math.max(bMinY + pillH * 0.5 + 2 * fit.dpr, minY + pillH * 0.5 + 2 * fit.dpr);
+          let anchorY = Math.max(bMinY + pillH * 0.5 + 2 * fit.dpr, minY + pillH * 0.5 + 2 * fit.dpr);
+          const hudBlocked = (anchorX - pillW * 0.5) < (540 * fit.dpr) && (anchorY - pillH * 0.5) < (60 * fit.dpr);
+          const badgeBlocked = (anchorX - pillW * 0.5) < (_badgeX + _badgeW + 8 * fit.dpr) && (anchorY - pillH * 0.5) < (_badgeY + _badgeH + 6 * fit.dpr);
+          if (badgeBlocked) {
+            const pushedY = _badgeY + _badgeH + pillH * 0.5 + 6 * fit.dpr;
+            if (pushedY <= maxY - pillH * 0.5) anchorY = pushedY;
+          } else if (hudBlocked) {
+            const pushedY = 60 * fit.dpr + pillH * 0.5 + 2 * fit.dpr;
+            if (pushedY <= maxY - pillH * 0.5) anchorY = pushedY;
+          }
           pillLabels.push({
             x: anchorX,
             y: anchorY,
@@ -5837,28 +5875,32 @@
       }
 
       if (showSlots && pkt.health.slots.status === 'ok' && slotsList.length > 0) {
-        // Live "Free Slots: X" Bright Glass Badge (Positioned cleanly below Top-Left HUD Banner)
-        let freeCnt = 0, occCnt = 0;
-        for (let idx = 0; idx < slotsList.length; idx++) {
-          const s = slotsList[idx];
-          if (s.occupancy === 'free') freeCnt += 1;
-          else if (s.occupancy === 'occupied') occCnt += 1;
-        }
+        // Live "Free Slots: X" Bright Glass Badge (matches rendered slot colors 1-to-1)
         ctx.save();
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        const bx = 14 * fit.dpr, by = 68 * fit.dpr, bwBadge = 264 * fit.dpr, bhBadge = 34 * fit.dpr;
+        ctx.beginPath();
+        if (typeof ctx.roundRect === 'function') {
+          ctx.roundRect(_badgeX, _badgeY, _badgeW, _badgeH, 7 * fit.dpr);
+        } else {
+          ctx.rect(_badgeX, _badgeY, _badgeW, _badgeH);
+        }
         ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
-        ctx.fillRect(bx, by, bwBadge, bhBadge);
-        ctx.strokeStyle = freeCnt > 0 ? '#10b981' : '#ef4444';
-        ctx.lineWidth = 1.8 * fit.dpr;
-        ctx.strokeRect(bx, by, bwBadge, bhBadge);
-        ctx.font = `800 ${Math.round(14 * fit.dpr)}px "JetBrains Mono", monospace`;
+        ctx.fill();
+        ctx.strokeStyle = _slotRevCnt > 0 ? '#eab308' : (_slotFreeCnt > 0 ? '#10b981' : '#ef4444');
+        ctx.lineWidth = 1.6 * fit.dpr;
+        ctx.stroke();
+        const midY = _badgeY + _badgeH * 0.5;
+        ctx.font = `800 ${Math.round(13 * fit.dpr)}px "JetBrains Mono", monospace`;
         ctx.fillStyle = '#059669';
-        ctx.fillText(`Free Slots: ${freeCnt}`, bx + 12 * fit.dpr, by + 17 * fit.dpr);
+        ctx.fillText(`Free Slots: ${_slotFreeCnt}`, _badgeX + 10 * fit.dpr, midY);
         ctx.font = `700 ${Math.round(12 * fit.dpr)}px "JetBrains Mono", monospace`;
         ctx.fillStyle = '#e11d48';
-        ctx.fillText(`| Có xe: ${occCnt}`, bx + 152 * fit.dpr, by + 17 * fit.dpr);
+        ctx.fillText(`| Có xe: ${_slotOccCnt}`, _badgeX + 136 * fit.dpr, midY);
+        if (_slotRevCnt > 0) {
+          ctx.fillStyle = '#d97706';
+          ctx.fillText(`| Cần rà: ${_slotRevCnt}`, _badgeX + 232 * fit.dpr, midY);
+        }
         ctx.restore();
       }
 
