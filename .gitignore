@@ -41,3 +41,19 @@ Thumbs.db
 dist/
 build/
 *.egg-info/
+
+# Rectangular ONNX exports used by the web backend
+!2_MODELS/web/car_fpv_multialt_yolo26n.onnx
+!2_MODELS/web/parking_slot_yolo26n_best.onnx
+2_MODELS/exported_slot_model/
+
+# Keep the dataset schema for tests without committing flight imagery.
+!5_DATASETS/datasets/
+5_DATASETS/datasets/*
+!5_DATASETS/datasets/fpv_parking/
+5_DATASETS/datasets/fpv_parking/*
+!5_DATASETS/datasets/fpv_parking/parking_fpv_dataset.yaml
+.venv/
+
+# Local K230 credentials
+k230_local.py

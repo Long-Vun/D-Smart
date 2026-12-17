@@ -6,6 +6,8 @@ without physical Flight Controller hardware attached.
 """
 from __future__ import annotations
 
+from functools import wraps
+import secrets
 import math
 import os
 import re
@@ -224,11 +226,33 @@ def list_serial_ports() -> Dict[str, Any]:
     }
 
 
+def _exclusive(fn):
+    """Reject overlapping requests instead of queuing stale commands across links."""
+    @wraps(fn)
+    def run(self, *args, **kwargs):
+        if not self._operation.acquire(blocking=False):
+            raise RuntimeError("Đang xử lý lệnh MAVLink khác. Hãy kiểm tra lại trạng thái FC.")
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            self._operation.release()
+    return run
+
+
+def _copter_heartbeat(msg):
+    return (getattr(msg, "autopilot", None) == 3  # MAV_AUTOPILOT_ARDUPILOTMEGA
+            and getattr(msg, "type", None) in (2, 3, 4, 13, 14, 15, 29, 35)
+            and msg.get_srcComponent() == 1 and 0 < msg.get_srcSystem() < 255)
+
+
 class ArduPilotMavlinkService:
     """Thread-safe MAVLink controller and telemetry store for ArduPilot FCs."""
 
     def __init__(self) -> None:
         self._state_lock = threading.RLock()
+        self._operation = threading.RLock()
+        self._updates = threading.Condition(self._state_lock)
+        self._last_hb_mono = self._last_fix_mono = self._last_seq_mono = 0.0
         self._tx_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
@@ -349,6 +373,8 @@ class ArduPilotMavlinkService:
             "mission_home_item": make_home_item(0.0, 0.0, 0.0),
             "mission_status": "",
             "mission_verified": False,
+            "mission_id": "",
+            "link_id": "",
             "last_error": "",
         }
 
@@ -437,6 +463,7 @@ class ArduPilotMavlinkService:
             self._state["last_error"] = keep_error
             self._mock_target = None
             self._mock_mission_idx = 0
+            self._last_hb_mono = self._last_fix_mono = self._last_seq_mono = 0.0
             self._connected_mono_ts = 0.0
             self._last_gcs_hb_ts = 0.0
             self._last_global_pos_ts = 0.0
@@ -445,12 +472,14 @@ class ArduPilotMavlinkService:
             self._mission_uploading = False
             self._mission_downloading = False
 
+    @_exclusive
     def connect(
         self,
         port: str,
         baud: int = 57600,
         display_port: Optional[str] = None,
         heartbeat_timeout_sec: float = 6.0,
+        link_id: str = "",
     ) -> Dict[str, Any]:
         port_clean = str(port or "").strip()
         if not port_clean:
@@ -467,7 +496,8 @@ class ArduPilotMavlinkService:
         if baud_int <= 0:
             raise ValueError("Baudrate phải là số nguyên dương.")
 
-        # Clean up any active link before opening a new one
+        if self._state["connected"] and not self._state["is_mock"]:
+            raise RuntimeError("Đã có FC đang kết nối. Hãy ngắt liên kết cũ trước khi đổi thiết bị.")
         self.disconnect(silent=True)
 
         if port_clean.lower().startswith("mock"):
@@ -497,6 +527,13 @@ class ArduPilotMavlinkService:
                 ) from exc
             raise RuntimeError(f"Lỗi mở cổng MAVLink '{port_clean}': {msg}") from exc
 
+        if link_id and port_clean.startswith("tcp:127.0.0.1:"):
+            # A WebSocket bridge has no TCP reconnect target. Stop pymavlink's tight EOF loop.
+            def bridge_closed():
+                raise EOFError("Cầu MAVLink đã đóng.")
+            conn.handle_eof = bridge_closed
+            conn.handle_disconnect = bridge_closed
+
         # Wait for a non-GCS HEARTBEAT (6s local, up to 12s for wireless bridges)
         hb = None
         hb_wait = max(2.0, min(15.0, float(heartbeat_timeout_sec or 6.0)))
@@ -507,7 +544,7 @@ class ArduPilotMavlinkService:
                 msg = conn.recv_match(type="HEARTBEAT", blocking=True, timeout=min(1.0, remain))
                 if msg is None:
                     continue
-                if int(getattr(msg, "type", 0)) == 6:  # MAV_TYPE_GCS
+                if not _copter_heartbeat(msg):
                     continue
                 hb = msg
                 break
@@ -524,7 +561,7 @@ class ArduPilotMavlinkService:
             except Exception:  # noqa: BLE001
                 pass
             raise RuntimeError(
-                f"Không nhận được HEARTBEAT từ ArduPilot trên {port_clean} (baud {baud_int}). "
+                f"Không nhận được HEARTBEAT từ ArduCopter (component 1) trên {port_clean} (baud {baud_int}). "
                 "Kiểm tra lại baudrate (57600 cho SiK Telemetry, 115200 cho USB), dây TX/RX hoặc nguồn FC."
             )
 
@@ -535,6 +572,7 @@ class ArduPilotMavlinkService:
             self._apply_persistent_prefs_locked()
             self._state["connected"] = True
             self._state["is_mock"] = False
+            self._state["link_id"] = link_id or secrets.token_hex(12)
             self._state["port"] = shown_port
             self._state["baud"] = baud_int
             src_sys = int(getattr(hb, "get_srcSystem", lambda: 1)() or conn.target_system or 1)
@@ -715,12 +753,15 @@ class ArduPilotMavlinkService:
         self._state["flight_mode"] = mode_name
         self._state["mav_type"] = int(getattr(msg, "type", 0))
         self._state["system_status"] = int(getattr(msg, "system_status", 0))
+        self._last_hb_mono = time.monotonic()
         self._state["last_heartbeat_ts"] = time.time()
         self._state["link_alive"] = True
+        self._updates.notify_all()
 
         start_reason: Optional[str] = None
         complete_reason: Optional[str] = None
-        if armed_flag and mode_name == "AUTO" and prev_mode != "AUTO":
+        if armed_flag and mode_name == "AUTO" and (prev_mode != "AUTO" or not prev_armed):
+            self._state["mission_reached_count"] = 0
             self._state["mission_active"] = True
             self._lap_reported_for_mission = False
             start_reason = "ARDUPILOT_AUTO_START"
@@ -737,6 +778,10 @@ class ArduPilotMavlinkService:
                 self._state["mission_completed_count"] = int(self._state.get("mission_completed_count", 0)) + 1
                 self._state["last_mission_completed_ts"] = time.time()
                 self._state["last_mission_trigger"] = complete_reason
+        if not armed_flag or mode_name != "AUTO":
+            if prev_mode == "AUTO" and prev_armed:
+                self._invalidate_mission_locked()
+            self._state["mission_active"] = False
         return start_reason, complete_reason
 
     def _append_path_point_locked(self, lat: float, lon: float) -> None:
@@ -757,8 +802,18 @@ class ArduPilotMavlinkService:
         mtype = msg.get_type()
         if mtype == "BAD_DATA":
             return
+        if hasattr(msg, "get_srcSystem") and (
+            msg.get_srcSystem() != self._state["target_system"]
+            or msg.get_srcComponent() != self._state["target_component"]
+        ):
+            return
+        if mtype == "COMMAND_ACK" or mtype.startswith("MISSION_"):
+            if (getattr(msg, "target_system", 0) not in (0, 255)
+                    or getattr(msg, "target_component", 0) not in (0, 190)
+                    or getattr(msg, "mission_type", 0) != 0):
+                return
         if mtype == "HEARTBEAT":
-            if int(getattr(msg, "type", 0)) == 6:
+            if not _copter_heartbeat(msg):
                 return
             with self._state_lock:
                 start_reason, complete_reason = self._apply_heartbeat_msg(msg)
@@ -786,8 +841,7 @@ class ArduPilotMavlinkService:
             alt_rel = _safe_float(getattr(msg, "relative_alt", 0)) / 1000.0
             hdg_raw = int(getattr(msg, "hdg", 65535))
             has_pos = abs(lat) > 0.0001 or abs(lon) > 0.0001
-            if has_pos:
-                self._last_global_pos_ts = time.monotonic()
+            self._last_global_pos_ts = time.monotonic() if has_pos else 0.0
             with self._state_lock:
                 if has_pos:
                     self._state["lat"] = round(lat, 7)
@@ -846,6 +900,7 @@ class ArduPilotMavlinkService:
                     cur_fix = int(self._state.get("gps_fix_type", 0))
                     if not gps1_stale and fix_t <= cur_fix:
                         return
+                self._last_fix_mono = now_mono
                 self._state["gps_fix_type"] = fix_t
                 self._state["gps_fix_label"] = GPS_FIX_LABELS.get(fix_t, f"Fix {fix_t}")
                 self._state["satellites"] = sats if sats != 255 else 0
@@ -893,7 +948,7 @@ class ArduPilotMavlinkService:
             cmd_id = int(getattr(msg, "command", -1))
             res = int(getattr(msg, "result", -1))
             with self._pending_cmd_lock:
-                if self._pending_cmd_id == cmd_id:
+                if self._pending_cmd_id == cmd_id and res != 5:
                     self._pending_cmd_result = res
                     self._pending_cmd_event.set()
             return
@@ -958,6 +1013,8 @@ class ArduPilotMavlinkService:
                 if int(self._state.get("mission_current_seq", -1)) != seq:
                     changed = True
                 self._state["mission_current_seq"] = seq
+                self._last_seq_mono = time.monotonic()
+                self._updates.notify_all()
             if changed:
                 self._append_status(f"[FC] MISSION_CURRENT seq={seq}", severity=6)
             return
@@ -977,6 +1034,7 @@ class ArduPilotMavlinkService:
                 ):
                     self._lap_reported_for_mission = True
                     self._state["mission_active"] = False
+                    self._invalidate_mission_locked()
                     self._state["mission_completed_count"] = int(self._state.get("mission_completed_count", 0)) + 1
                     self._state["last_mission_completed_ts"] = time.time()
                     self._state["last_mission_trigger"] = "ARDUPILOT_MISSION_COMPLETE"
@@ -989,7 +1047,7 @@ class ArduPilotMavlinkService:
 
     def _handle_mission_request(self, seq: int, use_int: bool = True) -> None:
         with self._mission_lock:
-            if seq < 0 or seq >= len(self._pending_mission_items):
+            if not self._mission_uploading or self._observer_only or seq < 0 or seq >= len(self._pending_mission_items):
                 return
             item = dict(self._pending_mission_items[seq])
         conn = self._conn
@@ -1065,10 +1123,14 @@ class ArduPilotMavlinkService:
                 msg = conn.recv_match(blocking=True, timeout=0.25)
                 if msg is not None:
                     self._handle_mavlink_message(msg)
-                now = time.time()
                 with self._state_lock:
-                    last_hb = float(self._state.get("last_heartbeat_ts", 0.0))
-                    self._state["link_alive"] = bool(last_hb > 0 and (now - last_hb) <= 4.0)
+                    self._state["link_alive"] = time.monotonic() - self._last_hb_mono <= 4.0
+                    if not self._state["link_alive"]:
+                        self._invalidate_mission_locked()
+            except EOFError:
+                if self._conn is conn and not self._stop_event.is_set():
+                    self.disconnect(silent=True)
+                break
             except Exception as exc:  # noqa: BLE001
                 with self._state_lock:
                     self._state["last_error"] = str(exc)[:200]
@@ -1278,7 +1340,39 @@ class ArduPilotMavlinkService:
         with self._state_lock:
             if not self._state["connected"]:
                 raise RuntimeError("Chưa kết nối Flight Controller ArduPilot. Hãy chọn cổng COM hoặc Mock SITL trước.")
+            if not self._state["is_mock"] and (
+                self._conn is None or not self._state["link_alive"] or time.monotonic() - self._last_hb_mono > 4
+            ):
+                raise RuntimeError("Mất HEARTBEAT của FC. Kiểm tra UART, Wi-Fi và nguồn trước khi điều khiển.")
             return bool(self._state["is_mock"]), self._conn
+
+    def _invalidate_mission_locked(self):
+        self._state["mission_verified"] = False
+        self._state["mission_id"] = ""
+
+    def _navigation_ready(self):
+        now = time.monotonic()
+        return (self._state["gps_fix_type"] >= 3 and self._last_fix_mono > 0
+                and now - self._last_fix_mono < 3 and self._last_global_pos_ts > 0
+                and now - self._last_global_pos_ts < 3)
+
+    def _wait_fc(self, field, expected, since, timeout=3.0):
+        with self._updates:
+            def matches():
+                stamp = self._last_seq_mono if field == "mission_current_seq" else self._last_hb_mono
+                return stamp > since and self._state[field] == expected
+            if not self._updates.wait_for(matches, timeout=timeout):
+                raise RuntimeError(f"FC chưa xác nhận {field}={expected}. Kiểm tra telemetry trước khi thao tác tiếp.")
+            self._require_connected()
+
+    def _guided_ready(self):
+        self._require_connected()
+        if not self._state["armed"] or not self._navigation_ready():
+            raise RuntimeError("GUIDED cần FC đã ARM, GPS 3D và vị trí cập nhật.")
+        if self._state["flight_mode"] != "GUIDED":
+            self.set_mode("GUIDED")
+        if not self._state["armed"] or not self._navigation_ready() or self._state["flight_mode"] != "GUIDED":
+            raise RuntimeError("FC đã DISARM, đổi chế độ hoặc mất vị trí.")
 
     def _send_command_long_with_ack(
         self,
@@ -1292,25 +1386,26 @@ class ArduPilotMavlinkService:
         p7: float = 0.0,
         timeout_sec: float = 1.5,
     ) -> Optional[str]:
-        conn = self._conn
-        if conn is None:
-            raise RuntimeError("Mất kết nối MAVLink.")
+        _, conn = self._require_connected()
         with self._pending_cmd_lock:
             self._pending_cmd_id = int(command_id)
             self._pending_cmd_result = None
             self._pending_cmd_event.clear()
-
-        with self._tx_lock:
-            t_sys = int(self._state.get("target_system", 1))
-            t_comp = int(self._state.get("target_component", 1))
-            conn.mav.command_long_send(t_sys, t_comp, int(command_id), 0, p1, p2, p3, p4, p5, p6, p7)
-
-        if self._pending_cmd_event.wait(timeout=timeout_sec):
-            res_code = int(self._pending_cmd_result if self._pending_cmd_result is not None else -1)
+        try:
+            with self._tx_lock:
+                self._ensure_control_allowed(str(command_id))
+                conn.mav.command_long_send(self._state["target_system"], self._state["target_component"],
+                                           int(command_id), 0, p1, p2, p3, p4, p5, p6, p7)
+            if not self._pending_cmd_event.wait(timeout=timeout_sec):
+                raise RuntimeError("Chưa nhận COMMAND_ACK từ FC. Kiểm tra trạng thái thực trước khi thử lại.")
+            res_code = self._pending_cmd_result
             return MAV_RESULT_LABELS.get(res_code, f"RESULT_{res_code}")
-        return None
+        finally:
+            with self._pending_cmd_lock:
+                self._pending_cmd_id = None
 
-    def set_mode(self, mode: str) -> Dict[str, Any]:
+    @_exclusive
+    def set_mode(self, mode: str, confirm: bool = False, mission_id: str = "") -> Dict[str, Any]:
         self._ensure_control_allowed(f"SET_MODE {mode}")
         mode_u = str(mode or "").strip().upper()
         if mode_u not in SUPPORTED_MODES:
@@ -1341,36 +1436,38 @@ class ArduPilotMavlinkService:
 
         if mode_u == "AUTO":
             with self._state_lock:
-                fix_t = int(self._state.get("gps_fix_type", 0))
-                fix_lbl = str(self._state.get("gps_fix_label", "No GPS"))
-            if fix_t < 3:
-                raise RuntimeError(
-                    f"FC chưa có GPS 3D Fix (hiện tại: {fix_lbl}) — không thể chuyển sang chế độ bay AUTO."
-                )
+                if not self._navigation_ready():
+                    raise RuntimeError("AUTO cần GPS 3D và GLOBAL_POSITION_INT cập nhật trong 3 giây.")
+                if not self._state["mission_verified"] or not mission_id or mission_id != self._state["mission_id"]:
+                    raise RuntimeError("Mission chưa được nạp và kiểm chứng trong phiên kết nối này.")
+                if not self._state["armed"]:
+                    raise RuntimeError("FC chưa ARM. AUTO không tự ARM.")
+                if not confirm or self._state["flight_mode"] == "AUTO":
+                    raise RuntimeError("Cần xác nhận chuyển AUTO một lần cho nhiệm vụ đã kiểm chứng.")
+                if self._state["mission_current_seq"] != 1:
+                    raise RuntimeError("FC không ở đầu Mission. Kiểm tra lại nhiệm vụ trước khi chuyển AUTO.")
 
-        mapping = conn.mode_mapping() or {}
+        # Use the selected ArduCopter profile even on a multi-system MAVLink bus.
+        mapping = mavutil.mode_mapping_byname(self._state["mav_type"]) or {}
         if mode_u not in mapping:
             raise ValueError(f"FC không hỗ trợ chế độ '{mode_u}' (các mode khả dụng: {', '.join(sorted(mapping.keys()))}).")
         mode_id = int(mapping[mode_u])
+        sent = time.monotonic()
         ack = self._send_command_long_with_ack(
             mavutil.mavlink.MAV_CMD_DO_SET_MODE,
             float(mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED),
             float(mode_id),
             timeout_sec=3.0,
         )
-        if ack is None:
-            with self._tx_lock:
-                conn.set_mode(mode_id)
-        if mode_u == "AUTO":
-            with self._state_lock:
-                self._lap_reported_for_mission = False
-                self._state["mission_active"] = True
-                self._state["mission_reached_count"] = 0
-                self._state["mission_current_seq"] = 0
-            self._emit_lap_start("ARDUPILOT_AUTO_START")
-        self._append_status(f"Gửi lệnh chuyển chế độ -> {mode_u} ({ack or 'SENT'}).", severity=6)
-        return {"status": "ok", "mode": mode_u, "ack": ack or "SENT", "state": self.get_state()}
+        if ack != "ACCEPTED":
+            raise RuntimeError(f"FC từ chối chuyển {mode_u} ({ack}).")
+        self._wait_fc("flight_mode", mode_u, sent)
+        if mode_u == "AUTO" and not self._state["armed"]:
+            raise RuntimeError("FC đã DISARM trong lúc chuyển AUTO.")
+        self._append_status(f"FC xác nhận chế độ {mode_u}.", severity=6)
+        return {"status": "ok", "mode": mode_u, "ack": ack, "state": self.get_state()}
 
+    @_exclusive
     def arm_disarm(self, arm: bool, force: bool = False, confirm: bool = False) -> Dict[str, Any]:
         self._ensure_control_allowed("ARM" if arm else "DISARM")
         if arm and not confirm:
@@ -1388,7 +1485,12 @@ class ArduPilotMavlinkService:
             return {"status": "ok", "armed": bool(arm), "ack": "ACCEPTED", "state": self.get_state()}
 
         p1 = 1.0 if arm else 0.0
-        p2 = 21196.0 if force else 0.0
+        if force:
+            raise ValueError("Không cho phép bỏ qua kiểm tra an toàn của FC.")
+        if arm and self._state["flight_mode"] == "AUTO":
+            raise RuntimeError("Không ARM từ web khi FC đang ở AUTO.")
+        sent = time.monotonic()
+        p2 = 0.0
         cmd_ts = time.time() - 0.5
         ack = self._send_command_long_with_ack(
             mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
@@ -1396,23 +1498,16 @@ class ArduPilotMavlinkService:
             p2,
             timeout_sec=3.0,
         )
-        if ack in ("DENIED", "FAILED", "TEMPORARILY_REJECTED"):
-            if arm:
-                time.sleep(0.15)
-                reasons = self._recent_prearm_reasons(since_ts=cmd_ts, limit=3)
-                if reasons:
-                    reason_str = " | ".join(reasons)
-                    raise RuntimeError(
-                        f"FC từ chối lệnh ARM: {ack} — {reason_str} "
-                        "(Gợi ý: thử chuyển STABILIZE hoặc bật Force ARM khi đã tháo cánh để test bàn)."
-                    )
-            raise RuntimeError(
-                f"FC từ chối lệnh {'ARM' if arm else 'DISARM'}: {ack} "
-                "(Kiểm tra GPS/Pre-arm check trên FC, thử STABILIZE hoặc bật Force ARM khi đã tháo cánh)."
-            )
-        self._append_status(f"Lệnh {'ARM' if arm else 'DISARM'}: {ack or 'SENT'}.", severity=5 if arm else 6)
-        return {"status": "ok", "armed": bool(arm), "ack": ack or "SENT", "state": self.get_state()}
+        label = "ARM" if arm else "DISARM"
+        if ack != "ACCEPTED":
+            time.sleep(0.15)
+            reasons = self._recent_prearm_reasons(since_ts=cmd_ts, limit=3)
+            raise RuntimeError(f"FC từ chối {label} ({ack}). " + " | ".join(reasons))
+        self._wait_fc("armed", bool(arm), sent)
+        self._append_status(f"FC xác nhận {label}.", severity=5 if arm else 6)
+        return {"status": "ok", "armed": bool(arm), "ack": ack, "state": self.get_state()}
 
+    @_exclusive
     def takeoff(self, altitude_m: float = 10.0, confirm: bool = False) -> Dict[str, Any]:
         self._ensure_control_allowed("TAKEOFF")
         if not confirm:
@@ -1430,9 +1525,7 @@ class ArduPilotMavlinkService:
             self._append_status(f"[MOCK] Cất cánh GUIDED lên độ cao {alt:.1f}m.", severity=5)
             return {"status": "ok", "altitude_m": alt, "ack": "ACCEPTED", "state": self.get_state()}
 
-        if self._state.get("flight_mode") != "GUIDED":
-            self.set_mode("GUIDED")
-            time.sleep(0.15)
+        self._guided_ready()
         ack = self._send_command_long_with_ack(
             mavutil.mavlink.MAV_CMD_NAV_TAKEOFF,
             0.0,
@@ -1444,11 +1537,12 @@ class ArduPilotMavlinkService:
             float(alt),
             timeout_sec=3.0,
         )
-        if ack in ("DENIED", "FAILED", "TEMPORARILY_REJECTED"):
+        if ack != "ACCEPTED":
             raise RuntimeError(f"FC từ chối lệnh Takeoff: {ack}.")
         self._append_status(f"Lệnh Takeoff {alt:.1f}m: {ack or 'SENT'}.", severity=5)
         return {"status": "ok", "altitude_m": alt, "ack": ack or "SENT", "state": self.get_state()}
 
+    @_exclusive
     def goto(self, lat: float, lon: float, altitude_m: float = 15.0) -> Dict[str, Any]:
         self._ensure_control_allowed("GUIDED_GOTO")
         lat_f = _safe_float(lat, 999.0)
@@ -1469,9 +1563,7 @@ class ArduPilotMavlinkService:
             self._append_status(f"[MOCK] GUIDED Go-To ({lat_f:.6f}, {lon_f:.6f}) @ {alt_f:.1f}m.", severity=6)
             return {"status": "ok", "lat": lat_f, "lon": lon_f, "altitude_m": alt_f, "state": self.get_state()}
 
-        if self._state.get("flight_mode") != "GUIDED":
-            self.set_mode("GUIDED")
-            time.sleep(0.15)
+        self._guided_ready()
         with self._tx_lock:
             t_sys = int(self._state.get("target_system", 1))
             t_comp = int(self._state.get("target_component", 1))
@@ -1496,6 +1588,7 @@ class ArduPilotMavlinkService:
         self._append_status(f"Gửi GUIDED Go-To ({lat_f:.6f}, {lon_f:.6f}) @ {alt_f:.1f}m.", severity=6)
         return {"status": "ok", "lat": lat_f, "lon": lon_f, "altitude_m": alt_f, "state": self.get_state()}
 
+    @_exclusive
     def land_at(self, lat: float, lon: float) -> Dict[str, Any]:
         """Land at specific GPS coordinates (ported from UAV_GCS)."""
         self._ensure_control_allowed("LAND_AT")
@@ -1521,11 +1614,12 @@ class ArduPilotMavlinkService:
             float(lon_f),
             0.0,
         )
-        if ack in ("DENIED", "FAILED", "TEMPORARILY_REJECTED"):
+        if ack != "ACCEPTED":
             raise RuntimeError(f"FC từ chối lệnh hạ cánh LAND_AT: {ack}.")
         self._append_status(f"🛬 Đang hạ cánh tại ({lat_f:.6f}, {lon_f:.6f}) ({ack or 'SENT'}).", severity=5)
         return {"status": "ok", "lat": lat_f, "lon": lon_f, "ack": ack or "SENT", "state": self.get_state()}
 
+    @_exclusive
     def set_mission_current(self, sequence: int) -> Dict[str, Any]:
         """Set active mission sequence index on FC."""
         self._ensure_control_allowed(f"MISSION_SET_CURRENT {sequence}")
@@ -1541,11 +1635,12 @@ class ArduPilotMavlinkService:
         with self._tx_lock:
             t_sys = int(self._state.get("target_system", 1))
             t_comp = int(self._state.get("target_component", 1))
+            sent = time.monotonic()
             conn.mav.mission_set_current_send(t_sys, t_comp, seq_i)
-        with self._state_lock:
-            self._state["mission_current_seq"] = seq_i
+        self._wait_fc("mission_current_seq", seq_i, sent)
         return {"status": "ok", "seq": seq_i, "state": self.get_state()}
 
+    @_exclusive
     def download_mission(self, internal: bool = False) -> List[Dict[str, Any]]:
         """Download current mission items (seq 0 HOME + items) from FC or Mock."""
         is_mock, conn = self._require_connected()
@@ -1584,7 +1679,7 @@ class ArduPilotMavlinkService:
                     if expected_count is not None:
                         break
             if expected_count is None:
-                raise TimeoutError("Không đọc được MISSION_COUNT từ FC.")
+                raise RuntimeError("Không đọc được MISSION_COUNT từ FC.")
 
             for req_seq in range(int(expected_count)):
                 for _attempt in range(5):
@@ -1606,7 +1701,7 @@ class ArduPilotMavlinkService:
                             break
                 with self._mission_dl_lock:
                     if req_seq not in self._mission_dl_items:
-                        raise TimeoutError(
+                        raise RuntimeError(
                             f"Không đọc lại được mission item {req_seq} sau 5 lần thử."
                         )
 
@@ -1615,6 +1710,11 @@ class ArduPilotMavlinkService:
 
             with self._mission_dl_lock:
                 result = [dict(self._mission_dl_items[i]) for i in range(int(expected_count))]
+            if not internal:
+                with self._state_lock:
+                    self._invalidate_mission_locked()
+                    self._state["mission_waypoints"] = []
+                    self._state["mission_status"] = "Không có Mission trên FC."
             if not internal and result:
                 with self._state_lock:
                     self._state["mission_home_item"] = dict(result[0])
@@ -1627,6 +1727,7 @@ class ArduPilotMavlinkService:
             with self._mission_dl_lock:
                 self._mission_downloading = False
 
+    @_exclusive
     def upload_mission(
         self,
         waypoints: List[Dict[str, Any]],
@@ -1731,6 +1832,12 @@ class ArduPilotMavlinkService:
                 "state": self.get_state(),
             }
 
+        if self._state["armed"]:
+            raise RuntimeError("Chỉ nạp Mission khi FC đã DISARM.")
+        if has_explicit_qgc:
+            for wp in cleaned:
+                if not all(math.isfinite(float(wp[key])) for key in ("lat", "lon", "alt", "p1", "p2", "p3", "p4")):
+                    raise ValueError("Mission có giá trị không hợp lệ.")
         expected_qgc: List[Dict[str, Any]] = []
         if not has_explicit_qgc:
             with self._state_lock:
@@ -1779,7 +1886,7 @@ class ArduPilotMavlinkService:
                         "current": 1 if (not need_takeoff and idx == 0) else 0,
                         "autocontinue": 1,
                         "p1": 1.0,
-                        "p2": 2.0,
+                        "p2": 0.0,
                         "p3": 0.0,
                         "p4": 0.0,
                         "x": int(round(wp["lat"] * 1e7)),
@@ -1851,13 +1958,27 @@ class ArduPilotMavlinkService:
                     }
                 )
 
+        if verify_readback:
+            plan = expected_qgc[1:]
+            if (not plan or int(plan[0]["cmd"]) != MAV_CMD_NAV_TAKEOFF
+                    or not 1 <= float(plan[0]["alt"]) <= 120
+                    or plan[-1]["cmd"] not in (MAV_CMD_NAV_RETURN_TO_LAUNCH, MAV_CMD_NAV_LAND)):
+                raise ValueError("Mission AUTO cần TAKEOFF 1–120 m ở đầu và RTL hoặc LAND ở cuối.")
+            if not any(it["cmd"] in (MAV_CMD_NAV_WAYPOINT, MAV_CMD_NAV_SPLINE_WAYPOINT) for it in plan):
+                raise ValueError("Cần ít nhất một Waypoint sau TAKEOFF.")
+            for it in plan[1:-1]:
+                if it["cmd"] not in (MAV_CMD_NAV_WAYPOINT, MAV_CMD_NAV_SPLINE_WAYPOINT):
+                    raise ValueError("Giữa TAKEOFF và RTL/LAND chỉ hỗ trợ WAYPOINT hoặc SPLINE.")
+            for it in plan:
+                if it["cmd"] != MAV_CMD_NAV_RETURN_TO_LAUNCH and it["frame"] not in (3, 6):
+                    raise ValueError("Cần dùng độ cao tương đối so với Home cho nhiệm vụ AUTO.")
         with self._mission_lock:
             self._pending_mission_items = items
             self._mission_ack_result = None
             self._mission_ack_event.clear()
             self._mission_uploading = True
         with self._state_lock:
-            self._state["mission_verified"] = False
+            self._invalidate_mission_locked()
             self._state["mission_status"] = f"Đang nạp {len(items)} mục Mission lên FC..."
 
         try:
@@ -1875,6 +1996,7 @@ class ArduPilotMavlinkService:
         finally:
             with self._mission_lock:
                 self._mission_uploading = False
+                self._pending_mission_items = []
 
         verified = False
         if verify_readback:
@@ -1901,8 +2023,9 @@ class ArduPilotMavlinkService:
         )
         with self._state_lock:
             self._state["mission_home_item"] = dict(resolved_home)
-            self._state["mission_waypoints"] = cleaned
+            self._state["mission_waypoints"] = expected_qgc[1:]
             self._state["mission_verified"] = verified
+            self._state["mission_id"] = secrets.token_hex(12) if verified else ""
             self._state["mission_status"] = status_msg
         self._append_status(status_msg, severity=6)
         return {
@@ -1914,6 +2037,7 @@ class ArduPilotMavlinkService:
             "state": self.get_state(),
         }
 
+    @_exclusive
     def set_home(self, lat: float, lon: float, alt_m: Optional[float] = None) -> Dict[str, Any]:
         self._ensure_control_allowed("SET_HOME")
         if not (math.isfinite(lat) and math.isfinite(lon)):
@@ -1957,7 +2081,7 @@ class ArduPilotMavlinkService:
             float(lon_r),
             float(halt),
         )
-        if ack in ("DENIED", "FAILED", "UNSUPPORTED", "TEMPORARILY_REJECTED"):
+        if ack != "ACCEPTED":
             raise RuntimeError(f"FC từ chối đặt Home mới ({ack}).")
         with self._state_lock:
             self._state["home_lat"] = lat_r
@@ -1966,17 +2090,31 @@ class ArduPilotMavlinkService:
         self._append_status(f"Đã đặt Home tại {lat_r:.6f}, {lon_r:.6f} ({ack or 'SENT'}).", severity=6)
         return {"status": "ok", "home_lat": lat_r, "home_lon": lon_r, "ack": ack or "SENT", "state": self.get_state()}
 
+    @_exclusive
     def clear_mission(self) -> Dict[str, Any]:
         self._ensure_control_allowed("MISSION_CLEAR")
         is_mock, conn = self._require_connected()
-        if not is_mock and conn is not None and mavutil is not None:
-            with self._tx_lock:
-                conn.mav.mission_clear_all_send(
-                    int(self._state.get("target_system", 1)),
-                    int(self._state.get("target_component", 1)),
-                    mavutil.mavlink.MAV_MISSION_TYPE_MISSION,
-                )
+        if not is_mock:
+            if self._state["armed"]:
+                raise RuntimeError("Chỉ xóa Mission khi FC đã DISARM.")
+            with self._state_lock:
+                self._invalidate_mission_locked()
+            with self._mission_lock:
+                self._pending_mission_items = []
+                self._mission_ack_result = None
+                self._mission_ack_event.clear()
+                self._mission_uploading = True
+            try:
+                with self._tx_lock:
+                    conn.mav.mission_clear_all_send(self._state["target_system"], self._state["target_component"], 0)
+                if not self._mission_ack_event.wait(3.0) or self._mission_ack_result != 0:
+                    raise RuntimeError("FC chưa xác nhận xóa Mission.")
+            finally:
+                with self._mission_lock:
+                    self._mission_uploading = False
         with self._state_lock:
+            self._invalidate_mission_locked()
+            self._state["mission_status"] = ""
             self._state["mission_waypoints"] = []
             self._mock_mission_idx = 0
         self._append_status("Đã xóa toàn bộ Mission Waypoints.", severity=6)
@@ -1990,6 +2128,9 @@ class ArduPilotMavlinkService:
     def get_state(self) -> Dict[str, Any]:
         with self._state_lock:
             snap = dict(self._state)
+            snap["navigation_ready"] = snap["is_mock"] or self._navigation_ready()
+            if not snap["is_mock"]:
+                snap["link_alive"] = snap["link_alive"] and time.monotonic() - self._last_hb_mono <= 4
             snap["flight_path"] = [list(pt) for pt in self._state["flight_path"]]
             snap["mission_waypoints"] = [dict(wp) for wp in self._state["mission_waypoints"]]
             snap["mission_home_item"] = dict(self._state.get("mission_home_item") or make_home_item(0.0, 0.0, 0.0))

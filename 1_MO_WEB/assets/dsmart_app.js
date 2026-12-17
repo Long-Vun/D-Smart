@@ -306,24 +306,27 @@
       }
     }
 
-    function _pickBestDetPacketForMediaTime(curMediaTimeMs) {
-      if (!Number.isFinite(curMediaTimeMs) || _detHistoryRing.length === 0) {
-        return appState.dynamicVideoDetections;
+    // The result has already been warped to its arrival frame. Its transform
+    // belongs to that frame only, never to an older detection from the ring.
+    function _videoMediaMs(video) {
+      const clock = (video.currentTime || 0) * 1000;
+      const pts = video._rvfcMediaTimeMs;
+      return video._rvfcInstalled && !video.seeking && Number.isFinite(pts) &&
+        Math.abs(pts - clock) < 120 ? pts : clock;
+    }
+
+    function _videoFrameKey(video) {
+      return video._rvfcInstalled ? 'rvfc:' + video._rvfcSeq : 'v:' + video.currentTime.toFixed(3);
+    }
+
+    function _sampleUploadedFrame(video) {
+      if (!video || video.seeking || video.readyState < 2) return;
+      const key = _videoFrameKey(video);
+      if (_motionState.lastMotionFrameKey === key) return;
+      if (_captureLuma64x36(video, _motionState.curLuma)) {
+        _applyMotionLumaStep();
+        _motionState.lastMotionFrameKey = key;
       }
-      let bestEntry = null;
-      let bestDiff = Infinity;
-      for (let i = _detHistoryRing.length - 1; i >= 0; i--) {
-        const entry = _detHistoryRing[i];
-        const diff = Math.abs(entry.mediaTimeMs - curMediaTimeMs);
-        if (diff < bestDiff) {
-          bestDiff = diff;
-          bestEntry = entry;
-        }
-      }
-      if (bestEntry && bestDiff <= 650.0) {
-        return bestEntry.packetData;
-      }
-      return appState.dynamicVideoDetections;
     }
 
     function fitVideoToCanvas(sourceW, sourceH, canvas) {
@@ -1385,6 +1388,7 @@
         _webKpiHist.occ.length = 0;
         _webKpiHist.free.length = 0;
       }
+      _detHistoryRing.length = 0;
       _resetMotionState();
       resetDisplayInterpolation();
     }
@@ -1415,6 +1419,7 @@
         _aiBgWorker = null;
       }
       _lastBackendSyncFrameKey = '';
+      _lastBackendRttMs = 0;
       _lastBackendResultMs = 0;
       _lastBackendAppliedFrameId = -1;
       _lastBackInferLaunchPerf = 0;
@@ -3107,6 +3112,7 @@
       const camStepSim = opts && opts.camStepSim;
       const immediateConfirm = Boolean(opts && opts.immediateConfirm);
       const isSlowCloud = Boolean(opts && opts.isSlowCloud);
+      const syncVideo = appState.activeSourceType === 'uploaded_video' && immediateConfirm;
       const hasSimFlow = Boolean(camStepSim && (Math.abs(camStepSim.b) > 0.003 || Math.abs(camStepSim.a - 1.0) > 0.003 || Math.hypot(camStepSim.tx || 0, camStepSim.ty || 0) > 0.15));
       const stepDist = hasSimFlow ? Math.hypot(camStepSim.tx || 0, camStepSim.ty || 0) : Math.hypot(camStepDx, camStepDy);
       const stepRotRad = hasSimFlow ? Math.abs(Math.atan2(camStepSim.b || 0, camStepSim.a || 1)) : 0.0;
@@ -3197,7 +3203,7 @@
             bestT.vy = (bestT.vy || 0) * 0.25;
             bestT.confidence = +(bestT.confidence * 0.72 + nv.confidence * 0.28).toFixed(2);
           } else {
-            const a = dCent <= 20.0
+            const a = syncVideo && dCent > 4 ? 0.90 : dCent <= 20.0
               ? (0.40 + 0.34 * ((dCent - 2.2) / 17.8))
               : Math.min(0.92, 0.74 + (dCent - 20.0) * 0.015);
             const prevCx = bestT.center_xy[0];
@@ -3315,7 +3321,7 @@
             const frOld = globalPolyFrame(bestT.polygon_xy);
             const axisDot = (frNew && frOld) ? Math.abs(frNew.vx * frOld.vx + frNew.vy * frOld.vy) : 1.0;
             const shouldSnapSlot = (
-              axisDot < 0.975
+              (syncVideo && avgCornerDist > 10) || axisDot < 0.975
               || avgCornerDist > Math.max(42.0, 0.72 * bestShortSide)
               || (isSlowCloud && (fastMotionStep || avgCornerDist > 22.0))
             );
@@ -3357,8 +3363,8 @@
                 }
               } else {
                 const meanCorn = sumCorn * 0.25;
-                const aBase = isSlowCloud ? 0.55 : 0.40;
-                const aSpan = isSlowCloud ? 0.32 : 0.35;
+                const aBase = syncVideo ? 0.70 : isSlowCloud ? 0.55 : 0.40;
+                const aSpan = syncVideo ? 0.20 : isSlowCloud ? 0.32 : 0.35;
                 const aMax = isSlowCloud ? 0.95 : 0.92;
                 const a = meanCorn <= 20.0
                   ? (aBase + aSpan * ((meanCorn - 1.8) / 18.2))
@@ -3475,7 +3481,7 @@
       const abMinX = ab[0] + 6, abMinY = ab[1] + 6, abMaxX = ab[2] - 6, abMaxY = ab[3] - 6;
 
       _vehicleTracks = _vehicleTracks.filter(vt => {
-        const maxMiss = fastRotNow ? 0 : (isSlowCloud ? (fastMotionNow ? 0 : (vt.hits >= 2 ? 1 : 0)) : (vt.hits >= 4 ? (fastMotionNow ? 1 : 3) : (vt.hits >= 2 ? (fastMotionNow ? 1 : 2) : 0)));
+        const maxMiss = syncVideo ? (fastMotionNow ? 0 : 1) : fastRotNow ? 0 : (isSlowCloud ? (fastMotionNow ? 0 : (vt.hits >= 2 ? 1 : 0)) : (vt.hits >= 4 ? (fastMotionNow ? 1 : 3) : (vt.hits >= 2 ? (fastMotionNow ? 1 : 2) : 0)));
         const inView = vt.center_xy[0] >= abMinX && vt.center_xy[0] <= abMaxX && vt.center_xy[1] >= abMinY && vt.center_xy[1] <= abMaxY;
         return vt.missed <= maxMiss && inView;
       });
@@ -3565,7 +3571,7 @@
 
       // Keep confirmed slots across missed detections via optical flow while pruning unconfirmed noise rapidly
       _slotTracks = _slotTracks.filter(st => {
-        const maxMiss = fastRotNow ? 0 : (isSlowCloud ? (fastMotionNow ? 0 : (st.hits >= 2 ? 1 : 0)) : (st.hits >= 4 ? (fastMotionNow ? 1 : 3) : (st.hits >= 2 ? (fastMotionNow ? 1 : 2) : 0)));
+        const maxMiss = syncVideo ? (fastMotionNow ? 0 : 1) : fastRotNow ? 0 : (isSlowCloud ? (fastMotionNow ? 0 : (st.hits >= 2 ? 1 : 0)) : (st.hits >= 4 ? (fastMotionNow ? 1 : 3) : (st.hits >= 2 ? (fastMotionNow ? 1 : 2) : 0)));
         const inView = st.centroid[0] >= abMinX && st.centroid[0] <= abMaxX && st.centroid[1] >= abMinY && st.centroid[1] <= abMaxY;
         return st.missed <= maxMiss && inView;
       });
@@ -4015,15 +4021,14 @@
           _backendInferInFlight = false;
         }
         if (nowFast >= _backendCooldownUntil) {
-          const warmHoldMs = _lastBackendRttMs >= 450 ? 14000 : 8000;
+          const warmHoldMs = Math.max(600, Math.min(1250, _lastBackendRttMs * 2.5));
           const backendWarmNow = (_lastBackendResultMs > 0) && ((nowFast - _lastBackendResultMs) < warmHoldMs);
-          const headStartLimitMs = _lastBackendRttMs >= 450 ? 400 : 900;
+          const headStartLimitMs = 320;
           const inHeadStart = (_lastBackendResultMs === 0) && appState.isStreaming && appState.activeSourceType !== 'uploaded_image' && ((nowFast - _videoLoadedPerfMs) < headStartLimitMs);
           if (backendWarmNow) {
             if (_backendInferInFlight || (nowFast - _lastBackInferLaunchPerf) < minInferGapMs) {
               return;
             }
-            _backendAuthoritativeUntil = Math.max(_backendAuthoritativeUntil, nowFast + warmHoldMs);
             syncFrameWithBackendYoloModel(frameId, timestampMs, sourceEl);
             return;
           }
@@ -4258,6 +4263,14 @@
         }
         activeToken = appState.user.sessionToken;
       }
+      if (_backendInferInFlight) return;
+      const nativeUpload = appState.activeSourceType === 'uploaded_video' && directSourceEl?.tagName === 'VIDEO';
+      if (nativeUpload) {
+        if (directSourceEl.seeking || directSourceEl.readyState < 2) return;
+        timestampMs = _videoMediaMs(directSourceEl);
+        frameId = directSourceEl._rvfcInstalled ? directSourceEl._rvfcSeq : Math.round(timestampMs);
+        _sampleUploadedFrame(directSourceEl);
+      }
       const syncKey = `${appState.activeSourceType}|${appState.streamId}|${frameId}`;
       if (syncKey === _lastBackendSyncFrameKey && appState.activeSourceType !== 'uploaded_image') return;
       if (directSourceEl && directSourceEl.tagName === 'VIDEO' && (directSourceEl.readyState < 2 || !directSourceEl.videoWidth || !directSourceEl.videoHeight)) {
@@ -4277,7 +4290,7 @@
       const inferAc = new AbortController();
       _backendInferAbort = inferAc;
       let reqTimedOut = false;
-      const reqTimeoutMs = (_lastBackendResultMs > 0 || _backendEverSucceeded)
+      const reqTimeoutMs = nativeUpload && !appState.userPausedVideo ? 2500 : (_lastBackendResultMs > 0 || _backendEverSucceeded)
         ? (_lastBackendRttMs >= 450 ? 9000 : 5500)
         : 17000;
       const reqTimeoutId = setTimeout(() => { reqTimedOut = true; try { inferAc.abort(); } catch (_) { } }, reqTimeoutMs);
@@ -4285,9 +4298,7 @@
       const reqCapCumDy = _motionState.cumDy1280 || 0.0;
       const reqCapCumSeq = _motionState.cumSeq || 0;
       const reqCapSim = { ...(_motionState.cumSim || _identitySim()) };
-      const reqCapMediaTimeMs = (directSourceEl && directSourceEl.tagName === 'VIDEO')
-        ? (Number.isFinite(directSourceEl._rvfcMediaTimeMs) ? directSourceEl._rvfcMediaTimeMs : ((directSourceEl.currentTime || 0) * 1000.0))
-        : timestampMs;
+      const reqCapMediaTimeMs = timestampMs;
       try {
         let uploadCanvas = directSourceEl ? null : offscreenEl;
         let jpgBlobPromise = null;
@@ -4298,31 +4309,11 @@
               _backendUploadCtx = _backendUploadOc.getContext('2d', { willReadFrequently: false });
             }
             if (_backendUploadCtx) {
-              if (directSourceEl.tagName === 'VIDEO' && typeof createImageBitmap === 'function') {
-                const uploadBmp = await createImageBitmap(directSourceEl, { resizeWidth: 640, resizeHeight: 360, resizeQuality: 'low' }).catch(() => null);
-                if (reqSeq !== _backendSyncSeq || inferAc.signal.aborted) {
-                  if (uploadBmp && typeof uploadBmp.close === 'function') {
-                    try { uploadBmp.close(); } catch (_) { }
-                  }
-                  return;
-                }
-                if (uploadBmp) {
-                  _backendUploadCtx.clearRect(0, 0, 640, 360);
-                  _backendUploadCtx.drawImage(uploadBmp, 0, 0, 640, 360);
-                  try { uploadBmp.close(); } catch (_) { }
-                  uploadCanvas = _backendUploadOc;
-                }
-              }
-              if (!uploadCanvas) {
-                if (directSourceEl.tagName === 'VIDEO' && directSourceEl.readyState < 2) {
-                  return;
-                }
-                _backendUploadCtx.clearRect(0, 0, 640, 360);
-                _backendUploadCtx.drawImage(directSourceEl, 0, 0, 640, 360);
-                uploadCanvas = _backendUploadOc;
-              }
+              // Freeze video pixels before the first await, at the timestamp above.
+              _backendUploadCtx.drawImage(directSourceEl, 0, 0, 640, 360);
+              uploadCanvas = _backendUploadOc;
               if (uploadCanvas && _preferRawInferEndpoint && typeof _backendUploadOc.convertToBlob === 'function') {
-                const qRaw = _lastBackendRttMs >= 350 ? 0.46 : 0.56;
+                const qRaw = _lastBackendRttMs >= 350 ? 0.70 : 0.82;
                 jpgBlobPromise = _backendUploadOc.convertToBlob({ type: 'image/jpeg', quality: qRaw }).catch(() => null);
               }
             }
@@ -4362,7 +4353,7 @@
 
         async function _postInferWithToken(tokVal) {
           if (_preferRawInferEndpoint) {
-            const qRawFallback = _lastBackendRttMs >= 350 ? 0.46 : 0.56;
+            const qRawFallback = _lastBackendRttMs >= 350 ? 0.70 : 0.82;
             const jpgBlob = jpgBlobPromise ? await jpgBlobPromise : await _canvasToJpegBlob(uploadCanvas, qRawFallback);
             if (reqSeq !== _backendSyncSeq || inferAc.signal.aborted) return null;
             if (jpgBlob) {
@@ -4391,8 +4382,7 @@
               _inferSyncCanvas.height = 360;
             }
             const fctx = _inferSyncCanvas.getContext('2d', { willReadFrequently: false });
-            if (directSourceEl) fctx.drawImage(directSourceEl, 0, 0, 640, 360);
-            else if (uploadCanvas) fctx.drawImage(uploadCanvas, 0, 0, 640, 360);
+            if (uploadCanvas) fctx.drawImage(uploadCanvas, 0, 0, 640, 360);
             dataUrlSrc = _inferSyncCanvas;
           }
           if (reqSeq !== _backendSyncSeq || inferAc.signal.aborted) return null;
@@ -4431,6 +4421,13 @@
           if (reqSeq !== _backendSyncSeq || reqStreamId !== appState.streamId || reqSourceType !== appState.activeSourceType) {
             return;
           }
+          if (!appState.aiControl.masterEnabled) return;
+          if (nativeUpload) {
+            const age = _videoMediaMs(directSourceEl) - reqCapMediaTimeMs;
+            if (directSourceEl.seeking || age < -65 || age > 850) return;
+            _sampleUploadedFrame(directSourceEl);
+            if (reqSeq !== _backendSyncSeq) return;
+          }
           if (reqSourceType !== 'uploaded_image' && _lastBackendAppliedFrameId >= 0 && frameId < _lastBackendAppliedFrameId) {
             // Video looped or seeked backwards -> reset temporal state cleanly without dropping fresh detections
             resetTemporalTracking(false);
@@ -4445,6 +4442,7 @@
               : _identitySim();
             if (hasReqCap) {
               const rt = _refineSim64x36(_reqCapLumaBuf, _motionState.curLuma, candSim, { allowCoarseRot: true });
+              if (nativeUpload && (rt.isSceneCut || rt.bestMad > 32)) return;
               const madCand = (reqCapCumSeq === (_motionState.cumSeq || 0))
                 ? _evalSimMad64x36(_reqCapLumaBuf, _motionState.curLuma, candSim, 1)
                 : 999.0;
@@ -4502,7 +4500,7 @@
             if (sendResetCache) {
               _backendResetCacheNext = false;
             }
-            if (appState.dynamicVideoDetections && !appState.dynamicVideoDetections.model_engine) {
+            if (appState.dynamicVideoDetections && !appState.dynamicVideoDetections.model_engine && _temporalUpdateCount > 0) {
               resetTemporalTracking(true);
             }
             const rttNow = Math.max(1, performance.now() - inferStartPerf);
@@ -4511,7 +4509,8 @@
             _backendTimeoutStreak = 0;
             _backendCooldownUntil = 0;
             _lastBackendResultMs = performance.now();
-            const authHoldMs = _lastBackendRttMs >= 450 ? 14000 : 8000;
+            if (reqSourceType === 'uploaded_video') appState.telemetry.processedFrames += 1;
+            const authHoldMs = Math.max(600, Math.min(1250, _lastBackendRttMs * 2.5));
             _backendAuthoritativeUntil = _lastBackendResultMs + authHoldMs;
             _lastBackendAppliedFrameId = frameId;
             if (data.scene_guard && typeof data.scene_guard.is_parking_lot === 'boolean') {
@@ -4619,7 +4618,9 @@
               _motionState.liveDx1280 = 0.0;
               _motionState.liveDy1280 = 0.0;
             }
+            const alignedMs = nativeUpload ? _videoMediaMs(directSourceEl) : reqCapMediaTimeMs;
             const nextDynDet = {
+              aligned_time_ms: alignedMs,
               frame_id: frameId,
               timestamp_ms: Number(timestampMs.toFixed(1)),
               media_time_ms: Number(reqCapMediaTimeMs.toFixed(1)),
@@ -4630,7 +4631,7 @@
               model_engine: data.model_engine || 'pytorch_dual_yolo26n_v3'
             };
             appState.dynamicVideoDetections = nextDynDet;
-            _pushDetHistoryEntry(reqCapMediaTimeMs, nextDynDet);
+            _pushDetHistoryEntry(alignedMs, nextDynDet);
             ingestPatrolLapFrame(smoothedSrv.vehicles, smoothedSrv.slots, {
               camStepDx: detStepDx,
               camStepDy: detStepDy,
@@ -4681,7 +4682,8 @@
           appState.isStreaming &&
           !appState.userPausedVideo &&
           appState.activeSourceType === 'uploaded_video' &&
-          _lastBackendRttMs >= 200 &&
+          !appState.apvVirtualPlayer?.active &&
+          _lastBackendResultMs >= inferStartPerf &&
           performance.now() >= _backendCooldownUntil
         ) {
           const chainSeq = _backendSyncSeq;
@@ -5046,18 +5048,10 @@
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-      let detOverride = null;
       const isApvNow = Boolean(appState.apvVirtualPlayer && appState.apvVirtualPlayer.active);
-      if (appState.activeSourceType === 'uploaded_video' && !isApvNow && upVidEl) {
-        const curMtMs = Number.isFinite(upVidEl._rvfcMediaTimeMs)
-          ? upVidEl._rvfcMediaTimeMs
-          : ((upVidEl.currentTime || 0) * 1000.0);
-        const alignedDet = _pickBestDetPacketForMediaTime(curMtMs);
-        if (alignedDet && alignedDet !== appState.dynamicVideoDetections) {
-          detOverride = alignedDet;
-        }
-      }
-      let pkt = detOverride ? buildActiveReviewPacket(detOverride) : buildActiveReviewPacket();
+      const nativeUpload = appState.activeSourceType === 'uploaded_video' && !isApvNow && upVidEl;
+      if (nativeUpload && appState.aiControl.masterEnabled) _sampleUploadedFrame(upVidEl);
+      let pkt = buildActiveReviewPacket();
       const canonW = pkt.width || 1280;
       const canonH = pkt.height || 720;
       const canonToFitX = 1280.0 / canonW;
@@ -5385,15 +5379,9 @@
             _motionState.lastMotionFrameKey = apvKey;
             motionSampleSrc = apvA.currentBitmap;
           }
-        } else if (upVidEl) {
-          const vidKey = upVidEl._rvfcInstalled ? `rvfc:${upVidEl._rvfcSeq || 0}` : `v:${(upVidEl.currentTime || 0).toFixed(2)}`;
-          if (!hasAnyVideoTrack || vidKey === _motionState.lastMotionFrameKey || (nowMotionPerf - (_motionState.lastMotionCapturePerf || 0) < 14)) {
-            shouldRunMotionNow = false;
-          } else {
-            _motionState.lastMotionFrameKey = vidKey;
-            _motionState.lastMotionCapturePerf = nowMotionPerf;
-            if (camTransform === 'none' && upVidEl.readyState >= 2) motionSampleSrc = upVidEl;
-          }
+        } else {
+          // Native video was sampled before reading the packet.
+          shouldRunMotionNow = false;
         }
       } else if (shouldRunMotionNow && appState.activeSourceType === 'k230_stream_and_telemetry') {
         const hasAnyK230Det = Boolean(
@@ -5431,7 +5419,7 @@
           _scheduleAsyncVideoMotionSample(motionSampleSrc);
         } else if (_captureLuma64x36(motionSampleSrc, _motionState.curLuma)) {
           if (_applyMotionLumaStep()) {
-            pkt = detOverride ? buildActiveReviewPacket(detOverride) : buildActiveReviewPacket();
+            pkt = buildActiveReviewPacket();
           }
         }
       } else if (!isMotionTrackableMedia) {
@@ -5459,13 +5447,13 @@
       const dtMs = _dispInterpolation.lastFramePerf ? Math.min(60, Math.max(4, nowPerf - _dispInterpolation.lastFramePerf)) : 16.6;
       _dispInterpolation.lastFramePerf = nowPerf;
       const isLivePlaying = Boolean(appState.isStreaming && !appState.userPausedVideo);
-      const lerpBase = isLivePlaying ? (1.0 - Math.exp(-28.0 * (dtMs / 1000.0))) : 1.0;
+      const lerpBase = isLivePlaying && !nativeUpload ? (1.0 - Math.exp(-28.0 * (dtMs / 1000.0))) : 1.0;
       const targetSim = _motionState.liveSim || _identitySim();
       let dispSim = _motionState.dispLiveSim || (_motionState.dispLiveSim = { ...targetSim });
       const targetH = _motionState.liveH || _simToH(targetSim);
       let dispH = _motionState.dispLiveH || (_motionState.dispLiveH = targetH.slice());
       let anySimMoved = false;
-      if (isLivePlaying) {
+      if (isLivePlaying && !nativeUpload) {
         const dTx = targetSim.tx - dispSim.tx;
         const dTy = targetSim.ty - dispSim.ty;
         const dA = targetSim.a - dispSim.a;
@@ -5504,14 +5492,11 @@
         if (lastMad > 30.0 || hConf < 0.18) overlayConfAlpha = 0.0;
         else if (lastMad > 20.0 || hConf < 0.45) overlayConfAlpha = Math.max(0.25, Math.min(0.85, hConf));
         if (appState.activeSourceType === 'uploaded_video' && !isApvNow && upVidEl) {
-          const curVidMtMs = Number.isFinite(upVidEl._rvfcMediaTimeMs) ? upVidEl._rvfcMediaTimeMs : ((upVidEl.currentTime || 0) * 1000.0);
-          const detTsRefMs = Number((pkt.raw_detections && pkt.raw_detections.media_time_ms != null) ? pkt.raw_detections.media_time_ms : pkt.timestamp_ms) || 0;
-          const detAgeMs = (detTsRefMs > curVidMtMs + 500.0) ? 9999.0 : Math.max(0.0, curVidMtMs - detTsRefMs);
-          if (detAgeMs > 2600.0 && hConf < 0.72) {
-            overlayConfAlpha = 0.0;
-          } else if (detAgeMs > 1800.0 && hConf < 0.85) {
-            overlayConfAlpha = Math.min(overlayConfAlpha, Math.max(0.0, 1.0 - (detAgeMs - 1800.0) / 900.0));
-          }
+          const curVidMtMs = _videoMediaMs(upVidEl);
+          const det = appState.dynamicVideoDetections;
+          const detAgeMs = curVidMtMs - (det?.aligned_time_ms ?? det?.timestamp_ms ?? 0);
+          if (detAgeMs < -65 || detAgeMs > 850) overlayConfAlpha = 0;
+          else if (detAgeMs > 500) overlayConfAlpha *= (850 - detAgeMs) / 350;
         }
       }
       const _xformCanvasPt = (px1280, py720) => {
@@ -6077,7 +6062,13 @@
       const camTag = appState.uavState.connected
         ? (appState.uavState.mode === 'usb_webrtc' ? 'USB/UVC CAM' : 'EXT IP/RTSP CAM')
         : (appState.activeSourceType === 'uploaded_video' ? 'LOCAL VIDEO' : (appState.activeSourceType === 'uploaded_image' ? 'LOCAL IMAGE' : 'STANDBY'));
-      const fpsHudText = `⚡ ${fpsVal} / ${tgtFps} FPS • ${latVal} ms • ${camTag}`;
+      const sampleSpan = nowPerf - (_detHistoryRing[0]?.perfMs ?? nowPerf);
+      const aiRate = _detHistoryRing.length >= 3 && sampleSpan > 0
+        ? `${(1000 * (_detHistoryRing.length - 1) / sampleSpan).toFixed(1)} FPS • ` : '';
+      const fpsHudText = nativeUpload && appState.aiControl.masterEnabled
+        ? (nowPerf < _backendAuthoritativeUntil ? `AI ${aiRate}${Math.round(_lastBackendRttMs)} ms (RTT)` :
+          (appState.dynamicVideoDetections?.slots?.length ? 'Video • AI cục bộ' : 'Video • Đang nhận diện…'))
+        : `⚡ ${fpsVal} / ${tgtFps} FPS • ${latVal} ms • ${camTag}`;
       ctx.font = '700 12px "JetBrains Mono", monospace';
       const pillW = fpsHudText.length * 7.4 + 20;
       const pillX = fit.cw - pillW - 14;
@@ -6825,7 +6816,7 @@
           upVid.onloadedmetadata = null;
           upVid.onloadeddata = null;
           upVid.oncanplay = null;
-          upVid.onseeked = null;
+          upVid.onseeking = upVid.onseeked = null;
           upVid.onerror = null;
           upVid.onstalled = null;
           upVid.onwaiting = null;
@@ -7039,7 +7030,8 @@
             }
           }
         }
-        const tsMs = curSec * 1000.0;
+        const tsMs = isApvVirtual ? curSec * 1000.0 : _videoMediaMs(upVid);
+        if (!isApvVirtual && upVid._rvfcInstalled) fid = upVid._rvfcSeq;
 
         // Throttle range input & time string updates to 10Hz to avoid layout recalculation at 60Hz
         if (nowPerf - lastScrubberPerf >= 95) {
@@ -7057,29 +7049,19 @@
         // Native <video> uses Chrome's DWM hardware compositor directly; overlay canvas only repaints on overlay/motion/first-frame changes!
         const tRender0 = performance.now();
         const domIntervalMs = appState.telemetry.turboFpsBoost ? 700 : 600;
-        const needAiNow = Math.abs(curSec - lastAnalyzedVideoSec) >= (appState.isHeavyVideoMode ? 0.038 : 0.028) || lastAnalyzedVideoSec < 0;
+        const needAiNow = !isApvVirtual && upVid._rvfcInstalled
+          ? !upVid.seeking && Math.abs(tsMs - lastAnalyzedVideoSec * 1000) > 0.1
+          : Math.abs(curSec - lastAnalyzedVideoSec) >= (appState.isHeavyVideoMode ? 0.038 : 0.028) || lastAnalyzedVideoSec < 0;
         const mediaKey = isApvVirtual
           ? ('apv:' + fid)
-          : (upVid._rvfcInstalled ? ('rvfc:' + (upVid._rvfcSeq || 0)) : ('v:' + curSec.toFixed(2)));
+          : _videoFrameKey(upVid);
         const hoverKey = `${appState.hoveredSlotIndex}|${appState.lockedSlotIndex}|${appState.hoveredVehicleIndex}`;
         const camTf = (appState.extCamConfig && appState.extCamConfig.transform) || 'none';
         const isNativeHwVideo = Boolean(!isApvVirtual && camTf === 'none' && !upVid._forceCanvasDraw && upVid.readyState >= 2);
         const hasNewVideoFrame = (mediaKey !== lastDrawnMediaKey);
-        const needCanvasDraw = isNativeHwVideo
-          ? (
-            !lastDrawnMediaKey ||
-            _motionState.dirty ||
-            _detRenderVersion !== lastDrawnDetVer ||
-            hoverKey !== lastDrawnHoverKey ||
-            (_lastRenderHadDispMotion && (nowPerf - lastInterpDrawPerf) >= 15.0)
-          )
-          : (
-            hasNewVideoFrame ||
-            _motionState.dirty ||
-            _detRenderVersion !== lastDrawnDetVer ||
-            hoverKey !== lastDrawnHoverKey ||
-            (_lastRenderHadDispMotion && (nowPerf - lastInterpDrawPerf) >= 15.0)
-          );
+        const needCanvasDraw = hasNewVideoFrame || _motionState.dirty ||
+          _detRenderVersion !== lastDrawnDetVer || hoverKey !== lastDrawnHoverKey ||
+          (!isNativeHwVideo && _lastRenderHadDispMotion && nowPerf - lastInterpDrawPerf >= 15);
         if (needCanvasDraw) {
           _motionState.dirty = false;
           renderCurrentFrameToCanvas();
@@ -7087,19 +7069,10 @@
           lastDrawnDetVer = _detRenderVersion;
           lastDrawnHoverKey = hoverKey;
           if (!hasNewVideoFrame) lastInterpDrawPerf = nowPerf;
-        } else if (isNativeHwVideo && hasNewVideoFrame) {
-          lastDrawnMediaKey = mediaKey;
-        }
-        if (isNativeHwVideo && hasNewVideoFrame) {
-          const hasTrack = Boolean(_slotTracks.length > 0 || _vehicleTracks.length > 0 || _backendInferInFlight);
-          if (hasTrack && (nowPerf - (_motionState.lastMotionCapturePerf || 0) >= 18)) {
-            _motionState.lastMotionCapturePerf = nowPerf;
-            _scheduleAsyncVideoMotionSample(upVid);
-          }
         }
         appState.telemetry.renderExecMs = +(performance.now() - tRender0).toFixed(2);
 
-        if (!needAiNow && !domRefreshScheduled && (nowPerf - appState.telemetry.lastDomRefreshMs >= domIntervalMs)) {
+        if (!domRefreshScheduled && (nowPerf - appState.telemetry.lastDomRefreshMs >= domIntervalMs)) {
           appState.telemetry.lastDomRefreshMs = nowPerf;
           domRefreshScheduled = true;
           setTimeout(() => {
@@ -7114,16 +7087,14 @@
           const videoFrameReadyForAi = Boolean(isApvVirtual || (upVid.readyState >= 2 && upVid.videoWidth > 0 && (!upVid._rvfcInstalled || (upVid._rvfcSeq || 0) > 0 || (upVid.currentTime || 0) > 0.005)));
           if (videoFrameReadyForAi) {
             const tAi0 = performance.now();
-            lastAnalyzedVideoSec = curSec;
+            lastAnalyzedVideoSec = tsMs / 1000;
             initAiBackgroundWorker();
             analyzeMediaSourceFrame(activeMediaSource, fid, tsMs, true);
             appState.telemetry.aiExecMs = +(performance.now() - tAi0).toFixed(2);
-            if (isAiCurrentlyActive()) {
-              appState.telemetry.processedFrames += 1;
-            }
           }
         }
-        appState.telemetry.latencyMs = +(appState.telemetry.aiExecMs + appState.telemetry.renderExecMs).toFixed(2);
+        appState.telemetry.latencyMs = _lastBackendResultMs
+          ? _lastBackendRttMs : appState.telemetry.aiExecMs + appState.telemetry.renderExecMs;
         updateFastFpsHudDOM(appState.dynamicVideoDetections);
         appState.videoRafId = requestAnimationFrame(tick);
       }
@@ -9210,6 +9181,8 @@
       }
       upVid._rvfcInstalled = false;
       upVid._rvfcSeq = 0;
+      upVid._rvfcMediaTimeMs = null;
+      upVid._frameDuration = 1 / 30;
       if (typeof upVid.requestVideoFrameCallback === 'function') {
         upVid._rvfcInstalled = true;
         upVid._rvfcMediaTimeMs = 0;
@@ -9221,6 +9194,10 @@
           }
           upVid._rvfcSeq = (upVid._rvfcSeq || 0) + 1;
           if (metadata && Number.isFinite(metadata.mediaTime)) {
+            const interval = metadata.mediaTime - upVid._rvfcMediaTimeMs / 1000;
+            if (Number.isFinite(upVid._rvfcMediaTimeMs) && interval >= 0.008 && interval < 0.12) {
+              upVid._frameDuration = interval;
+            }
             upVid._rvfcMediaTimeMs = metadata.mediaTime * 1000.0;
           } else {
             upVid._rvfcMediaTimeMs = (upVid.currentTime || 0) * 1000.0;
@@ -9234,7 +9211,7 @@
       upVid.onloadedmetadata = null;
       upVid.onloadeddata = null;
       upVid.oncanplay = null;
-      upVid.onseeked = null;
+      upVid.onseeking = upVid.onseeked = null;
       upVid.onerror = null;
       upVid.onstalled = null;
       upVid.onwaiting = null;
@@ -9245,7 +9222,7 @@
       upVid.pause();
 
       const isApv = file.name.toLowerCase().endsWith('.apv');
-      const memTag = isHeavyVideo ? ' • CHẾ ĐỘ STREAMING TIẾT KIỆM RAM' : ' • 60FPS AI';
+      const memTag = isHeavyVideo ? ' • CHẾ ĐỘ STREAMING TIẾT KIỆM RAM' : '';
       document.getElementById('activeMediaModeBadge').textContent = isApv
         ? `CHẾ ĐỘ: VIDEO APV (${fileSizeMb.toFixed(1)} MB${memTag})`
         : `CHẾ ĐỘ: VIDEO TẢI LÊN (${fileSizeMb.toFixed(1)} MB${memTag})`;
@@ -9337,7 +9314,7 @@
           });
         });
         showToast(
-          `Đã nạp mượt video "${file.name}" (${vw}×${vh} • ${fileSizeMb.toFixed(1)} MB)${appState.isHeavyVideoMode ? ' ở chế độ Streaming Chống Tràn RAM!' : ' ở chế độ 60 FPS!'}`,
+          `Đã mở "${file.name}" (${vw}×${vh} • ${fileSizeMb.toFixed(1)} MB)`,
           'success'
         );
       }
@@ -9346,7 +9323,13 @@
       upVid.onloadeddata = onVideoReadyToPlay;
       upVid.oncanplay = onVideoReadyToPlay;
 
+      upVid.onseeking = () => {
+        if (appState.streamGeneration !== uploadGen) return;
+        upVid._rvfcMediaTimeMs = null;
+        clearAllOverlayAndTrackingState({ resetTrackIds: false, clearCanvas: true });
+      };
       upVid.onseeked = () => {
+        if (appState.streamGeneration !== uploadGen) return;
         const nowSeekPerf = performance.now();
         const suppressedSeek = (upVid._suppressNextSeekClearUntil && nowSeekPerf < upVid._suppressNextSeekClearUntil) || (nowSeekPerf - _lastOverlayClearPerf < 350);
         if (!suppressedSeek) {
@@ -9357,6 +9340,7 @@
         _seekRafPending = true;
         requestAnimationFrame(() => {
           _seekRafPending = false;
+          if (appState.streamGeneration !== uploadGen || upVid.seeking) return;
           const curSec = upVid.currentTime || 0;
           const durSec = (isFinite(upVid.duration) && upVid.duration > 0) ? upVid.duration : 12.0;
           const fid = Math.round(curSec * 30);
@@ -9982,6 +9966,8 @@
           } else {
             appState.userPausedVideo = true;
             upVid.pause();
+            clearAllOverlayAndTrackingState({ resetTrackIds: false });
+            analyzeMediaSourceFrame(upVid, upVid._rvfcSeq, _videoMediaMs(upVid), true);
             document.getElementById('btnVideoPlayPause').textContent = '▶ Phát liên tục';
           }
         } else {
@@ -10012,7 +9998,7 @@
             appState.userPausedVideo = true;
             upVid.pause();
             document.getElementById('btnVideoPlayPause').textContent = '▶ Phát / Tiếp tục';
-            upVid.currentTime = Math.max(0, (upVid.currentTime || 0) - (1 / 30));
+            upVid.currentTime = Math.max(0, (upVid.currentTime || 0) - (upVid._frameDuration || 1 / 30));
           }
         } else {
           showToast('Hãy tải Video từ máy lên để tua từng khung hình (-1 Frame)!', 'info');
@@ -10038,7 +10024,7 @@
             appState.userPausedVideo = true;
             upVid.pause();
             document.getElementById('btnVideoPlayPause').textContent = '▶ Phát / Tiếp tục';
-            upVid.currentTime = Math.min(upVid.duration || 12, (upVid.currentTime || 0) + (1 / 30));
+            upVid.currentTime = Math.min(upVid.duration || 12, (upVid.currentTime || 0) + (upVid._frameDuration || 1 / 30));
           }
         } else {
           showToast('Hãy tải Video từ máy lên để tiến từng khung hình (+1 Frame)!', 'info');
@@ -10065,9 +10051,7 @@
           }
           const upVid = document.getElementById('uploadedVideoElement');
           if (upVid && upVid.duration) {
-            appState.streamGeneration += 1;
-            appState.streamId = `vid-seek-s${appState.streamGeneration}`;
-            clearAllOverlayAndTrackingState({ resetTrackIds: false });
+            // Seeking changes time, not source. Keep the rVFC callback alive.
             upVid._suppressNextSeekClearUntil = performance.now() + 700;
             upVid.currentTime = (val / 1000.0) * upVid.duration;
           }
@@ -10147,7 +10131,7 @@
         k230PostControl({ telemetry_enabled: nextVal });
       });
       renderK230ControlUI();
-      k230FetchControl();
+      if (appState.user?.sessionToken) k230FetchControl();
       if (btnK230Hybrid) {
         btnK230Hybrid.addEventListener('click', () => {
           const curVal = uavUrlInput.value.trim();
@@ -10815,6 +10799,7 @@
               sessionToken: data.token
             };
             _persistSessionIfAllowed();
+            k230FetchControl();
             _clearAuthInputs();
             updateHeaderUserChip();
             startViewerRemoteSyncLoop();
@@ -11053,6 +11038,7 @@
               sessionToken: data.token
             };
             _persistSessionIfAllowed();
+            k230FetchControl();
             _clearAuthInputs();
             updateHeaderUserChip();
             startViewerRemoteSyncLoop();

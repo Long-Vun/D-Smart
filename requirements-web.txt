@@ -1,0 +1,11 @@
+fastapi==0.141.1
+starlette==1.6.0
+uvicorn[standard]>=0.27,<1
+websockets>=12,<17
+pydantic>=2,<3
+numpy>=1.26,<3
+opencv-python-headless==5.1.0.95
+onnxruntime==1.32.0
+python-multipart>=0.0.9
+pymavlink>=2.4.41
+pyserial>=3.5

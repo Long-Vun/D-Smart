@@ -4,12 +4,14 @@ services:
     runtime: docker
     plan: free
     dockerfilePath: ./Dockerfile
-    healthCheckPath: /healthz
+    healthCheckPath: /readyz
     envVars:
       - key: DSMART_CLOUD_MODE
         value: "1"
       - key: DSMART_NO_PRELOAD
-        value: "1"
+        value: "0"
+      - key: DSMART_INFER_BACKEND
+        value: onnx
       - key: DSMART_ALLOW_PUBLIC_REGISTER
         value: "0"
       - key: DSMART_DB_PATH

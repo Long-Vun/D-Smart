@@ -516,7 +516,8 @@ class DetectionOptimizationTests(unittest.TestCase):
             for _ in range(18):
                 self.assertTrue(pusher.send_h264_frame(b"\x00\x00\x00\x01\x65\x88\x84"))
             self.assertEqual(pusher.frames_pushed, 20)
-            self.assertIn(b"GET /ws/k230/ingest_h264?key=TestKey123 HTTP/1.1", bytes(fake_ws_sock.tx))
+            self.assertIn(b"GET /ws/k230/ingest_h264 HTTP/1.1", bytes(fake_ws_sock.tx))
+            self.assertIn(b"X-K230-Device-Key: TestKey123", bytes(fake_ws_sock.tx))
 
             # Drain incoming 2-byte WS control frame without blocking
             import types

@@ -60,6 +60,10 @@ class _StubCar:
 
 class TestArduPilotIntegration(unittest.TestCase):
     def setUp(self):
+        from unittest.mock import patch
+        env = patch.dict(os.environ, K230_DEVICE_KEY="test-device-key-no-hardware", K230_BOARD_ID="canmv-k230-mini-01")
+        env.start()
+        self.addCleanup(env.stop)
         self.tmpdir = tempfile.TemporaryDirectory()
         self.root = Path(self.tmpdir.name)
         self.cfg_path = self.root / "dual_config.json"
@@ -254,6 +258,8 @@ class TestArduPilotIntegration(unittest.TestCase):
         with svc._state_lock:
             svc._state["connected"] = True
             svc._state["is_mock"] = False
+            svc._state["link_alive"] = True
+            svc._last_hb_mono = time.monotonic()
 
         class _Msg:
             def __init__(self, mtype, **kw):
@@ -627,6 +633,8 @@ class TestArduPilotIntegration(unittest.TestCase):
         with svc._state_lock:
             svc._state["connected"] = True
             svc._state["is_mock"] = False
+            svc._state["link_alive"] = True
+            svc._last_hb_mono = time.monotonic()
             svc._state["gps_fix_type"] = 3
             svc._state["gps_ready"] = True
 
@@ -674,8 +682,7 @@ class TestArduPilotIntegration(unittest.TestCase):
                 pass
 
             def mission_set_current_send(self, t_sys, t_comp, seq):
-                with svc._state_lock:
-                    svc._state["mission_current_seq"] = seq
+                svc._handle_mavlink_message(_Msg("MISSION_CURRENT", seq=seq))
 
         svc._conn = SimpleNamespace(mav=_QgcVerifyMav())
         res_v = svc.upload_mission(
@@ -723,7 +730,7 @@ class TestArduPilotIntegration(unittest.TestCase):
                 result=mav_apm.MAV_RESULT_ACCEPTED,
             ).pack(mav_fc)
 
-            with client.websocket_connect("/ws/k230/mavlink?key=K230-EDGE-KEY-2026&baud=57600&board_id=canmv-k230-mini-01") as ws:
+            with client.websocket_connect("/ws/k230/mavlink?baud=57600&board_id=canmv-k230-mini-01", headers={"X-K230-Device-Key": "test-device-key-no-hardware"}) as ws:
                 ready_msg = ws.receive_json()
                 self.assertEqual(ready_msg.get("type"), "bridge_ready")
                 self.assertEqual(ready_msg.get("port"), "K230-WIFI://canmv-k230-mini-01")
@@ -750,7 +757,7 @@ class TestArduPilotIntegration(unittest.TestCase):
                     arm_result["resp"] = client.post(
                         "/api/ardupilot/arm",
                         headers={"X-Session-Token": a_tok},
-                        json={"arm": True, "force": True, "confirm": True},
+                        json={"arm": True, "force": False, "confirm": True},
                     )
 
                 t_arm = threading.Thread(target=_call_arm, daemon=True)
@@ -764,9 +771,10 @@ class TestArduPilotIntegration(unittest.TestCase):
                             m_out = rx_parser.parse_char(bytes([b]))
                             if m_out is not None and m_out.get_type() == "COMMAND_LONG" and int(m_out.command) == int(mav_apm.MAV_CMD_COMPONENT_ARM_DISARM):
                                 self.assertEqual(float(m_out.param1), 1.0)
-                                self.assertEqual(float(m_out.param2), 21196.0)
+                                self.assertEqual(float(m_out.param2), 0.0)
                                 got_arm_bytes = True
                                 ws.send_bytes(ack_pkt)
+                                ws.send_bytes(mav_fc.heartbeat_encode(2, 3, 129, 0, 4).pack(mav_fc))
                         if got_arm_bytes:
                             break
                 t_arm.join(timeout=5.0)
@@ -775,11 +783,13 @@ class TestArduPilotIntegration(unittest.TestCase):
                 self.assertEqual(arm_result["resp"].status_code, 200)
                 self.assertEqual(arm_result["resp"].json()["ack"], "ACCEPTED")
 
-        # 2. Direct ArduPilotMavlinkService PreArm STATUSTEXT diagnostic & force_arm p2=21196 check
+        # 2. Direct ArduPilotMavlinkService PreArm STATUSTEXT diagnostic and protection against bypass
         svc.disconnect(silent=True)
         with svc._state_lock:
             svc._state["connected"] = True
             svc._state["is_mock"] = False
+            svc._state["link_alive"] = True
+            svc._last_hb_mono = time.monotonic()
 
         recorded_cmds = []
 
@@ -799,11 +809,10 @@ class TestArduPilotIntegration(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx_err:
             svc.arm_disarm(arm=True, force=False, confirm=True)
         self.assertIn("PreArm: Need 3D Fix", str(ctx_err.exception))
-        self.assertIn("Force ARM", str(ctx_err.exception))
-
-        ok_force = svc.arm_disarm(arm=True, force=True, confirm=True)
-        self.assertEqual(ok_force["ack"], "ACCEPTED")
-        self.assertEqual(recorded_cmds[-1][2], 21196.0)
+        with self.assertRaises(ValueError):
+            svc.arm_disarm(arm=True, force=True, confirm=True)
+        self.assertEqual(len(recorded_cmds), 1)
+        self.assertEqual(recorded_cmds[-1][2], 0.0)
         svc._conn = None
 
         # 3. K230 Firmware _K230MavlinkWsBridge UART <-> WS binary forwarding
@@ -889,10 +898,105 @@ class TestArduPilotIntegration(unittest.TestCase):
              patch.dict(sys.modules, {"select": SimpleNamespace(poll=lambda: _PollAll(), POLLIN=1)}):
             self.assertTrue(bridge.step())
         self.assertTrue(bridge.seen_mavlink)
-        self.assertIn(fc_mav, bytes(fake_sock.tx))
+        self.assertNotIn(b"?key=", bytes(fake_sock.tx))
+        wire = bytes(fake_sock.tx).split(b"\r\n\r\n", 1)[1]
+        self.assertTrue(wire[1] & 128)
+        self.assertEqual(fc_mav, bytes(byte ^ wire[2+i%4] for i, byte in enumerate(wire[6:])))
         self.assertEqual(bytes(fake_uart.tx), cmd_from_web)
         self.assertGreaterEqual(bridge.tx_packets, 1)
         self.assertEqual(bridge.rx_packets, 1)
+
+    def test_k230_auto_requires_current_fc_mission_navigation_and_arm(self):
+        from unittest.mock import Mock
+        svc = ArduPilotMavlinkService()
+        svc._conn = SimpleNamespace(mav=Mock())
+        svc._state.update(connected=True, link_alive=True, mav_type=2, gps_fix_type=3,
+                          flight_mode="LOITER", mission_verified=True, mission_id="current",
+                          mission_current_seq=1)
+        svc._last_hb_mono = svc._last_fix_mono = svc._last_global_pos_ts = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "chưa ARM"):
+            svc.set_mode("AUTO", True, "current")
+        svc._state["armed"] = True
+        with self.assertRaisesRegex(RuntimeError, "xác nhận"):
+            svc.set_mode("AUTO", False, "current")
+        with self.assertRaisesRegex(RuntimeError, "Mission"):
+            svc.set_mode("AUTO", True, "previous")
+        svc._last_fix_mono -= 10
+        with self.assertRaisesRegex(RuntimeError, "GPS"):
+            svc.set_mode("AUTO", True, "current")
+        svc._last_hb_mono -= 10
+        with self.assertRaisesRegex(RuntimeError, "HEARTBEAT"):
+            svc.set_mode("RTL")
+        svc._conn.mav.command_long_send.assert_not_called()
+        self.assertFalse(svc.get_state()["mission_active"])
+
+    def test_rejected_auto_wrong_source_and_no_ack_never_report_success(self):
+        from pymavlink.dialects.v20 import ardupilotmega as mav
+        from unittest.mock import Mock
+        svc = ArduPilotMavlinkService()
+        svc._conn = SimpleNamespace(mav=Mock())
+        svc._state.update(connected=True, link_alive=True, armed=True, mav_type=2, gps_fix_type=3,
+                          flight_mode="LOITER", mission_verified=True, mission_id="current",
+                          mission_current_seq=1)
+        svc._last_hb_mono = svc._last_fix_mono = svc._last_global_pos_ts = time.monotonic()
+        starts = []
+        svc.set_patrol_callbacks(starts.append, None)
+        def feed(system, component, message):
+            fc = mav.MAVLink(None, srcSystem=system, srcComponent=component)
+            svc._handle_mavlink_message(fc.parse_char(message(fc).pack(fc)))
+        def reply(*args):
+            feed(9, 1, lambda fc: fc.heartbeat_encode(2, 3, 129, 3, 4))
+            feed(1, 1, lambda fc: fc.heartbeat_encode(2, 12, 129, 3, 4))
+            feed(1, 42, lambda fc: fc.command_ack_encode(176, 0))
+            self.assertFalse(svc._pending_cmd_event.is_set())
+            feed(1, 1, lambda fc: fc.command_ack_encode(176, 2))
+        svc._conn.mav.command_long_send.side_effect = reply
+        with self.assertRaisesRegex(RuntimeError, "DENIED"):
+            svc.set_mode("AUTO", True, "current")
+        self.assertEqual(svc.get_state()["flight_mode"], "LOITER")
+        svc._conn.mav.command_long_send.side_effect = None
+        with self.assertRaisesRegex(RuntimeError, "COMMAND_ACK"):
+            svc._send_command_long_with_ack(176, timeout_sec=0.01)
+        self.assertIsNone(svc._pending_cmd_id)
+        with self.assertRaisesRegex(RuntimeError, "chưa xác nhận"):
+            svc._wait_fc("flight_mode", "LOITER", time.monotonic(), timeout=0.01)
+        self.assertFalse(svc.get_state()["mission_active"])
+        self.assertFalse(starts)
+        def accepted(*args):
+            feed(1, 1, lambda fc: fc.command_ack_encode(176, 0))
+            for _ in range(2):
+                feed(1, 1, lambda fc: fc.heartbeat_encode(2, 3, 129, 3, 4))
+        svc._conn.mav.command_long_send.side_effect = accepted
+        self.assertTrue(svc.set_mode("AUTO", True, "current")["state"]["mission_active"])
+        self.assertEqual(starts, ["ARDUPILOT_AUTO_START"])
+
+    def test_k230_coalesced_upgrade_partial_frames_and_short_uart_write(self):
+        from unittest.mock import patch
+        import k230_mini_cam_streamer as ks
+        tx = bytearray()
+        def write(chunk):
+            tx.extend(chunk[:3])
+            return min(len(chunk), 3)
+        uart = SimpleNamespace(any=lambda: 0, write=write)
+        payload = bytes(range(160))
+        raw = bytes([130, 126, 0, len(payload)]) + payload
+        parts = [b"HTTP/1.1 101 Switching Protocols\r\n\r\n" + raw[:1], raw[1:3], raw[3:8], raw[8:]]
+        def recv(n):
+            if parts:
+                return parts.pop(0)
+            raise BlockingIOError(11, "would block")
+        sock = SimpleNamespace(recv=recv, send=len, settimeout=lambda _: None, close=lambda: None)
+        bridge = ks._K230MavlinkWsBridge("http://127.0.0.1:8000", "unit-test-key", uart_obj=uart)
+        bridge.seen_mavlink = True
+        with patch.object(ks, "_open_k230_tcp_socket", return_value=sock):
+            for _ in range(3):
+                self.assertTrue(bridge.step())
+        self.assertEqual(bytes(tx), payload)
+        self.assertEqual(bridge.rx_packets, 1)
+        bridge.close()
+        self.assertFalse(bridge.seen_mavlink)
+        self.assertEqual(bridge.rx_buf, b"")
+
 
 
 if __name__ == "__main__":

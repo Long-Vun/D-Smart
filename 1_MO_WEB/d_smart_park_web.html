@@ -5,7 +5,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>D-SMART-PARK-WEB — Bàn Điều Phối Quang Học &amp; Edge AI Bãi Đỗ Xe Dual YOLO26n</title>
-  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="/assets/dashboard.css?v=1">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link
@@ -2014,6 +2014,14 @@
               </div>
             </div>
 
+            <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200 bg-sky-50 px-3 py-2">
+              <div class="text-xs text-slate-800">
+                <b>SpeedyBee F405 Mini · ArduCopter → K230 Mini → Wi-Fi</b>
+                <p id="apK230Status" role="status">Đang kiểm tra kết nối với máy chủ…</p>
+                <p id="apAutoReady" class="font-semibold text-slate-700"></p>
+              </div>
+              <button type="button" id="btnApK230Listen" class="px-3 py-2 rounded-xl bg-blue-600 text-white text-xs font-bold">Kết nối K230 Wi-Fi</button>
+            </div>
             <div class="grid grid-cols-1 md:grid-cols-12 gap-2 items-end">
               <div class="md:col-span-4">
                 <label class="block text-[11px] font-bold text-slate-700 mb-1">Cổng COM / Thiết bị MAVLink</label>
@@ -2038,7 +2046,7 @@
                 <input id="apCustomPortInput" type="text" placeholder="VD: COM5 hoặc udp:127.0.0.1:14550" class="w-full liquid-glass-input rounded-xl px-3 py-2 text-xs font-mono-code text-slate-900" />
               </div>
               <div class="md:col-span-3 flex flex-wrap items-center gap-1.5">
-                <button id="btnApConnect" type="button" class="flex-1 px-3 py-2 rounded-xl liquid-glass-btn text-white text-xs font-bold whitespace-nowrap shadow-sm transition">🔌 Kết nối FC</button>
+                <button id="btnApConnect" type="button" class="flex-1 px-3 py-2 rounded-xl liquid-glass-btn text-white text-xs font-bold whitespace-nowrap shadow-sm transition">🔌 COM / USB</button>
                 <button id="btnApDisconnect" type="button" class="px-2.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-300 text-xs font-semibold whitespace-nowrap transition">Ngắt</button>
                 <button id="btnApWebSerial" type="button" title="Kết nối FC / SiK USB bằng Chrome Web Serial (chạy được trên Cloud Render)" class="px-2.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-300 text-xs font-semibold whitespace-nowrap transition">🌐 USB Trình duyệt</button>
                 <button id="btnApQuickMock" type="button" title="Khởi chạy nhanh ArduPilot SITL mô phỏng" class="px-2.5 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-300 text-xs font-semibold whitespace-nowrap transition">🧪 SITL</button>
@@ -2186,12 +2194,12 @@
                 </div>
                 <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100">
                   <div class="flex flex-wrap items-center gap-3">
-                    <label class="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 cursor-pointer"><input id="chkApMissionVerify" type="checkbox" checked class="accent-emerald-600 w-3.5 h-3.5" />Kiểm chứng đọc lại FC (<=0.5m)</label>
+                    <label class="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 cursor-pointer"><input id="chkApMissionVerify" type="checkbox" checked disabled class="accent-emerald-600 w-3.5 h-3.5" />Kiểm chứng đọc lại FC (<=0.5m)</label>
                     <label class="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 cursor-pointer"><input id="chkApMissionAutoRtl" type="checkbox" checked class="accent-emerald-600 w-3.5 h-3.5" />Tự động RTL khi xong</label>
                   </div>
                   <div class="flex flex-wrap items-center gap-1.5">
                     <button id="btnApUploadMission" type="button" class="px-2.5 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition">📤 Nạp &amp; Kiểm chứng FC</button>
-                    <button id="btnApStartAutoMission" type="button" class="px-2.5 py-1 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition">▶ Chạy AUTO</button>
+                    <button id="btnApStartAutoMission" type="button" class="px-2.5 py-1 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition">Chuyển AUTO</button>
                     <button id="btnApClearMission" type="button" class="px-2.5 py-1 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-semibold transition">🗑 Xóa hết</button>
                   </div>
                 </div>
@@ -2338,8 +2346,8 @@
 
   <script src="/assets/dsmart_samples.js?v=20261214f"></script>
   <script src="/assets/dsmart_fpv_engine.js?v=20261216a"></script>
-  <script src="/assets/dsmart_app.js?v=20261216a"></script>
-  <script src="/assets/dsmart_ardupilot.js?v=20261215a"></script>
+  <script src="/assets/dsmart_app.js?v=20261216a.2"></script>
+  <script src="/assets/dsmart_ardupilot.js?v=20261217k"></script>
 </body>
 
 </html>

@@ -66,7 +66,7 @@ if __name__ == "__main__":
     try:
         m = verify()
         print("OK: All 7 uploaded parking files unchanged; original car weight SHA256 matches.")
-        print("No slot .pt was present in the uploaded ZIP. Configure your existing slot model separately.")
+        print("Web model availability is checked separately at /readyz.")
     except Exception as e:
         print("FAILED:", e)
         raise SystemExit(1)

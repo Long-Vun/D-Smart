@@ -11,12 +11,12 @@ services:
       - .env
     environment:
       - DSMART_CLOUD_MODE=1
-      - DSMART_NO_PRELOAD=1
+      - DSMART_NO_PRELOAD=0
       - DSMART_DB_PATH=/app/data/dsmart_park_web.db
     volumes:
       - dsmart_data:/app/data
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=3)"]
       interval: 30s
       timeout: 5s
       start_period: 15s

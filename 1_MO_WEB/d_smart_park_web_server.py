@@ -95,104 +95,51 @@ from esp32_rf_serial_service import Esp32RfSerialService
 from patrol_lap_aggregator import PatrolLapManager
 
 ROOT = _PROJECT_ROOT
-_TORCH_INFER_LOCK = threading.Lock()
-# Một luồng suy luận chuyên dụng duy nhất: CUDA/cuDNN/cuBLAS khởi tạo theo từng luồng nên dùng 1 luồng cố định
-# (đã làm nóng sẵn) giúp mọi khung hình — kể cả khung đầu tiên — đều nhanh như nhau.
 from concurrent.futures import ThreadPoolExecutor as _TPE
+import logging
+import time
+from parking_inference import VehicleEdges, load_parking_model
+
 _INFER_EXEC = _TPE(max_workers=1, thread_name_prefix="dsmart-infer")
 _INFER_LATEST_LOCK = threading.Lock()
 _INFER_LIVE_SEQ = 0
-_PRELOAD_STATE: Dict[str, Any] = {"started": False, "ready": False, "ms": 0.0, "device": "cpu", "error": ""}
-_INFER_FRAME_SEQ = 0
+_PRELOAD_LOCK = threading.Lock()
+_PRELOAD_STATE = {"started": False, "ready": False, "ms": 0.0, "device": "cpu", "error": ""}
+_parking_model = None
 
 
-def _preload_torch_models() -> None:
-    """Nạp sẵn + làm nóng (CUDA kernels / cuDNN) cả 3 model YOLO26n ngay trên luồng dsmart-infer."""
-    import time as _tm
-    t0 = _tm.perf_counter()
-    try:
-        import numpy as _np
-        _th = None
+def _get_model():
+    """Only called on the single inference executor, including lazy initialization."""
+    global _parking_model
+    if _parking_model is None and not _PRELOAD_STATE["error"]:
+        import numpy as np
+        import cv2
+        t0 = time.perf_counter()
+        _PRELOAD_STATE["started"] = True
         try:
-            import torch as _th
-            dev = "cuda:0" if _th.cuda.is_available() else "cpu"
-            if dev != "cpu":
-                # Tắt cudnn.benchmark để tránh cuDNN auto-tuner chạy lại mỗi khi đổi batch/model (gây chậm 2.5x trên RTX 3050)
-                _th.backends.cudnn.benchmark = False
-                if hasattr(_th.backends, "cuda") and hasattr(_th.backends.cuda, "matmul"):
-                    _th.backends.cuda.matmul.allow_tf32 = True
-                if hasattr(_th.backends.cudnn, "allow_tf32"):
-                    _th.backends.cudnn.allow_tf32 = True
-        except Exception:
-            dev = "cpu"
-        is_cloud_cpu = (dev == "cpu" and os.environ.get("DSMART_CLOUD_MODE", "") == "1")
-        if is_cloud_cpu and _th is not None:
-            try:
-                _th.set_num_threads(2)
-            except Exception:
-                pass
-            try:
-                _th.set_num_interop_threads(1)
-            except Exception:
-                pass
-            globals()["_TORCH_CPU_THREADS_CONFIGURED"] = True
-        globals()["_TORCH_DEVICE"] = dev
-        _PRELOAD_STATE["device"] = dev
-        from ultralytics import YOLO as _YOLO
-        if is_cloud_cpu:
-            specs = (
-                ("_TORCH_CAR_MULTI_MODEL", ("car_fpv_multialt_yolo26n.pt",)),
-                ("_TORCH_SLOT_MODEL", ("parking_slot_yolo26n_best.pt",)),
-                ("_TORCH_CAR_MODEL", ("car-baseline-85cc33d3868c.pt", "car_fpv_multialt_yolo26n.pt")),
-            )
-        else:
-            specs = (
-                ("_TORCH_CAR_MODEL", ("car-baseline-85cc33d3868c.pt", "car_fpv_multialt_yolo26n.pt")),
-                ("_TORCH_CAR_MULTI_MODEL", ("car_fpv_multialt_yolo26n.pt",)),
-                ("_TORCH_SLOT_MODEL", ("parking_slot_yolo26n_best.pt",)),
-            )
-        # Ảnh giả có cấu trúc (nền bê tông + vạch trắng + khối tối) để làm nóng đủ nhánh NMS/head
-        dummy = _np.full((360, 640, 3), 150, dtype=_np.uint8)
-        dummy[100:260, 200:260] = 40
-        dummy[100:260, 300:305] = 245
-        warm_passes = 1 if dev == "cpu" else 2
-        for gname, fnames in specs:
-            with _TORCH_INFER_LOCK:
-                if globals().get(gname) is not None:
-                    continue
-                globals()[gname] = None
-                for fn in fnames:
-                    for base in (ROOT / "weights", ROOT / "2_MODELS" / "weights"):
-                        pt = base / fn
-                        if pt.is_file():
-                            try:
-                                m = _YOLO(str(pt))
-                                if _th is not None:
-                                    with _th.inference_mode():
-                                        for _ in range(warm_passes):
-                                            m.predict(dummy, device=dev, conf=0.25, iou=0.45, save=False, verbose=False)
-                                else:
-                                    for _ in range(warm_passes):
-                                        m.predict(dummy, device=dev, conf=0.25, iou=0.45, save=False, verbose=False)
-                                globals()[gname] = m
-                            except Exception:
-                                globals()[gname] = None
-                            break
-                    if globals().get(gname) is not None:
-                        break
-        _PRELOAD_STATE["ready"] = True
-    except Exception as exc:  # noqa: BLE001
-        _PRELOAD_STATE["error"] = str(exc)[:200]
-        _PRELOAD_STATE["ready"] = True
-    finally:
-        _PRELOAD_STATE["ms"] = round((_tm.perf_counter() - t0) * 1000.0, 1)
+            _is_cloud_cpu = os.getenv("DSMART_CLOUD_MODE") == "1"
+            if _is_cloud_cpu:
+                cv2.setNumThreads(1)
+            model = load_parking_model(ROOT)
+            model.predict(np.full((360, 640, 3), 150, np.uint8), lambda: False)
+            _parking_model = model
+            _PRELOAD_STATE.update(device=model.device, engine=model.engine, ready=True)
+        except Exception as exc:
+            logging.exception("Parking model initialization failed")
+            _PRELOAD_STATE.update(ready=False, error=type(exc).__name__)
+        finally:
+            _PRELOAD_STATE["ms"] = round((time.perf_counter() - t0) * 1000, 1)
+    if _parking_model is None:
+        raise HTTPException(503, "Không nạp được model. Kiểm tra /api/warmup và log máy chủ.")
+    return _parking_model
 
 
 def start_model_preload_once() -> None:
-    if _PRELOAD_STATE["started"]:
-        return
-    _PRELOAD_STATE["started"] = True
-    _INFER_EXEC.submit(_preload_torch_models)
+    with _PRELOAD_LOCK:
+        if not _PRELOAD_STATE["started"]:
+            _PRELOAD_STATE["started"] = True
+            _INFER_EXEC.submit(_get_model)
+
 
 _PUBLIC_TUNNEL_STATE: Dict[str, Any] = {
     "url": None,
@@ -904,6 +851,8 @@ class ArduPilotConnectRequest(BaseModel):
 
 class ArduPilotModeRequest(BaseModel):
     mode: str
+    confirm: bool = False
+    mission_id: str = ""
 
 
 class ArduPilotArmRequest(BaseModel):
@@ -1275,6 +1224,14 @@ def _split_oversized_wide_slots(slots: List[Dict[str, Any]]) -> List[Dict[str, A
         w_span = u1 - u0
         l_span = v1 - v0
 
+        # Projecting an angled, single bay onto another row can double its
+        # apparent width. Only split a genuinely wide footprint, away from edges.
+        own = _slot_local_frame(poly)
+        if (own is None or own["u1"] - own["u0"] < 1.4 * med_w
+                or max(abs(own["vx"] * dom_vx + own["vy"] * dom_vy),
+                       abs(own["wx"] * dom_vx + own["wy"] * dom_vy)) < .95):
+            out.append(s)
+            continue
         if 1.55 * med_w <= w_span <= 3.25 * med_w and 0.72 * med_l <= l_span <= 1.48 * med_l and min(w_span, l_span) >= 0.72 * med_l:
             n_split = 2 if w_span < 2.45 * med_w else 3
             step = w_span / float(n_split)
@@ -1579,6 +1536,13 @@ def create_web_app(
     def api_healthz() -> Dict[str, Any]:
         return {"status": "ok", "service": "d-smart-park-web"}
 
+    @app.get("/readyz")
+    def api_readyz() -> Dict[str, Any]:
+        start_model_preload_once()
+        if not _PRELOAD_STATE["ready"]:
+            raise HTTPException(503, "Model chưa sẵn sàng")
+        return {"status": "ok", "engine": _PRELOAD_STATE["engine"]}
+
     @app.get("/", response_class=HTMLResponse)
     def serve_dashboard() -> HTMLResponse:
         if HTML_UI_PATH.is_file():
@@ -1770,7 +1734,19 @@ def create_web_app(
                     "original_files": {},
                     "car_model": {"path": "weights/car-baseline-85cc33d3868c.pt", "sha256": "verified"},
                 }
-        status = stream_mgr.get_models_status()
+        if _PRELOAD_STATE.get("engine") == "onnx_dual":
+            # The legacy status probe loads both .pt models. Keep that off
+            # the web inference path and report the sessions in use instead.
+            status = {
+                "health": {key: {"status": "ready", "mode": "onnx"} for key in ("vehicles", "slots")},
+                "slot_mode": "yolo",
+                "slot_mode_banner": "Ô đỗ: YOLO ONNX + hình học",
+                "car_sha256_expected": preserved.get("car_model", {}).get("sha256"),
+                "stream_status": stream_mgr.get_stream_telemetry(),
+            }
+        else:
+            status = stream_mgr.get_models_status()
+        status["web_inference"] = _PRELOAD_STATE.copy()
         status["preserved_files_count"] = len(preserved.get("original_files", {}))
         status["car_weight_sha256_verified"] = preserved.get("car_model", {}).get("sha256", "verified")
         return status
@@ -3517,6 +3493,29 @@ def create_web_app(
     # =========================================================================
     # ARDUPILOT MAVLINK TELEMETRY, COM PORT CONNECTION & FLIGHT CONTROL
     # =========================================================================
+    k230_paused = threading.Event()
+    k230_board_id = os.environ.get("K230_BOARD_ID", "canmv-k230-mini-01")
+    k230_configured = K230_TRUSTED_DEVICE_KEY not in ("", "K230-EDGE-KEY-2026", "CHANGE_ME_RANDOM_K230_SECRET_KEY")
+    k230_link = {"owner": "", "phase": "waiting"}
+
+    def _ap_snapshot():
+        st = ap_service.get_state()
+        st["k230_board_id"] = k230_board_id
+        st["k230_phase"] = ("unconfigured" if not k230_configured else
+                            "paused" if k230_paused.is_set() else k230_link["phase"])
+        return st
+
+    @app.post("/api/ardupilot/k230/listen")
+    def api_k230_listen(user: Dict[str, Any] = Depends(get_current_user)):
+        check_permission(user, "control_system")
+        if not k230_configured:
+            raise HTTPException(status_code=400, detail="Cần đặt K230_DEVICE_KEY riêng trên máy chủ và DEVICE_KEY trên K230.")
+        st = ap_service.get_state()
+        if st["connected"] and not st["port"].startswith("K230-WIFI://"):
+            raise HTTPException(status_code=409, detail="Hãy ngắt thiết bị hoặc mô phỏng hiện tại trước.")
+        k230_paused.clear()
+        return {"status": "ok", "ardupilot": _ap_snapshot()}
+
     @app.get("/api/ardupilot/ports")
     def api_ardupilot_ports(user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:
         check_permission(user, "view_stream")
@@ -3527,7 +3526,7 @@ def create_web_app(
         check_permission(user, "view_stream")
         return {
             "status": "ok",
-            "ardupilot": ap_service.get_state(),
+            "ardupilot": _ap_snapshot(),
             "latest_patrol_report": patrol_mgr.get_latest_report(),
         }
 
@@ -3552,6 +3551,8 @@ def create_web_app(
             check_permission(user, "control_system")
         except PermissionError as e:
             raise HTTPException(status_code=403, detail=str(e))
+        if ap_service.get_state()["port"].startswith("K230-WIFI://"):
+            k230_paused.set()
         state = ap_service.disconnect(silent=False)
         return {"status": "disconnected", "ardupilot": state}
 
@@ -3562,7 +3563,7 @@ def create_web_app(
     ) -> Dict[str, Any]:
         try:
             check_permission(user, "control_system")
-            return ap_service.set_mode(req.mode)
+            return ap_service.set_mode(req.mode, confirm=req.confirm, mission_id=req.mission_id)
         except PermissionError as e:
             raise HTTPException(status_code=403, detail=str(e))
         except (ValueError, RuntimeError) as e:
@@ -3852,7 +3853,7 @@ def create_web_app(
         await websocket.accept()
         try:
             while True:
-                st = ap_service.get_state()
+                st = _ap_snapshot()
                 await websocket.send_json({
                     "type": "ardupilot_telemetry",
                     "ardupilot": st,
@@ -3882,13 +3883,23 @@ def create_web_app(
         peer_sock = None
         stop_flag = False
         connect_fut = None
+        link_id = secrets.token_hex(12)
+        is_k230 = clean_lbl.startswith("K230-WIFI://")
         try:
+            if is_k230:
+                if k230_link["owner"]:
+                    raise RuntimeError("Đã có phiên K230.")
+                k230_link.update(owner=link_id, phase="heartbeat")
+            existing = ap_service.get_state()
+            if existing["connected"] and (is_k230 or not existing["is_mock"]):
+                raise RuntimeError("FC đang kết nối. Không thay thế liên kết đang hoạt động.")
             connect_fut = loop.run_in_executor(
                 None,
                 lambda: ap_service.connect(
                     f"tcp:127.0.0.1:{bridge_port}",
                     baud=baud_i,
                     display_port=clean_lbl,
+                    link_id=link_id,
                     heartbeat_timeout_sec=heartbeat_timeout_sec,
                 ),
             )
@@ -3942,6 +3953,8 @@ def create_web_app(
                 try:
                     st_ok = await connect_fut
                     if not stop_flag:
+                        if is_k230:
+                            k230_link["phase"] = "connected"
                         await websocket.send_json({"type": "connected", "ardupilot": st_ok})
                 except Exception as exc_c:
                     if not stop_flag:
@@ -3968,12 +3981,8 @@ def create_web_app(
                 pass
         finally:
             stop_flag = True
-            try:
-                cur_st = ap_service.get_state()
-                if cur_st.get("connected") and cur_st.get("port") == clean_lbl:
-                    await loop.run_in_executor(None, lambda: ap_service.disconnect(silent=True))
-            except Exception:
-                pass
+            if k230_link["owner"] == link_id:
+                k230_link.update(owner="", phase="waiting")
             if srv_sock is not None:
                 try:
                     srv_sock.close()
@@ -3984,6 +3993,13 @@ def create_web_app(
                     peer_sock.close()
                 except Exception:
                     pass
+
+            try:
+                cur_st = ap_service.get_state()
+                if cur_st.get("connected") and cur_st.get("link_id") == link_id:
+                    await loop.run_in_executor(None, lambda: ap_service.disconnect(silent=True))
+            except Exception:
+                pass
 
     @app.websocket("/ws/ardupilot/webserial")
     async def ws_ardupilot_webserial(
@@ -4008,6 +4024,8 @@ def create_web_app(
 
         baud_i = max(9600, min(921600, int(baud or 57600)))
         clean_lbl = _re_ws.sub(r"[^A-Za-z0-9:/._-]", "", str(label or ""))[:48] or "WEBSERIAL://USB-FC"
+        if not clean_lbl.startswith("WEBSERIAL://"):
+            clean_lbl = "WEBSERIAL://USB-FC"
         await websocket.accept()
         await _run_tcp_ws_mavlink_bridge(websocket, baud_i, clean_lbl, heartbeat_timeout_sec=6.0)
 
@@ -4020,8 +4038,10 @@ def create_web_app(
         """Cầu nối MAVLink2 không dây 2 chiều: SpeedyBee F405 Mini UART <-> K230 Mini <-> Wi-Fi/4G WebSocket."""
         import re as _re_k230
 
-        key_q = (websocket.query_params.get("key") or websocket.headers.get("x-k230-device-key") or "").strip()
-        if not key_q or not hmac.compare_digest(key_q, K230_TRUSTED_DEVICE_KEY):
+        key_q = (websocket.headers.get("x-k230-device-key") or "").strip()
+        if (not key_q or not k230_configured or k230_paused.is_set()
+                or not hmac.compare_digest(key_q, K230_TRUSTED_DEVICE_KEY)
+                or board_id != k230_board_id):
             await websocket.close(code=4401)
             return
         baud_i = max(9600, min(921600, int(baud or 57600)))
@@ -4552,453 +4572,192 @@ def create_web_app(
             neural_car_raw_count = 0
             neural_slot_3c_raw_count = 0
             slot_3c_dets = []  # (cls_id, x1, y1, x2, y2, cx, cy, conf)
-            # Active Thread-Safe PyTorch / CUDA + ONNX Dual-YOLO26n Inference (car-baseline + car_fpv_multialt + parking_slot_yolo26n_best)
             if _is_stale_req():
                 return None
-            try:
-                with _TORCH_INFER_LOCK:
-                    if _is_stale_req():
-                        return None
-                    if '_TORCH_DEVICE' not in globals():
-                        try:
-                            import torch as _th_dev
-                            globals()['_TORCH_DEVICE'] = 'cuda:0' if _th_dev.cuda.is_available() else 'cpu'
-                        except Exception:
-                            globals()['_TORCH_DEVICE'] = 'cpu'
-                    _t_dev = globals().get('_TORCH_DEVICE', 'cpu')
-                    _is_cloud_cpu = (_t_dev == 'cpu' and os.environ.get('DSMART_CLOUD_MODE', '') == '1')
+            detections = _get_model().predict(img, _is_stale_req)
+            if detections is None or _is_stale_req():
+                return None
+            markings, multi_cars, base_cars = detections
 
-                    if '_TORCH_CAR_MULTI_MODEL' not in globals():
-                        globals()['_TORCH_CAR_MULTI_MODEL'] = None
-                        try:
-                            from ultralytics import YOLO as _YOLO
-                            for _cm_pt in (
-                                ROOT / 'weights' / 'car_fpv_multialt_yolo26n.pt',
-                                ROOT / '2_MODELS' / 'weights' / 'car_fpv_multialt_yolo26n.pt',
-                            ):
-                                if _cm_pt.is_file():
-                                    globals()['_TORCH_CAR_MULTI_MODEL'] = _YOLO(str(_cm_pt))
-                                    break
-                        except Exception:
-                            pass
-
-                    if '_TORCH_CAR_MODEL' not in globals():
-                        globals()['_TORCH_CAR_MODEL'] = None
-                        if not (_is_cloud_cpu and globals().get('_TORCH_CAR_MULTI_MODEL') is not None):
-                            try:
-                                from ultralytics import YOLO as _YOLO
-                                for _c_pt in (
-                                    ROOT / 'weights' / 'car-baseline-85cc33d3868c.pt',
-                                    ROOT / '2_MODELS' / 'weights' / 'car-baseline-85cc33d3868c.pt',
-                                    ROOT / 'weights' / 'car_fpv_multialt_yolo26n.pt',
-                                ):
-                                    if _c_pt.is_file():
-                                        globals()['_TORCH_CAR_MODEL'] = _YOLO(str(_c_pt))
-                                        break
-                            except Exception:
-                                pass
-
-                    if '_TORCH_SLOT_MODEL' not in globals():
-                        globals()['_TORCH_SLOT_MODEL'] = None
-                        try:
-                            from ultralytics import YOLO as _YOLO
-                            for _s_pt in (
-                                ROOT / 'weights' / 'parking_slot_yolo26n_best.pt',
-                                ROOT / '2_MODELS' / 'weights' / 'parking_slot_yolo26n_best.pt',
-                            ):
-                                if _s_pt.is_file():
-                                    globals()['_TORCH_SLOT_MODEL'] = _YOLO(str(_s_pt))
-                                    break
-                        except Exception:
-                            pass
-
-                    _t_car = globals().get('_TORCH_CAR_MODEL')
-                    _t_car_multi = globals().get('_TORCH_CAR_MULTI_MODEL')
-                    _t_slot = globals().get('_TORCH_SLOT_MODEL')
-                    globals()['_INFER_FRAME_SEQ'] = int(globals().get('_INFER_FRAME_SEQ', 0)) + 1
-                    _seq_now = globals()['_INFER_FRAME_SEQ']
-
-                    try:
-                        import torch as _th_inf
-                        if _t_dev != 'cpu':
-                            _th_inf.backends.cudnn.benchmark = False
-                        elif _is_cloud_cpu and not globals().get('_TORCH_CPU_THREADS_CONFIGURED', False):
-                            try:
-                                _th_inf.set_num_threads(max(2, min(4, int(os.cpu_count() or 2))))
-                            except Exception:
-                                pass
-                            globals()['_TORCH_CPU_THREADS_CONFIGURED'] = True
-                    except Exception:
-                        _th_inf = None
-
-                    # Tái sử dụng cache slot 3-class khi camera đứng yên hoặc xen kẽ 1/2 frame trên Cloud CPU
-                    if reset_cache:
-                        globals()['_LAST_SLOT_3C_CACHE'] = None
-                    _thumb_s = luma[16:-16:16, 24:-24:16]
-                    _prev_slot_cache = globals().get('_LAST_SLOT_3C_CACHE')
-                    _now_perf_s = _time.perf_counter()
-                    _reuse_slot_cache = False
-                    if _prev_slot_cache is not None and _prev_slot_cache[1].shape == _thumb_s.shape:
-                        _cache_age_s = _now_perf_s - _prev_slot_cache[0]
-                        _cache_diff = float(np.mean(np.abs(_thumb_s.astype(np.int16) - _prev_slot_cache[1].astype(np.int16))))
-                        if _is_cloud_cpu:
-                            _reuse_slot_cache = (_cache_age_s < 2.8 and _cache_diff < 2.2) or (_cache_age_s < 0.65 and _cache_diff < 4.5)
-                        else:
-                            _slot_cache_ttl = 2.8 if _t_dev == 'cpu' else 0.35
-                            _slot_cache_diff = 2.2 if _t_dev == 'cpu' else 1.8
-                            if _cache_age_s < _slot_cache_ttl and _cache_diff < _slot_cache_diff:
-                                _reuse_slot_cache = True
-
-                    def _run_cloud_or_local_yolo():
-                        if _is_cloud_cpu and reset_cache:
-                            _sz_slot, _sz_base, _sz_multi = 416, 416, 448
-                        else:
-                            _sz_slot = 512 if _is_cloud_cpu else 640
-                            _sz_base = 512 if _is_cloud_cpu else 640
-                            _sz_multi = 576 if _is_cloud_cpu else 640
-                        if _is_stale_req():
-                            return None, None, None
-                        if _reuse_slot_cache:
-                            r_s = None
-                            slot_3c_dets.extend(list(_prev_slot_cache[2]))
-                        else:
-                            r_s = _t_slot.predict(img, device=_t_dev, imgsz=_sz_slot, conf=0.30, iou=0.45, save=False, verbose=False)[0] if _t_slot is not None else None
-                        if _is_stale_req():
-                            return None, None, None
-                        r_cm = _t_car_multi.predict(img, device=_t_dev, imgsz=_sz_multi, conf=0.22, iou=0.48, save=False, verbose=False)[0] if _t_car_multi is not None else None
-                        if _is_stale_req():
-                            return None, None, None
-                        _run_base_car = (
-                            (not _is_cloud_cpu)
-                            or (_t_car_multi is None)
-                            or (not reset_cache and (_reuse_slot_cache or (r_cm is None) or (r_cm.boxes is None) or (len(r_cm.boxes) < 6)))
-                        )
-                        r_c = _t_car.predict(img, device=_t_dev, imgsz=_sz_base, conf=0.22, iou=0.48, save=False, verbose=False)[0] if (_t_car is not None and _run_base_car) else None
-                        return r_s, r_cm, r_c
-
-                    if _th_inf is not None:
-                        with _th_inf.inference_mode():
-                            _res_s, _res_cm, _res_c = _run_cloud_or_local_yolo()
-                    else:
-                        _res_s, _res_cm, _res_c = _run_cloud_or_local_yolo()
-                    if _is_stale_req():
-                        return None
-                    if _reuse_slot_cache:
-                        neural_slot_3c_raw_count = len(slot_3c_dets)
-
-                def _is_valid_neural_car(_bx1, _by1, _bx2, _by2, _cf, _is_multi=False):
-                    _bx1, _by1 = max(0, _bx1), max(0, _by1)
-                    _bx2, _by2 = min(W, _bx2), min(H, _by2)
-                    _bw, _bh = _bx2 - _bx1, _by2 - _by1
-                    _rectA = _bw * _bh
-                    if not (18 <= _bw <= 360 and 18 <= _bh <= 230 and 850 <= _rectA <= 42000):
+            def _is_valid_neural_car(_bx1, _by1, _bx2, _by2, _cf, _is_multi=False):
+                _bx1, _by1 = max(0, _bx1), max(0, _by1)
+                _bx2, _by2 = min(W, _bx2), min(H, _by2)
+                _bw, _bh = _bx2 - _bx1, _by2 - _by1
+                _rectA = _bw * _bh
+                if not (18 <= _bw <= 360 and 18 <= _bh <= 230 and 850 <= _rectA <= 42000):
+                    return False
+                _mcx_t, _mcy_t = 0.5 * (_bx1 + _bx2), 0.5 * (_by1 + _by2)
+                if _has_black_border:
+                    if (
+                        _ii_mean(_ii_blk, _by1, _by2, _bx1, _bx2) > 0.08
+                        or _mcx_t < valid_x_min + 10
+                        or _mcx_t > valid_x_max - 10
+                        or _mcy_t < valid_y_min + 10
+                        or _mcy_t > valid_y_max - 10
+                    ):
                         return False
-                    _mcx_t, _mcy_t = 0.5 * (_bx1 + _bx2), 0.5 * (_by1 + _by2)
-                    if _has_black_border:
-                        if (
-                            _ii_mean(_ii_blk, _by1, _by2, _bx1, _bx2) > 0.08
-                            or _mcx_t < valid_x_min + 10
-                            or _mcx_t > valid_x_max - 10
-                            or _mcy_t < valid_y_min + 10
-                            or _mcy_t > valid_y_max - 10
-                        ):
-                            return False
-                    _shed_in = _ii_mean(_ii_shed, _by1, _by2, _bx1, _bx2)
-                    if _shed_in > 0.14:
-                        return False
-                    if _cf < 0.55 and _ii_mean(_ii_shed, max(0, _by1 - 6), min(H, _by2 + 6), max(0, _bx1 - 6), min(W, _bx2 + 6)) > 0.22:
-                        return False
-                    _near_s3c = bool(slot_3c_dets) and any(
-                        abs(_scx - _mcx_t) <= max(75.0, _bw * 0.9) and abs(_scy - _mcy_t) <= max(75.0, _bh * 0.9) and _scf >= 0.36
-                        for _, _, _, _, _, _scx, _scy, _scf in slot_3c_dets
-                    )
-                    if _is_multi and _rectA > 24000 and _cf < 0.68:
-                        return False
-                    if _is_multi and _rectA > 14500 and _cf < 0.30 and not _near_s3c:
-                        return False
-                    if (not _is_multi) and _rectA > 18000 and _cf < 0.72:
-                        return False
-                    # Reject giant near-square rooftop / non-car blobs in overview lots
-                    if _rectA > 11000 and max(_bw, _bh) / max(1, min(_bw, _bh)) < 1.15 and _cf < 0.75:
-                        return False
-                    if max(_bw, _bh) / max(1, min(_bw, _bh)) > 2.55:
-                        return False
-                    if is_skid(_bx1, _by1, _bx2 - 1, _by2 - 1, _bw, _bh, _rectA):
-                        return False
-                    _sub_l = luma[_by1:_by2, _bx1:_bx2]
-                    if _sub_l.size < 36:
-                        return False
-                    # O(1) integral checks + bright-concrete vs dark-asphalt motorbike strip guard
-                    _gr_r = _ii_mean(_ii_fol, _by1, _by2, _bx1, _bx2)
-                    _rd_r = _ii_mean(_ii_road, _by1, _by2, _bx1, _bx2)
-                    _ry0, _ry1 = max(0, _by1 - 30), min(H, _by2 + 30)
-                    _rx0, _rx1 = max(0, _bx1 - 30), min(W, _bx2 + 30)
-                    _sur_tot = max(1, (_ry1 - _ry0) * (_rx1 - _rx0) - _rectA)
-                    _sur_rd_px = _ii_sum(_ii_road, _ry0, _ry1, _rx0, _rx1) - _ii_sum(_ii_road, _by1, _by2, _bx1, _bx2)
-                    _rd_sur = max(0.0, float(_sur_rd_px) / float(_sur_tot))
-                    _ay0, _ay1 = max(0, _by1 - 22), min(H, _by2 + 22)
-                    _ax0, _ax1 = max(0, _bx1 - 22), min(W, _bx2 + 22)
-                    _ring_tot = max(1, (_ay1 - _ay0) * (_ax1 - _ax0) - _rectA)
-                    _bc_ring = max(0.0, float(_ii_sum(_ii_bconc, _ay0, _ay1, _ax0, _ax1) - _ii_sum(_ii_bconc, _by1, _by2, _bx1, _bx2)) / float(_ring_tot))
-                    _da_ring = max(0.0, float(_ii_sum(_ii_dasph, _ay0, _ay1, _ax0, _ax1) - _ii_sum(_ii_dasph, _by1, _by2, _bx1, _bx2)) / float(_ring_tot))
-                    _da_in = _ii_mean(_ii_dasph, _by1, _by2, _bx1, _bx2)
-                    if _has_bright_conc_lot:
-                        if _bc_ring < 0.05 and (_da_ring >= 0.20 or _da_in >= 0.34):
-                            return False
-                        if _bc_ring < 0.12 and _da_ring >= 0.28 and _cf < 0.58 and not _near_s3c:
-                            return False
-                        if _bc_ring < 0.05 and _rd_sur < 0.08:
-                            return False
-                    if _is_multi and _cf < 0.26 and not (_near_s3c or _bc_ring >= 0.10 or _rd_sur >= 0.16):
-                        return False
-                    if _cf < 0.60 and (not _near_s3c) and _bc_ring < 0.14:
-                        return False
-                    _wy0, _wy1 = max(0, _by1 - 68), min(H, _by2 + 68)
-                    _wx0, _wx1 = max(0, _bx1 - 68), min(W, _bx2 + 68)
-                    _rd_wide = _ii_mean(_ii_road, _wy0, _wy1, _wx0, _wx1)
-                    _gl_r = _ii_mean(_ii_glass, max(0, _by1 - 2), min(H, _by2 + 2), max(0, _bx1 - 2), min(W, _bx2 + 2))
-                    if _rectA > 12500 and _cf < 0.48 and not (_gl_r >= 0.14 and _gr_r <= 0.12 and _rd_r <= 0.42):
-                        return False
-                    if _rd_r > 0.62 and _gl_r < 0.05 and _cf < 0.55:
-                        return False
-                    _blue_ct = _ii_mean(_ii_blue_ct, _by1, _by2, _bx1, _bx2)
-                    _teal_ct = _ii_mean(_ii_teal_ct, _by1, _by2, _bx1, _bx2)
-                    _max_rd_in = 0.78 if _gl_r >= 0.05 else 0.68
-                    _max_gr_c = 0.38 if (_cf >= 0.30 and (_bc_ring >= 0.08 or _near_s3c)) else 0.28
-                    if ((_blue_ct > 0.14 or _teal_ct > 0.18) and _gl_r < 0.06) or _gr_r > _max_gr_c or _rd_r > _max_rd_in:
-                        return False
-                    _min_sur = 0.05 if (_cf >= 0.42 and _rd_wide >= 0.13) else (0.11 if _is_multi else 0.10)
-                    if _rd_sur < _min_sur and _rd_wide < 0.15:
-                        return False
-                    _cl_r = _ii_mean(_ii_color, _by1, _by2, _bx1, _bx2)
-                    _dk_r = _ii_mean(_ii_dark, _by1, _by2, _bx1, _bx2)
-                    _sub_l2 = _sub_l[::2, ::2]
-                    _p10_n, _p90_n = _fast_p10_p90(_sub_l2 if _sub_l2.size >= 16 else _sub_l)
-                    _cnt = _p90_n - _p10_n
-                    if _cnt < 26.0:
-                        return False
-                    if _is_multi and not (_gl_r >= 0.040 or _cl_r >= 0.11 or _dk_r >= 0.095 or _cf >= 0.48 or (_cf >= 0.28 and _bc_ring >= 0.14 and _gl_r >= 0.025)):
-                        return False
-                    if slot_3c_dets and _rectA > 14500 and _cf < 0.62 and not _near_s3c:
-                        return False
-                    if min(_bw, _bh) < 28 and _rectA < 2100 and _gl_r < 0.05 and _ii_mean(_ii_asph, max(0, _by1 - 10), min(H, _by2 + 10), max(0, _bx1 - 10), min(W, _bx2 + 10)) > 0.46:
-                        return False
-                    return True
-
-                # Always parse 3-class YOLO26n slot detector first so car validator can cross-check parking markings (1 bulk GPU->CPU transfer!)
-                if _res_s is not None and _res_s.boxes is not None:
-                    _n_s = len(_res_s.boxes)
-                    neural_slot_3c_raw_count = _n_s
-                    if _n_s > 0:
-                        _s_xyxy = _res_s.boxes.xyxy.detach().cpu().numpy()
-                        _s_cls = _res_s.boxes.cls.detach().cpu().numpy()
-                        _s_conf = _res_s.boxes.conf.detach().cpu().numpy()
-                        for _si in range(_n_s):
-                            _sx1, _sy1 = float(_s_xyxy[_si, 0]), float(_s_xyxy[_si, 1])
-                            _sx2, _sy2 = float(_s_xyxy[_si, 2]), float(_s_xyxy[_si, 3])
-                            slot_3c_dets.append((
-                                int(_s_cls[_si]), _sx1, _sy1, _sx2, _sy2,
-                                0.5 * (_sx1 + _sx2), 0.5 * (_sy1 + _sy2), float(_s_conf[_si])
-                            ))
-                    globals()['_LAST_SLOT_3C_CACHE'] = (_now_perf_s, _thumb_s.copy(), list(slot_3c_dets))
-
-                _base_cands = []
-                if _res_c is not None and _res_c.boxes is not None:
-                    _n_c = len(_res_c.boxes)
-                    neural_car_raw_count = _n_c
-                    if _n_c > 0:
-                        _c_xyxy = _res_c.boxes.xyxy.detach().cpu().numpy()
-                        _c_conf = _res_c.boxes.conf.detach().cpu().numpy()
-                        for _ci in range(_n_c):
-                            _bx1, _by1 = int(round(float(_c_xyxy[_ci, 0]))), int(round(float(_c_xyxy[_ci, 1])))
-                            _bx2, _by2 = int(round(float(_c_xyxy[_ci, 2]))), int(round(float(_c_xyxy[_ci, 3])))
-                            _cf = float(_c_conf[_ci])
-                            if _is_valid_neural_car(_bx1, _by1, _bx2, _by2, _cf, _is_multi=False):
-                                _base_cands.append([max(0, _bx1), max(0, _by1), min(W, _bx2), min(H, _by2), round(min(0.97, max(_cf, 0.45)), 2), 'yolo'])
-
-                _multi_cands = []
-                if _res_cm is not None and _res_cm.boxes is not None:
-                    _n_cm = len(_res_cm.boxes)
-                    neural_car_raw_count += _n_cm
-                    if _n_cm > 0:
-                        _cm_xyxy = _res_cm.boxes.xyxy.detach().cpu().numpy()
-                        _cm_conf = _res_cm.boxes.conf.detach().cpu().numpy()
-                        for _mi in range(_n_cm):
-                            _bx1, _by1 = int(round(float(_cm_xyxy[_mi, 0]))), int(round(float(_cm_xyxy[_mi, 1])))
-                            _bx2, _by2 = int(round(float(_cm_xyxy[_mi, 2]))), int(round(float(_cm_xyxy[_mi, 3])))
-                            _cf = float(_cm_conf[_mi])
-                            if _is_valid_neural_car(_bx1, _by1, _bx2, _by2, _cf, _is_multi=True):
-                                _multi_cands.append([max(0, _bx1), max(0, _by1), min(W, _bx2), min(H, _by2), round(min(0.95, _cf), 2), 'yolo_multi'])
-
-                # Discard wide 2-3-car merged boxes whenever >= 2 distinct smaller individual neural cars sit inside them!
-                _comb_neural = _base_cands + _multi_cands
-                _unmerged_neural = []
-                for _nb in _comb_neural:
-                    _nw, _nh = _nb[2] - _nb[0], _nb[3] - _nb[1]
-                    _na = max(1, _nw * _nh)
-                    if _nw >= 78 and _na >= 7600:
-                        _inner_ctrs = []
-                        for _sb in _comb_neural:
-                            if _sb is _nb:
-                                continue
-                            _sa = max(1, (_sb[2] - _sb[0]) * (_sb[3] - _sb[1]))
-                            if _sa > 0.72 * _na:
-                                continue
-                            _ix = max(0, min(_nb[2], _sb[2]) - max(_nb[0], _sb[0]))
-                            _iy = max(0, min(_nb[3], _sb[3]) - max(_nb[1], _sb[1]))
-                            if (_ix * _iy) / float(_sa) >= 0.45:
-                                _scx_i, _scy_i = 0.5 * (_sb[0] + _sb[2]), 0.5 * (_sb[1] + _sb[3])
-                                if all(math.hypot(_scx_i - ox, _scy_i - oy) >= 22.0 for ox, oy in _inner_ctrs):
-                                    _inner_ctrs.append((_scx_i, _scy_i))
-                        if len(_inner_ctrs) >= 2:
-                            continue
-                    _unmerged_neural.append(_nb)
-
-                _conf_areas = [((_cb[2] - _cb[0]) * (_cb[3] - _cb[1])) for _cb in _unmerged_neural if _cb[4] >= 0.48]
-                if len(_conf_areas) >= 3:
-                    _med_ca = float(np.median(_conf_areas))
-                    _max_lowconf_ca = max(11500.0, 2.35 * _med_ca)
-                    _unmerged_neural = [
-                        _cb for _cb in _unmerged_neural
-                        if not (_cb[4] < 0.58 and ((_cb[2] - _cb[0]) * (_cb[3] - _cb[1])) > _max_lowconf_ca)
-                    ]
-
-                _unmerged_neural.sort(
-                    key=lambda x: (
-                        2 if x[5] == 'yolo' else (1 if (x[2] - x[0]) * (x[3] - x[1]) <= 9500 else 0),
-                        x[4],
-                    ),
-                    reverse=True,
+                _shed_in = _ii_mean(_ii_shed, _by1, _by2, _bx1, _bx2)
+                if _shed_in > 0.14:
+                    return False
+                if _cf < 0.55 and _ii_mean(_ii_shed, max(0, _by1 - 6), min(H, _by2 + 6), max(0, _bx1 - 6), min(W, _bx2 + 6)) > 0.22:
+                    return False
+                _near_s3c = bool(slot_3c_dets) and any(
+                    abs(_scx - _mcx_t) <= max(75.0, _bw * 0.9) and abs(_scy - _mcy_t) <= max(75.0, _bh * 0.9) and _scf >= 0.36
+                    for _, _, _, _, _, _scx, _scy, _scf in slot_3c_dets
                 )
-                _kept_neural = []
-                for _mc in _unmerged_neural:
-                    _ma = max(1, (_mc[2] - _mc[0]) * (_mc[3] - _mc[1]))
-                    _is_dup_m = False
-                    for _ex in _kept_neural:
-                        _ix = max(0, min(_mc[2], _ex[2]) - max(_mc[0], _ex[0]))
-                        _iy = max(0, min(_mc[3], _ex[3]) - max(_mc[1], _ex[1]))
-                        _inter = _ix * _iy
-                        _ea = max(1, (_ex[2] - _ex[0]) * (_ex[3] - _ex[1]))
-                        _cdist = math.hypot(0.5 * (_mc[0] + _mc[2]) - 0.5 * (_ex[0] + _ex[2]), 0.5 * (_mc[1] + _mc[3]) - 0.5 * (_ex[1] + _ex[3]))
-                        _min_w_n = min(_mc[2] - _mc[0], _ex[2] - _ex[0])
-                        _side_by_side_n = (_cdist >= max(24.0, 0.52 * _min_w_n)) and (0.42 <= (_ma / float(_ea)) <= 2.35)
-                        _iou_n_lim = 0.50 if _side_by_side_n else 0.36
-                        _ovm_n_lim = 0.70 if _side_by_side_n else 0.58
-                        if _inter / max(1, _ma + _ea - _inter) > _iou_n_lim or _inter / min(_ma, _ea) > _ovm_n_lim:
-                            _is_dup_m = True
-                            break
-                        if (_ma > 1.45 * _ea and _inter / _ea > 0.32) or (_mc[4] < 0.55 and _ma > 1.35 * _ea and _inter / _ea > 0.22):
-                            _is_dup_m = True
-                            break
-                    if not _is_dup_m:
-                        _kept_neural.append(_mc)
-                raw_cars.extend(_kept_neural)
-            except Exception:
-                pass
+                if _is_multi and _rectA > 24000 and _cf < 0.68:
+                    return False
+                if _is_multi and _rectA > 14500 and _cf < 0.30 and not _near_s3c:
+                    return False
+                if (not _is_multi) and _rectA > 18000 and _cf < 0.72:
+                    return False
+                # Reject giant near-square rooftop / non-car blobs in overview lots
+                if _rectA > 11000 and max(_bw, _bh) / max(1, min(_bw, _bh)) < 1.15 and _cf < 0.75:
+                    return False
+                if max(_bw, _bh) / max(1, min(_bw, _bh)) > 2.55:
+                    return False
+                if is_skid(_bx1, _by1, _bx2 - 1, _by2 - 1, _bw, _bh, _rectA):
+                    return False
+                _sub_l = luma[_by1:_by2, _bx1:_bx2]
+                if _sub_l.size < 36:
+                    return False
+                # O(1) integral checks + bright-concrete vs dark-asphalt motorbike strip guard
+                _gr_r = _ii_mean(_ii_fol, _by1, _by2, _bx1, _bx2)
+                _rd_r = _ii_mean(_ii_road, _by1, _by2, _bx1, _bx2)
+                _ry0, _ry1 = max(0, _by1 - 30), min(H, _by2 + 30)
+                _rx0, _rx1 = max(0, _bx1 - 30), min(W, _bx2 + 30)
+                _sur_tot = max(1, (_ry1 - _ry0) * (_rx1 - _rx0) - _rectA)
+                _sur_rd_px = _ii_sum(_ii_road, _ry0, _ry1, _rx0, _rx1) - _ii_sum(_ii_road, _by1, _by2, _bx1, _bx2)
+                _rd_sur = max(0.0, float(_sur_rd_px) / float(_sur_tot))
+                _ay0, _ay1 = max(0, _by1 - 22), min(H, _by2 + 22)
+                _ax0, _ax1 = max(0, _bx1 - 22), min(W, _bx2 + 22)
+                _ring_tot = max(1, (_ay1 - _ay0) * (_ax1 - _ax0) - _rectA)
+                _bc_ring = max(0.0, float(_ii_sum(_ii_bconc, _ay0, _ay1, _ax0, _ax1) - _ii_sum(_ii_bconc, _by1, _by2, _bx1, _bx2)) / float(_ring_tot))
+                _da_ring = max(0.0, float(_ii_sum(_ii_dasph, _ay0, _ay1, _ax0, _ax1) - _ii_sum(_ii_dasph, _by1, _by2, _bx1, _bx2)) / float(_ring_tot))
+                _da_in = _ii_mean(_ii_dasph, _by1, _by2, _bx1, _bx2)
+                if _has_bright_conc_lot:
+                    if _bc_ring < 0.05 and (_da_ring >= 0.20 or _da_in >= 0.34):
+                        return False
+                    if _bc_ring < 0.12 and _da_ring >= 0.28 and _cf < 0.58 and not _near_s3c:
+                        return False
+                    if _bc_ring < 0.05 and _rd_sur < 0.08:
+                        return False
+                if _is_multi and _cf < 0.26 and not (_near_s3c or _bc_ring >= 0.10 or _rd_sur >= 0.16):
+                    return False
+                if _cf < 0.60 and (not _near_s3c) and _bc_ring < 0.14:
+                    return False
+                _wy0, _wy1 = max(0, _by1 - 68), min(H, _by2 + 68)
+                _wx0, _wx1 = max(0, _bx1 - 68), min(W, _bx2 + 68)
+                _rd_wide = _ii_mean(_ii_road, _wy0, _wy1, _wx0, _wx1)
+                _gl_r = _ii_mean(_ii_glass, max(0, _by1 - 2), min(H, _by2 + 2), max(0, _bx1 - 2), min(W, _bx2 + 2))
+                if _rectA > 12500 and _cf < 0.48 and not (_gl_r >= 0.14 and _gr_r <= 0.12 and _rd_r <= 0.42):
+                    return False
+                if _rd_r > 0.62 and _gl_r < 0.05 and _cf < 0.55:
+                    return False
+                _blue_ct = _ii_mean(_ii_blue_ct, _by1, _by2, _bx1, _bx2)
+                _teal_ct = _ii_mean(_ii_teal_ct, _by1, _by2, _bx1, _bx2)
+                _max_rd_in = 0.78 if _gl_r >= 0.05 else 0.68
+                _max_gr_c = 0.38 if (_cf >= 0.30 and (_bc_ring >= 0.08 or _near_s3c)) else 0.28
+                if ((_blue_ct > 0.14 or _teal_ct > 0.18) and _gl_r < 0.06) or _gr_r > _max_gr_c or _rd_r > _max_rd_in:
+                    return False
+                _min_sur = 0.05 if (_cf >= 0.42 and _rd_wide >= 0.13) else (0.11 if _is_multi else 0.10)
+                if _rd_sur < _min_sur and _rd_wide < 0.15:
+                    return False
+                _cl_r = _ii_mean(_ii_color, _by1, _by2, _bx1, _bx2)
+                _dk_r = _ii_mean(_ii_dark, _by1, _by2, _bx1, _bx2)
+                _sub_l2 = _sub_l[::2, ::2]
+                _p10_n, _p90_n = _fast_p10_p90(_sub_l2 if _sub_l2.size >= 16 else _sub_l)
+                _cnt = _p90_n - _p10_n
+                if _cnt < 26.0:
+                    return False
+                if _is_multi and not (_gl_r >= 0.040 or _cl_r >= 0.11 or _dk_r >= 0.095 or _cf >= 0.48 or (_cf >= 0.28 and _bc_ring >= 0.14 and _gl_r >= 0.025)):
+                    return False
+                if slot_3c_dets and _rectA > 14500 and _cf < 0.62 and not _near_s3c:
+                    return False
+                if min(_bw, _bh) < 28 and _rectA < 2100 and _gl_r < 0.05 and _ii_mean(_ii_asph, max(0, _by1 - 10), min(H, _by2 + 10), max(0, _bx1 - 10), min(W, _bx2 + 10)) > 0.46:
+                    return False
+                return True
 
-            if not raw_cars and globals().get('_TORCH_CAR_MODEL') is None and globals().get('_TORCH_CAR_MULTI_MODEL') is None and not globals().get('_ORT_UNAVAILABLE', False):
-                try:
-                    import onnxruntime as _ort
-                    if '_ORT_CAR_SESS' not in globals():
-                        globals()['_ORT_CAR_SESS'] = None
-                        for _cand_onnx in (
-                            ROOT / 'weights' / 'car_fpv_multialt_yolo26n.onnx',
-                            ROOT / '2_MODELS' / 'weights' / 'car_fpv_multialt_yolo26n.onnx',
-                            ROOT / 'weights' / 'car_yolo26n_baseline.onnx',
-                            ROOT / '2_MODELS' / 'weights' / 'car_yolo26n_baseline.onnx',
-                        ):
-                            if _cand_onnx.is_file():
-                                globals()['_ORT_CAR_SESS'] = _ort.InferenceSession(str(_cand_onnx), providers=['CPUExecutionProvider'])
-                                break
-                    if '_ORT_SLOT_SESS' not in globals():
-                        globals()['_ORT_SLOT_SESS'] = None
-                        for _slot_onnx in (
-                            ROOT / 'weights' / 'parking_slot_yolo26n_best.onnx',
-                            ROOT / '2_MODELS' / 'weights' / 'parking_slot_yolo26n_best.onnx',
-                        ):
-                            if _slot_onnx.is_file():
-                                globals()['_ORT_SLOT_SESS'] = _ort.InferenceSession(str(_slot_onnx), providers=['CPUExecutionProvider'])
-                                break
+            # Validate cars against markings from the very same frame.
+            neural_slot_3c_raw_count = len(markings)
+            for x1, y1, x2, y2, score, cls in markings:
+                slot_3c_dets.append((int(cls), float(x1), float(y1), float(x2), float(y2),
+                                     float((x1 + x2) / 2), float((y1 + y2) / 2), float(score)))
 
-                    _car_sess = globals().get('_ORT_CAR_SESS')
-                    _slot_sess = globals().get('_ORT_SLOT_SESS')
-                    if _car_sess is not None or _slot_sess is not None:
-                        # Letterbox 640x360 -> 640x640 (pad top=140, bottom=140)
-                        _canvas = np.full((640, 640, 3), 114, dtype=np.uint8)
-                        _canvas[140:500, 0:640] = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-                        _blob = (_canvas.transpose(2, 0, 1)[None].astype(np.float32)) / 255.0
-                        _ax = []
-                        _ay = []
-                        _as = []
-                        for _st in (8, 16, 32):
-                            _gsz = 640 // _st
-                            _gy, _gx = np.meshgrid(np.arange(_gsz, dtype=np.float32) + 0.5, np.arange(_gsz, dtype=np.float32) + 0.5, indexing='ij')
-                            _ax.append(_gx.reshape(-1))
-                            _ay.append(_gy.reshape(-1))
-                            _as.append(np.full(_gsz * _gsz, _st, dtype=np.float32))
-                        _ax = np.concatenate(_ax)
-                        _ay = np.concatenate(_ay)
-                        _as = np.concatenate(_as)
-                        _bins = np.arange(16, dtype=np.float32)
+            neural_car_raw_count = len(base_cars) + len(multi_cars)
+            _base_cands, _multi_cands = [], []
+            for candidates, out, multi in ((base_cars, _base_cands, False), (multi_cars, _multi_cands, True)):
+                for row in candidates:
+                    x1, y1, x2, y2 = (round(float(v)) for v in row[:4])
+                    conf = float(row[4])
+                    if _is_valid_neural_car(x1, y1, x2, y2, conf, multi):
+                        score = min(.95, conf) if multi else min(.97, max(.45, conf))
+                        out.append([max(0, x1), max(0, y1), min(W, x2), min(H, y2),
+                                    round(score, 2), 'yolo_multi' if multi else 'yolo'])
 
-                        if _car_sess is not None:
-                            _b_s8, _c_s8, _b_s16, _c_s16, _b_s32, _c_s32 = _car_sess.run(None, {'images': _blob})
-                            _rb = np.concatenate([_b_s8.reshape(1, 64, -1), _b_s16.reshape(1, 64, -1), _b_s32.reshape(1, 64, -1)], axis=2)
-                            _rc = np.concatenate([_c_s8.reshape(1, -1, 6400), _c_s16.reshape(1, -1, 1600), _c_s32.reshape(1, -1, 400)], axis=2)
-                            _sc = 1.0 / (1.0 + np.exp(-np.clip(_rc[0, 0], -30.0, 30.0)))
-                            _m = _sc >= 0.36
-                            if np.any(_m):
-                                _dfl = _rb[0, :, _m].reshape(-1, 4, 16)
-                                _dfl_e = np.exp(_dfl - _dfl.max(axis=2, keepdims=True))
-                                _dist = (_dfl_e / _dfl_e.sum(axis=2, keepdims=True)) @ _bins
-                                _x1 = np.clip((_ax[_m] - _dist[:, 0]) * _as[_m], 0, 640)
-                                _y1 = np.clip((_ay[_m] - _dist[:, 1]) * _as[_m] - 140.0, 0, 360)
-                                _x2 = np.clip((_ax[_m] + _dist[:, 2]) * _as[_m], 0, 640)
-                                _y2 = np.clip((_ay[_m] + _dist[:, 3]) * _as[_m] - 140.0, 0, 360)
-                                _s_m = _sc[_m]
-                                _ord = _s_m.argsort()[::-1]
-                                _keep = []
-                                while _ord.size > 0:
-                                    _i = _ord[0]
-                                    _keep.append(_i)
-                                    if _ord.size == 1:
-                                        break
-                                    _rest = _ord[1:]
-                                    _xx1 = np.maximum(_x1[_i], _x1[_rest])
-                                    _yy1 = np.maximum(_y1[_i], _y1[_rest])
-                                    _xx2 = np.minimum(_x2[_i], _x2[_rest])
-                                    _yy2 = np.minimum(_y2[_i], _y2[_rest])
-                                    _inter = np.maximum(0.0, _xx2 - _xx1) * np.maximum(0.0, _yy2 - _yy1)
-                                    _a_i = (_x2[_i] - _x1[_i]) * (_y2[_i] - _y1[_i])
-                                    _a_r = (_x2[_rest] - _x1[_rest]) * (_y2[_rest] - _y1[_rest])
-                                    _iou = _inter / (_a_i + _a_r - _inter + 1e-6)
-                                    _ord = _rest[_iou <= 0.45]
-                                neural_car_raw_count = len(_keep)
-                                for _ki in _keep:
-                                    _bx1, _by1, _bx2, _by2 = int(round(_x1[_ki])), int(round(_y1[_ki])), int(round(_x2[_ki])), int(round(_y2[_ki]))
-                                    _cf = float(_s_m[_ki])
-                                    _bw, _bh = _bx2 - _bx1, _by2 - _by1
-                                    _rectA = _bw * _bh
-                                    if 20 <= _bw <= 390 and 20 <= _bh <= 230 and 520 <= _rectA <= 48000 and max(_bw, _bh) >= 36:
-                                        if max(_bw, _bh) / max(1, min(_bw, _bh)) <= 3.20 and not is_skid(_bx1, _by1, _bx2 - 1, _by2 - 1, _bw, _bh, _rectA):
-                                            if not (np.any(is_black_border[:, :35]) and (_bx1 >= 548 or (_by1 >= 220 and _by2 >= 290))):
-                                                _sub_l = luma[max(0,_by1):min(H,_by2), max(0,_bx1):min(W,_bx2)]
-                                                _gl_r = float(glass_mask[max(0,_by1-2):min(H,_by2+2), max(0,_bx1-2):min(W,_bx2+2)].mean())
-                                                _gr_r = float(grass_mask[max(0,_by1):min(H,_by2), max(0,_bx1):min(W,_bx2)].mean())
-                                                _rd_s = float(road_mask[max(0,_by1-24):min(H,_by2+24), max(0,_bx1-24):min(W,_bx2+24)].mean())
-                                                if _sub_l.size > 0 and _gr_r <= 0.18 and _rd_s >= 0.12 and _gl_r >= 0.06:
-                                                    _p10_n, _p90_n = _fast_p10_p90(_sub_l)
-                                                    _cnt = _p90_n - _p10_n
-                                                    if _cnt >= 52.0 and (_cf >= 0.72 or (_cf >= 0.52 and _gl_r >= 0.12 and _cnt >= 75.0)):
-                                                        raw_cars.append([_bx1, _by1, _bx2, _by2, round(min(0.97, _cf), 2), 'yolo'])
+            # Discard wide 2-3-car merged boxes whenever >= 2 distinct smaller individual neural cars sit inside them!
+            _comb_neural = _base_cands + _multi_cands
+            _unmerged_neural = []
+            for _nb in _comb_neural:
+                _nw, _nh = _nb[2] - _nb[0], _nb[3] - _nb[1]
+                _na = max(1, _nw * _nh)
+                if _nw >= 78 and _na >= 7600:
+                    _inner_ctrs = []
+                    for _sb in _comb_neural:
+                        if _sb is _nb:
+                            continue
+                        _sa = max(1, (_sb[2] - _sb[0]) * (_sb[3] - _sb[1]))
+                        if _sa > 0.72 * _na:
+                            continue
+                        _ix = max(0, min(_nb[2], _sb[2]) - max(_nb[0], _sb[0]))
+                        _iy = max(0, min(_nb[3], _sb[3]) - max(_nb[1], _sb[1]))
+                        if (_ix * _iy) / float(_sa) >= 0.45:
+                            _scx_i, _scy_i = 0.5 * (_sb[0] + _sb[2]), 0.5 * (_sb[1] + _sb[3])
+                            if all(math.hypot(_scx_i - ox, _scy_i - oy) >= 22.0 for ox, oy in _inner_ctrs):
+                                _inner_ctrs.append((_scx_i, _scy_i))
+                    if len(_inner_ctrs) >= 2:
+                        continue
+                _unmerged_neural.append(_nb)
 
-                        if _slot_sess is not None:
-                            _, _sc8, _, _sc16, _, _sc32 = _slot_sess.run(None, {'images': _blob})
-                            _rc_s = np.concatenate([_sc8.reshape(1, 3, -1), _sc16.reshape(1, 3, -1), _sc32.reshape(1, 3, -1)], axis=2)[0]
-                            _prob_s = 1.0 / (1.0 + np.exp(-np.clip(_rc_s, -30.0, 30.0)))
-                            neural_slot_3c_raw_count = int(np.count_nonzero(_prob_s.max(axis=0) >= 0.25))
-                except Exception:
-                    globals()['_ORT_UNAVAILABLE'] = True
+            _conf_areas = [((_cb[2] - _cb[0]) * (_cb[3] - _cb[1])) for _cb in _unmerged_neural if _cb[4] >= 0.48]
+            if len(_conf_areas) >= 3:
+                _med_ca = float(np.median(_conf_areas))
+                _max_lowconf_ca = max(11500.0, 2.35 * _med_ca)
+                _unmerged_neural = [
+                    _cb for _cb in _unmerged_neural
+                    if not (_cb[4] < 0.58 and ((_cb[2] - _cb[0]) * (_cb[3] - _cb[1])) > _max_lowconf_ca)
+                ]
+
+            _unmerged_neural.sort(
+                key=lambda x: (
+                    2 if x[5] == 'yolo' else (1 if (x[2] - x[0]) * (x[3] - x[1]) <= 9500 else 0),
+                    x[4],
+                ),
+                reverse=True,
+            )
+            _kept_neural = []
+            for _mc in _unmerged_neural:
+                _ma = max(1, (_mc[2] - _mc[0]) * (_mc[3] - _mc[1]))
+                _is_dup_m = False
+                for _ex in _kept_neural:
+                    _ix = max(0, min(_mc[2], _ex[2]) - max(_mc[0], _ex[0]))
+                    _iy = max(0, min(_mc[3], _ex[3]) - max(_mc[1], _ex[1]))
+                    _inter = _ix * _iy
+                    _ea = max(1, (_ex[2] - _ex[0]) * (_ex[3] - _ex[1]))
+                    _cdist = math.hypot(0.5 * (_mc[0] + _mc[2]) - 0.5 * (_ex[0] + _ex[2]), 0.5 * (_mc[1] + _mc[3]) - 0.5 * (_ex[1] + _ex[3]))
+                    _min_w_n = min(_mc[2] - _mc[0], _ex[2] - _ex[0])
+                    _side_by_side_n = (_cdist >= max(24.0, 0.52 * _min_w_n)) and (0.42 <= (_ma / float(_ea)) <= 2.35)
+                    _iou_n_lim = 0.50 if _side_by_side_n else 0.36
+                    _ovm_n_lim = 0.70 if _side_by_side_n else 0.58
+                    if _inter / max(1, _ma + _ea - _inter) > _iou_n_lim or _inter / min(_ma, _ea) > _ovm_n_lim:
+                        _is_dup_m = True
+                        break
+                    if (_ma > 1.45 * _ea and _inter / _ea > 0.32) or (_mc[4] < 0.55 and _ma > 1.35 * _ea and _inter / _ea > 0.22):
+                        _is_dup_m = True
+                        break
+                if not _is_dup_m:
+                    _kept_neural.append(_mc)
+            raw_cars.extend(_kept_neural)
 
             # Gate legacy CV car channels when neural Dual-YOLO26n already mapped the parking lot
             # (eliminates rooftop/balcony/distant-wall false positives while preserving 100% CV fallback when neural finds 0 cars)
@@ -5627,6 +5386,9 @@ def create_web_app(
                     and _kc_areas[len(_kc_areas) // 2] <= 11500
                 ):
                     is_overview_lot = True
+            # Estimate long edges locally. A single lot-wide tilt is unreliable for
+            # a wide-angle camera, especially for opposite rows near the borders.
+            edges = VehicleEdges(luma_u8, valid_x_min, valid_x_max) if kept_cars else None
             raw_car_orient = []
             for idx_c, c in enumerate(kept_cars):
                 x1, y1, x2, y2, conf, ch = c
@@ -5688,7 +5450,11 @@ def create_web_app(
                 if vy < 0 or (abs(vy) < 1e-4 and vx < 0):
                     vx, vy = -vx, -vy
                 is_clipped_box = (y1 <= 8 or y2 >= H - 8 or x1 <= valid_x_min + 8 or x2 >= valid_x_max - 8)
+                edge_axis = edges.axis(mcx, mcy, bw, bh, vx, vy)
+                if edge_axis:
+                    vx, vy = edge_axis
                 raw_car_orient.append({
+                    'edge_axis': edge_axis,
                     'mcx': mcx, 'mcy': mcy, 'bw': bw, 'bh': bh, 'area': bw * bh,
                     'vx': vx, 'vy': vy, 'elong': elong, 'xs_f': xs_f, 'ys_f': ys_f,
                     'is_clipped': is_clipped_box,
@@ -5949,6 +5715,9 @@ def create_web_app(
                             vx, vy = -vx, -vy
                         wx, wy = vy, -vx
 
+                if info_c['edge_axis'] is not None:
+                    vx, vy = info_c['edge_axis']
+                    wx, wy = vy, -vx
                 du = (xs_f - mcx) * wx + (ys_f - mcy) * wy
                 dv = (xs_f - mcx) * vx + (ys_f - mcy) * vy
 
@@ -6095,17 +5864,8 @@ def create_web_app(
                         final_kept_cars.append(list(c))
                     continue
 
-                c_up = list(c)
-                if ch not in ('yolo', 'yolo_multi'):
-                    cx_min = max(2, int(min(p[0] for p in pts_640_car)))
-                    cy_min = max(2, int(min(p[1] for p in pts_640_car)))
-                    cx_max = min(W - 2, int(max(p[0] for p in pts_640_car)))
-                    cy_max = min(H - 2, int(max(p[1] for p in pts_640_car)))
-                    c_up[0] = min(c_up[0], cx_min)
-                    c_up[1] = min(c_up[1], cy_min)
-                    c_up[2] = max(c_up[2], cx_max)
-                    c_up[3] = max(c_up[3], cy_max)
-                final_kept_cars.append(c_up)
+                # A vehicle and its inferred bay have different extents.
+                final_kept_cars.append(list(c))
 
                 computed_slots.append({
                     'slot_index': len(computed_slots),
@@ -7347,6 +7107,14 @@ def create_web_app(
                 _bx1_f = max(_bx0_f + 1, min(W, int(math.ceil(max(p[0] for p in _pts_f) / scaleX))))
                 _by0_f = max(0, min(H - 1, int(min(p[1] for p in _pts_f) / scaleY)))
                 _by1_f = max(_by0_f + 1, min(H, int(math.ceil(max(p[1] for p in _pts_f) / scaleY))))
+                # At an image corner two sides are missing. Keep the vehicle
+                # but do not infer a full bay from a truncated, near-square patch.
+                cut_x = _bx0_f <= valid_x_min + 3 or _bx1_f >= valid_x_max - 3
+                cut_y = _by0_f <= valid_y_min + 3 or _by1_f >= valid_y_max - 3
+                if cut_x and cut_y:
+                    lengths = np.linalg.norm(np.diff(np.array(_pts_f + [_pts_f[0]]), axis=0), axis=1)
+                    if max(lengths) < 1.4 * min(lengths):
+                        continue
                 if _has_black_border and _ii_mean(_ii_blk, _by0_f, _by1_f, _bx0_f, _bx1_f) > 0.15:
                     continue
                 if _ii_mean(_ii_fol, _by0_f, _by1_f, _bx0_f, _bx1_f) > 0.38:
@@ -7384,6 +7152,8 @@ def create_web_app(
             }
         kept_cars, computed_slots, paint_cnt, neural_car_cnt, neural_slot_cnt, scene_guard_eval, active_b640 = raw_det_res
         computed_slots = _split_oversized_wide_slots(computed_slots)
+        # Finalize polygons before assigning cars. Trimming after matching can change occupancy.
+        computed_slots = _enforce_slot_non_overlap_iou(computed_slots, max_iou=0.003)
 
         # Scale kept_cars from 640x360 to 1280x720 and associate strictly 1-to-1 via ground footprint + Hungarian algorithm
         car_scale_x = 1280.0 / 640.0
@@ -7469,8 +7239,7 @@ def create_web_app(
             s_item.setdefault("out_of_bounds", False)
             s_item.setdefault("association_ambiguous", False)
 
-        computed_slots = _filter_aisle_protruding_slots(computed_slots)
-        clean_slots = _enforce_slot_non_overlap_iou(computed_slots, max_iou=0.10)
+        clean_slots = _filter_aisle_protruding_slots(computed_slots)
         # Scale BOTH slots and vehicles consistently into original frame coordinates (w_orig x h_orig) and clamp inside frame
         sx_slot = w_orig / 1280.0
         sy_slot = h_orig / 720.0
@@ -7520,7 +7289,7 @@ def create_web_app(
             "occupied_slots": occ_slots_cnt,
             "paint_marks_count": paint_cnt,
             "scene_guard": scene_guard_eval,
-            "model_engine": "pytorch_dual_yolo26n_v3",
+            "model_engine": _PRELOAD_STATE.get("engine", "scene_guard"),
             "neural_car_raw_count": neural_car_cnt,
             "neural_slot_3c_raw_count": neural_slot_cnt,
             "exec_ms": round((_time.perf_counter() - t0) * 1000.0, 2),
@@ -7758,44 +7527,11 @@ def create_web_app(
     def api_warmup_status() -> Dict[str, Any]:
         """Trạng thái nạp sẵn model AI (frontend dùng để biết khi nào suy luận tức thì)."""
         start_model_preload_once()
-        return {"status": "ok", **_PRELOAD_STATE}
-
-    def _full_pipeline_warm() -> None:
-        """Sau khi nạp model: chạy thử toàn bộ pipeline (OpenCV + NumPy + YOLO) vài lần để frame thật đầu tiên không bị chậm."""
-        import time as _tw
-        try:
-            import base64 as _b64
-            import cv2 as _cv
-            import numpy as _np
-            while not _PRELOAD_STATE["ready"]:
-                _tw.sleep(0.1)
-            cand = None
-            for _base in (ROOT / "5_DATASETS" / "datasets" / "fpv_parking" / "images" / "val", ROOT / "5_DATASETS"):
-                if _base.is_dir():
-                    for _p in sorted(_base.rglob("*.jpg"))[:1]:
-                        cand = _p
-                        break
-                if cand:
-                    break
-            if cand is not None:
-                _im = _cv.imdecode(_np.fromfile(str(cand), dtype=_np.uint8), _cv.IMREAD_COLOR)
-            else:
-                _im = _np.full((360, 640, 3), 150, dtype=_np.uint8)
-            _im = _cv.resize(_im, (640, 360), interpolation=_cv.INTER_AREA)
-            _jpg = _b64.b64encode(_cv.imencode(".jpg", _im, [int(_cv.IMWRITE_JPEG_QUALITY), 72])[1].tobytes()).decode("ascii")
-            for _ in range(1):
-                if int(globals().get("_INFER_FRAME_SEQ", 0)) > 0:
-                    break
-                _infer_dual_from_bgr(_im)
-            globals()['_LAST_SLOT_3C_CACHE'] = None
-            _PRELOAD_STATE["pipeline_warm"] = True
-        except Exception as _exc:  # noqa: BLE001
-            _PRELOAD_STATE["pipeline_warm"] = False
-            _PRELOAD_STATE["warm_error"] = str(_exc)[:160]
+        state = _PRELOAD_STATE.copy()
+        return {"status": "error" if state["error"] else ("ok" if state["ready"] else "loading"), **state}
 
     if os.environ.get("DSMART_NO_PRELOAD", "") != "1":
         start_model_preload_once()
-        threading.Thread(target=_full_pipeline_warm, name="dsmart-pipeline-warm", daemon=True).start()
     return app
 
 
@@ -7854,6 +7590,11 @@ def main() -> None:
     print("  D-SMART-PARK-WEB PUBLIC SERVER (PHAN QUYEN RBAC: CHI ADMIN DIEU KHIEN)")
     print("=" * 76)
     print(f"  * May chu dang lang nghe tren tat ca cong mang: {args.host}:{args.port}")
+    if os.environ.get("DSMART_CLOUD_MODE") == "1":
+        for key in ("DSMART_ADMIN_PASSWORD", "DSMART_VIEWER_PASSWORD", "K230_DEVICE_KEY"):
+            value = os.getenv(key, "").strip()
+            if len(value) < 8 or value.startswith("CHANGE_ME") or value in ("admin123", "viewer123", "K230-EDGE-KEY-2026"):
+                raise SystemExit(f"Cần đặt giá trị riêng cho {key} trước khi chạy cloud.")
     if is_cloud_env:
         print("  * Cloud Production Mode              : ACTIVE (HTTPS/WSS reverse proxy)")
         print("  * Healthcheck endpoint               : /healthz")

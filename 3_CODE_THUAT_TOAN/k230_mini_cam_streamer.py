@@ -23,7 +23,11 @@ Cách chạy giả lập / kiểm thử ngay trên Windows PC:
   - `python k230_mini_cam_streamer.py --simulate --mode hybrid_event --server http://127.0.0.1:8000`
 """
 
-import base64
+import os
+try:
+    import base64
+except ImportError:
+    import ubinascii as base64
 import gc
 import json
 import math
@@ -48,14 +52,14 @@ except ImportError:
 # ==============================================================================
 # CẤU HÌNH MẶC ĐỊNH CHO BO MẠCH CANMV K230 MINI
 # ==============================================================================
-WEB_SERVER_URL = "http://10.50.1.33:8000"  # IP máy tính chạy Web (tự động cập nhật qua UDP 8888 khi đổi Wi-Fi!)
+WEB_SERVER_URL = ""
 AUTO_DISCOVER_UDP_PORT = 8888                 # Tự động tìm IP Web Server trong mạng LAN/Wi-Fi (không cần sửa tay khi đổi mạng)
-WIFI_SSID = "Robotics"                                # BẮT BUỘC điền tên Wi-Fi 2.4GHz (vd: "Robotics") khi lưu thành main.py chạy nguồn UAV!
-WIFI_PASSWORD = "khcn@2027"                            # Mật khẩu Wi-Fi (để "" nếu Wi-Fi mở không mật khẩu)
-WIFI_PROFILES = [("iPhone", "123456789")]     # Danh sách Wi-Fi 2.4GHz dự phòng (tự động ưu tiên mạng đang quét được)
+WIFI_SSID = ""
+WIFI_PASSWORD = ""
+WIFI_PROFILES = []
 STANDALONE_BOOT_DELAY_MS = 1500               # Chờ ổn định nguồn BEC 5V UAV & chip Wi-Fi K230 khi cấp nguồn độc lập
 STANDALONE_RETRY_WIFI = True                  # Tự động thử lại Wi-Fi liên tục khi khởi động trên nguồn UAV (không bỏ cuộc sau 1 lần!)
-DEVICE_KEY = "K230-EDGE-KEY-2026"
+DEVICE_KEY = ""
 BOARD_ID = "canmv-k230-mini-01"
 
 # Chế độ mặc định: "stream_and_telemetry" | "hybrid_event" | "telemetry_only" | "raw_mjpeg"
@@ -132,6 +136,21 @@ MAVLINK_UART_ID = 1
 MAVLINK_UART_TX_PIN = 3
 MAVLINK_UART_RX_PIN = 4
 MAVLINK_UART_BAUD = 57600
+
+# Keep deploy-specific values on the SD card, outside Git.
+try:
+    import k230_local as _local
+except ImportError:
+    _local = None
+if _local is not None:
+    WIFI_SSID = _local.WIFI_SSID
+    WIFI_PASSWORD = _local.WIFI_PASSWORD
+    WEB_SERVER_URL = _local.WEB_SERVER_URL.strip().rstrip("/")
+    DEVICE_KEY = _local.DEVICE_KEY.strip()
+    OPERATING_MODE = getattr(_local, "OPERATING_MODE", OPERATING_MODE)
+    MAVLINK_UART_BAUD = getattr(_local, "MAVLINK_UART_BAUD", MAVLINK_UART_BAUD)
+    BOARD_ID = getattr(_local, "BOARD_ID", BOARD_ID)
+
 
 # ==============================================================================
 # BẢNG ĐIỀU KHIỂN BẬT/TẮT 2 KÊNH ĐỘC LẬP (dùng 1 trong 2 hoặc cả 2 cùng hoạt động)
@@ -2011,9 +2030,13 @@ def _socket_send_all(sock, data):
     total = len(data)
     sent = 0
     send_fn = sock.send if hasattr(sock, "send") else sock.write
+    stalls = 0
     while sent < total:
         n = send_fn(mv[sent:])
         if n is None:
+            stalls += 1
+            if stalls > 100:
+                raise OSError("Socket write stalled")
             if hasattr(time, "sleep_ms"):
                 time.sleep_ms(2)
             else:
@@ -2022,6 +2045,7 @@ def _socket_send_all(sock, data):
         if n <= 0:
             raise OSError("socket send returned 0")
         sent += n
+        stalls = 0
 
 
 def _decode_chunked_body(raw_body):
@@ -2232,10 +2256,10 @@ def _open_k230_tcp_socket(host, port, use_tls=False, timeout=3.0):
         if ssl_mod is None:
             s.close()
             raise RuntimeError("Missing ssl/ussl module for HTTPS/WSS")
-        try:
+        if hasattr(ssl_mod, "create_default_context"):
+            s = ssl_mod.create_default_context().wrap_socket(s, server_hostname=host)
+        else:
             s = ssl_mod.wrap_socket(s, server_hostname=host)
-        except TypeError:
-            s = ssl_mod.wrap_socket(s)
     return s
 
 
@@ -2377,9 +2401,9 @@ class _K230CloudH264WsPusher:
         self.use_tls, self.host, self.port, base_path = _parse_http_url(norm + "/ws/k230/ingest_h264")
         prefix = "" if base_path == "/ws/k230/ingest_h264" else base_path.rstrip("/")
         if prefix.endswith("/ws/k230/ingest_h264"):
-            self.path = prefix + ("?key=%s" % self.device_key)
+            self.path = prefix
         else:
-            self.path = "/ws/k230/ingest_h264?key=%s" % self.device_key
+            self.path = "/ws/k230/ingest_h264"
         self.host_hdr = _format_host_header(self.host, self.port, self.use_tls)
 
     def close(self):
@@ -2558,11 +2582,13 @@ class _K230MavlinkWsBridge:
         self.backoff_until = 0.0
         self.last_err_log_ts = 0.0
         self.seen_mavlink = False
+        self.rx_buf = b""
+        self.last_step = None
         self.tx_buf = bytearray()
         self.tx_packets = 0
         self.rx_packets = 0
         self.update_server_url(server_url)
-        if self.uart is None and K230_HARDWARE:
+        if self.uart is None and (K230_HARDWARE or OPERATING_MODE == "mavlink_only"):
             self._init_uart()
 
     def _init_uart(self):
@@ -2571,11 +2597,11 @@ class _K230MavlinkWsBridge:
             fp = FPIOA()
             tx_fn = getattr(fp, "UART%d_TXD" % self.uart_id, None)
             rx_fn = getattr(fp, "UART%d_RXD" % self.uart_id, None)
-            if tx_fn is not None:
-                fp.set_function(self.tx_pin, tx_fn)
-            if rx_fn is not None:
-                fp.set_function(self.rx_pin, rx_fn)
-            self.uart = UART(self.uart_id, baudrate=self.baud)
+            if tx_fn is None or rx_fn is None:
+                raise RuntimeError("FPIOA UART TX/RX unavailable")
+            fp.set_function(self.tx_pin, tx_fn)
+            fp.set_function(self.rx_pin, rx_fn)
+            self.uart = UART(getattr(UART, "UART%d" % self.uart_id, self.uart_id), self.baud)
             self.uart_ok = True
             _k230_boot_log("[K230-MAV] UART%d READY (TX=GPIO%d, RX=GPIO%d, baud=%d)" % (
                 self.uart_id, self.tx_pin, self.rx_pin, self.baud
@@ -2597,10 +2623,13 @@ class _K230MavlinkWsBridge:
         self.use_tls, self.host, self.port, base_path = _parse_http_url(norm + "/ws/k230/mavlink")
         prefix = "" if base_path == "/ws/k230/mavlink" else base_path.rstrip("/")
         ep = prefix if prefix.endswith("/ws/k230/mavlink") else "/ws/k230/mavlink"
-        self.path = "%s?key=%s&baud=%d&board_id=%s" % (ep, self.device_key, self.baud, self.board_id)
+        self.path = "%s?baud=%d&board_id=%s" % (ep, self.baud, self.board_id)
         self.host_hdr = _format_host_header(self.host, self.port, self.use_tls)
 
     def close(self):
+        self.rx_buf = b""
+        self.tx_buf = bytearray()
+        self.seen_mavlink = False
         if self.sock is not None:
             try:
                 self.sock.close()
@@ -2610,48 +2639,43 @@ class _K230MavlinkWsBridge:
 
     def _pack_ws_frame(self, payload, opcode=0x82):
         n = len(payload)
-        if n < 126:
-            hdr = bytes([opcode, 0x80 | n, 0, 0, 0, 0])
-        elif n < 65536:
-            hdr = bytes([opcode, 0x80 | 126, (n >> 8) & 0xFF, n & 0xFF, 0, 0, 0, 0])
-        else:
-            hdr = bytes([
-                opcode,
-                0x80 | 127,
-                0, 0, 0, 0,
-                (n >> 24) & 0xFF, (n >> 16) & 0xFF, (n >> 8) & 0xFF, n & 0xFF,
-                0, 0, 0, 0,
-            ])
-        return hdr + payload
+        if n > 65535:
+            raise ValueError("MAVLink WS frame too long")
+        hdr = bytes([opcode, 128 | n]) if n < 126 else bytes([opcode, 254, n >> 8, n & 255])
+        mask = os.urandom(4)
+        data = bytearray(payload)
+        for i in range(n):
+            data[i] ^= mask[i & 3]
+        return hdr + mask + bytes(data)
 
     def _connect_ws(self):
+        if not self.device_key or "\r" in self.device_key or "\n" in self.device_key:
+            raise ValueError("Missing/invalid DEVICE_KEY")
         s = _open_k230_tcp_socket(self.host, self.port, use_tls=self.use_tls, timeout=3.5)
+        self.sock = s
+        try:
+            import binascii
+        except ImportError:
+            import ubinascii as binascii
+        nonce = binascii.b2a_base64(os.urandom(16)).strip().decode()
         hs = (
-            "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nX-K230-Device-Key: %s\r\n\r\n"
-            % (self.path, self.host_hdr, self.device_key)
+            "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nX-K230-Device-Key: %s\r\n\r\n"
+            % (self.path, self.host_hdr, nonce, self.device_key)
         ).encode("ascii")
         _socket_send_all(s, hs)
         resp = b""
-        if hasattr(s, "recv"):
-            while b"\r\n\r\n" not in resp and len(resp) < 4096:
-                chunk = s.recv(512)
-                if not chunk:
-                    break
-                resp += chunk
-        else:
-            while len(resp) < 4096:
-                ln = s.readline()
-                if not ln:
-                    break
-                resp += ln
-                if ln == b"\r\n" or ln == b"\n":
-                    break
+        while b"\r\n\r\n" not in resp and len(resp) < 4096:
+            chunk = s.recv(512) if hasattr(s, "recv") else s.readline()
+            if not chunk:
+                break
+            resp += chunk
+        parts = resp.split(b"\r\n\r\n", 1)
         first_ln = resp.split(b"\r\n", 1)[0]
-        if b"101" not in first_ln:
-            s.close()
+        if len(parts) != 2 or first_ln.split()[1:2] != [b"101"]:
             raise RuntimeError("MAV WS handshake failed: %s" % first_ln)
-        self.sock = s
-        _k230_boot_log("[K230-MAV-WS] Da noi cau MAVLink -> %s" % self.host)
+        # TCP may coalesce the first binary frames and the upgrade response.
+        self.rx_buf = parts[1]
+        _k230_boot_log("[K230-MAV-WS] WS ready -> %s, waiting for FC HEARTBEAT" % self.host)
 
     def _has_ws_readable(self):
         if self.sock is None:
@@ -2677,58 +2701,47 @@ class _K230MavlinkWsBridge:
     def _try_recv_ws_frame(self):
         if self.sock is None:
             return None, None
-        has_nb = hasattr(self.sock, "recv") and hasattr(self.sock, "settimeout")
-        if has_nb:
-            try:
-                self.sock.settimeout(0.0)
-                h2 = self.sock.recv(2)
-            except Exception:
+        # Keep incomplete frames across steps. Never block UART draining for a TCP fragment.
+        for attempt in range(4):
+            data = self.rx_buf
+            if len(data) >= 2:
+                if not (data[0] & 128) or data[1] & 128:
+                    raise ValueError("Unsupported MAV WS frame")
+                n = data[1] & 127
+                if n == 127:
+                    raise ValueError("Oversize MAV WS frame")
+                off = 4 if n == 126 else 2
+                if len(data) >= off:
+                    if off == 4:
+                        n = (data[2] << 8) | data[3]
+                    if len(data) >= off + n:
+                        self.rx_buf = data[off+n:]
+                        return data[0] & 15, data[off:off+n]
+            if attempt == 3 or not self._has_ws_readable():
+                break
+            sock = self.sock
+            if hasattr(sock, "recv") and hasattr(sock, "settimeout"):
                 try:
-                    self.sock.settimeout(3.5)
-                except Exception:
-                    pass
-                return None, None
-            if not h2:
+                    sock.settimeout(0.0)
+                    chunk = sock.recv(4096)
+                except OSError as err:
+                    if (err.args and err.args[0] in (11, 35, 10035)):
+                        break
+                    if (err.args and err.args[0] in (2, 110, 116, -26880)) or "timed out" in str(err):
+                        break
+                    raise
+                finally:
+                    sock.settimeout(1.5)
+            else:
+                # MicroPython TLS read(n) can wait for all n bytes. Read just the missing part.
+                want = 2 if len(data) < 2 else (off if len(data) < off else off + n)
+                chunk = sock.read(min(4096, want - len(data))) if not hasattr(sock, "recv") else sock.recv(4096)
+            if chunk is None:
+                break
+            if not chunk:
                 raise EOFError("WS EOF")
-            if len(h2) == 1:
-                self.sock.settimeout(0.5)
-                h2 = h2 + _sock_read_exact(self.sock, 1)
-            self.sock.settimeout(1.5)
-        else:
-            if not self._has_ws_readable():
-                return None, None
-            h2 = _sock_read_exact(self.sock, 2)
-            if len(h2) < 2:
-                raise EOFError("WS EOF")
-
-        op = h2[0] & 0x0F
-        masked = bool(h2[1] & 0x80)
-        plen = h2[1] & 0x7F
-        if plen == 126:
-            ext = _sock_read_exact(self.sock, 2)
-            if len(ext) < 2:
-                raise EOFError("WS len EOF")
-            plen = (ext[0] << 8) | ext[1]
-        elif plen == 127:
-            ext8 = _sock_read_exact(self.sock, 8)
-            if len(ext8) < 8:
-                raise EOFError("WS len8 EOF")
-            plen = ((ext8[4] << 24) | (ext8[5] << 16) | (ext8[6] << 8) | ext8[7])
-        mask_k = _sock_read_exact(self.sock, 4) if masked else b""
-        payload = _sock_read_exact(self.sock, plen) if plen > 0 else b""
-        if len(payload) < plen:
-            raise EOFError("WS payload EOF")
-        if masked and len(mask_k) == 4 and plen > 0:
-            unm = bytearray(plen)
-            for i_m in range(plen):
-                unm[i_m] = payload[i_m] ^ mask_k[i_m & 3]
-            payload = bytes(unm)
-        if has_nb:
-            try:
-                self.sock.settimeout(3.5)
-            except Exception:
-                pass
-        return op, payload
+            self.rx_buf += chunk
+        return None, None
 
     def _poll_uart_rx(self):
         if (not self.uart_ok) or self.uart is None:
@@ -2740,7 +2753,7 @@ class _K230MavlinkWsBridge:
         if not avail:
             return
         try:
-            chunk = self.uart.read(512) if hasattr(self.uart, "read") else None
+            chunk = self.uart.read(min(512, avail) if hasattr(self.uart, "any") else 512)
         except TypeError:
             chunk = self.uart.read()
         except Exception:
@@ -2758,12 +2771,20 @@ class _K230MavlinkWsBridge:
                 self.tx_buf.extend(raw)
 
     def step(self):
+        now = time.ticks_ms() if hasattr(time, "ticks_ms") else int(time.time() * 1000)
+        if self.last_step is not None and self.sock:
+            delay = time.ticks_diff(now, self.last_step) if hasattr(time, "ticks_diff") else now - self.last_step
+            if delay > 4000:
+                # Drop queued control bytes after an extended camera/network stall.
+                self.close()
+        self.last_step = now
         self._poll_uart_rx()
         if (not self.seen_mavlink) or (not self.host):
             return False
         now_s = time.ticks_ms() / 1000.0 if hasattr(time, "ticks_ms") else time.time()
         if self.sock is None:
             if now_s < self.backoff_until:
+                self.tx_buf = bytearray()
                 return False
             try:
                 self._connect_ws()
@@ -2787,8 +2808,19 @@ class _K230MavlinkWsBridge:
                 if op is None:
                     break
                 if op == 0x02 and payload and self.uart is not None:
-                    self.uart.write(payload)
+                    offset = 0
+                    while offset < len(payload):
+                        written = self.uart.write(payload[offset:])
+                        if not written or written < 0:
+                            raise OSError("UART TX stalled")
+                        offset += written
                     self.rx_packets += 1
+                elif op == 0x01:
+                    info = json.loads(payload.decode())
+                    if info.get("type") == "connected":
+                        _k230_boot_log("[K230-MAV] FC HEARTBEAT OK")
+                    elif info.get("type") == "error":
+                        _k230_boot_log("[K230-MAV] %s" % info.get("detail"))
                 elif op == 0x09:
                     _socket_send_all(self.sock, self._pack_ws_frame(payload or b"", opcode=0x8A))
                 elif op == 0x08:
@@ -3497,16 +3529,46 @@ def connect_k230_network(wait_forever=False, max_attempts=0):
         else:
             time.sleep(2.0)
 
-    print("[WARN] K230 chua co ket noi mang! Hay dien WIFI_SSID va WIFI_PASSWORD o dong 53-54.")
+    print("[WARN] K230 chua co ket noi mang! Hay dien WIFI_SSID va WIFI_PASSWORD trong k230_local.py.")
     return None
 
 
+def run_mavlink_only():
+    """Use UART and Wi-Fi without starting the camera, KPU, or background threads."""
+    if not WEB_SERVER_URL or not DEVICE_KEY:
+        raise ValueError("Configure k230_local.py first")
+    if not connect_k230_network(wait_forever=True):
+        raise RuntimeError("Wi-Fi unavailable")
+    bridge = _K230MavlinkWsBridge(WEB_SERVER_URL, DEVICE_KEY, BOARD_ID)
+    if not bridge.uart_ok:
+        raise RuntimeError("UART unavailable")
+    last = time.ticks_ms()
+    try:
+        while True:
+            bridge.step()
+            if time.ticks_diff(time.ticks_ms(), last) >= 5000:
+                last = time.ticks_ms()
+                if not _k230_wifi_still_up():
+                    return
+                print("[K230-MAV] UART detected=%s WS=%s FC->web=%d web->FC=%d" % (
+                    bridge.seen_mavlink, bridge.sock is not None, bridge.tx_packets, bridge.rx_packets))
+            time.sleep_ms(5)
+    finally:
+        bridge.close()
+        if hasattr(bridge.uart, "deinit"):
+            bridge.uart.deinit()
+
+
 def run_k230_mini_onboard():
+    if OPERATING_MODE == "mavlink_only":
+        return run_mavlink_only()
     if not K230_HARDWARE:
         print("[INFO] Đang chạy trên máy tính (không phải firmware CanMV K230). Chuyển sang chế độ giả lập Edge AI...")
         run_pc_edge_telemetry_simulation(WEB_SERVER_URL, mode=OPERATING_MODE, fps=15, duration_sec=5)
         return
 
+    if MAVLINK_BRIDGE_ENABLED and (not WEB_SERVER_URL or not DEVICE_KEY):
+        _k230_boot_log("[K230-MAV] Disabled. Configure WEB_SERVER_URL and DEVICE_KEY in k230_local.py")
     _k230_boot_log("[K230-BOOT] Khoi dong D-SMART-PARK | Mode=%s | Stream=%dx%d | AI=%dx%d" % (
         OPERATING_MODE, RTSP_WIDTH, RTSP_HEIGHT, AI_WIDTH, AI_HEIGHT
     ))
@@ -3788,7 +3850,7 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
         is_cloud_target = _is_cloud_url(WEB_SERVER_URL)
         udp_disc = _K230UdpServerDiscoverer(AUTO_DISCOVER_UDP_PORT)
         active_srv_url = WEB_SERVER_URL
-        if not is_cloud_target:
+        if not is_cloud_target and not DEVICE_KEY:
             auto_found = udp_disc.wait_once(1600)
             if auto_found and auto_found != active_srv_url:
                 print("[K230-AUTO] Tu dong tim thay Web Server trong LAN:", auto_found)
@@ -3801,7 +3863,9 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
 
         raw_stream_cli = _KeepAliveRawStreamClient(active_srv_url, DEVICE_KEY)
         rf_tx = K230E01Transmitter() if RF_E01_ENABLED else None
-        mav_bridge = _K230MavlinkWsBridge(active_srv_url, DEVICE_KEY, BOARD_ID) if (MAVLINK_BRIDGE_ENABLED and has_wifi) else None
+        has_wifi = bool(board_ip)
+        mav_bridge = _K230MavlinkWsBridge(WEB_SERVER_URL, DEVICE_KEY, BOARD_ID) if (MAVLINK_BRIDGE_ENABLED and has_wifi and WEB_SERVER_URL and DEVICE_KEY) else None
+        started_mav_thr = False
         mav_stop = [False]
         if mav_bridge is not None and mav_bridge.uart_ok:
             def _mav_bridge_worker():
@@ -3826,8 +3890,9 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
                 try:
                     import threading as _pyth
                     _pyth.Thread(target=_mav_bridge_worker, name="k230-mav-bridge", daemon=True).start()
+                    started_mav_thr = True
                 except Exception:
-                    pass
+                    _k230_boot_log("[K230-MAV] Using main loop, no threads")
         last_rf_live_sec = -10.0
         frame_idx = 0
         t_boot = time.ticks_ms() if hasattr(time, "ticks_ms") else int(time.time() * 1000)
@@ -3844,7 +3909,6 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
         last_kpu_ms = 0.0
         video_fps_cnt = 0
         video_fps_t0 = 0.0
-        has_wifi = bool(board_ip)
         CONTROL_STATE["stream"], CONTROL_STATE["telemetry"] = mode_to_flags(OPERATING_MODE)
 
         if rtsp_active:
@@ -3859,12 +3923,14 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
 
         try:
             while True:
+                if mav_bridge and mav_bridge.uart_ok and not started_mav_thr:
+                    mav_bridge.step()
                 frame_idx += 1
                 now_ms = float(time.ticks_diff(time.ticks_ms(), t_boot)) if hasattr(time, "ticks_ms") else float(frame_idx * (1000.0 / CAR_TARGET_FPS))
                 now_sec = now_ms / 1000.0
 
                 # Liên tục bắt UDP beacon chỉ khi đang dùng server LAN (tránh server LAN ghi đè URL Cloud!)
-                new_srv = None if is_cloud_target else udp_disc.poll()
+                new_srv = None if is_cloud_target or DEVICE_KEY else udp_disc.poll()
                 if new_srv and new_srv != active_srv_url:
                     print("[K230-AUTO] Chuyen Web Server tu dong sang:", new_srv)
                     active_srv_url = new_srv
@@ -3872,8 +3938,6 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
                     raw_stream_cli = _KeepAliveRawStreamClient(active_srv_url, DEVICE_KEY)
                     if rtsp_active and rtsp_streamer.cloud_pusher is not None:
                         rtsp_streamer.cloud_pusher.update_server_url(active_srv_url)
-                    if mav_bridge is not None:
-                        mav_bridge.update_server_url(active_srv_url)
                     net_backoff_until = 0.0
                     last_rtsp_reg_sec = -10.0
                     if rtsp_active and (not _is_cloud_url(active_srv_url)):
@@ -4116,7 +4180,7 @@ if __name__ == "__main__":
                 sim_dur = int(sys.argv[i + 1])
         run_pc_edge_telemetry_simulation(srv_url, mode=sim_mode, fps=15, duration_sec=sim_dur)
     else:
-        if K230_HARDWARE:
+        if K230_HARDWARE or OPERATING_MODE == "mavlink_only":
             while True:
                 try:
                     run_k230_mini_onboard()

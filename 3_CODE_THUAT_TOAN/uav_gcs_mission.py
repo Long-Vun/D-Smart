@@ -322,6 +322,9 @@ def verify_uploaded_mission(expected: List[Dict[str, Any]], actual: List[Dict[st
         # ArduPilot owns HOME (seq 0) and may normalize its frame/position.
         if sequence == 0:
             continue
+        # RTL has no coordinate or altitude fields. The FC may return frame GLOBAL.
+        if int(wanted["cmd"]) == MAV_CMD_NAV_RETURN_TO_LAUNCH:
+            continue
         if not mission_frames_equivalent(received["frame"], wanted["frame"]):
             raise ValueError(
                 f"Seq {sequence}: frame FC={received['frame']}, file={wanted['frame']}"

@@ -508,6 +508,7 @@
       const modal = document.createElement('div');
       modal.id = 'apArmSlideModal';
       modal.className = 'fixed inset-0 z-[9999] bg-slate-950/65 flex items-center justify-center p-4';
+      const armLink = apState.link_id;
       const defaultAct = apState.armed ? 'DISARM' : 'ARM';
       const curMode = String(apState.flight_mode || 'UNKNOWN').toUpperCase();
       const gpsFix = Number(apState.gps_fix_type || 0);
@@ -519,7 +520,6 @@
           const t = String((it && it.text) || '');
           return t.startsWith('[FC]') && (/prearm|arm|gyro|ekf|compass/i.test(t) || Number(it.severity ?? 6) <= 4);
         }).slice(0, 3).map(it => it.text) : []);
-      const needStabilizeHint = !apState.armed && gpsFix < 3 && ['AUTO', 'RTL', 'LAND', 'GUIDED', 'LOITER', 'POSHOLD'].includes(curMode);
       const prearmHtml = prearmList.length
         ? prearmList.map(w => `<div class="truncate">• ${_apEscHtml(w)}</div>`).join('')
         : (batV < 6.0
@@ -541,7 +541,6 @@
           <div id="apArmPrearmBox" class="rounded-2xl bg-slate-950/70 border border-amber-500/35 px-3 py-2 text-[11px] text-amber-200 flex flex-col gap-1">
             ${prearmHtml}
           </div>
-          ${needStabilizeHint ? `<button type="button" id="btnArmQuickStabilize" class="w-full px-3 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold transition">🧭 Chuyển STABILIZE (ARM test bàn không cần GPS)</button>` : ''}
           <label class="text-xs font-semibold text-slate-300 flex flex-col gap-1.5">
             Chọn lệnh điều khiển động cơ:
             <select id="apArmSlideSelect" class="rounded-xl bg-slate-800 border border-slate-600 px-3 py-2 text-xs font-mono-code font-bold text-white">
@@ -549,10 +548,7 @@
               <option value="DISARM" ${defaultAct === 'DISARM' ? 'selected' : ''}>DISARM (Ngắt động cơ)</option>
             </select>
           </label>
-          <label id="apForceArmWrap" class="flex items-start gap-2 rounded-xl bg-rose-950/40 border border-rose-500/40 px-3 py-2 text-[11px] text-rose-200 cursor-pointer ${defaultAct === 'DISARM' ? 'hidden' : ''}">
-            <input id="chkApForceArm" type="checkbox" class="mt-0.5 accent-rose-500" />
-            <span><b>⚡ Force ARM</b> (Bỏ qua Pre-Arm check — CHỈ bật khi <u>đã tháo cánh quạt</u> để test bàn trong nhà).</span>
-          </label>
+          <p class="text-xs text-amber-200">Kiểm tra vùng cánh quạt. Khi thử trên bàn, tháo toàn bộ cánh trước khi cấp nguồn. Giữ nguyên kiểm tra PreArm của FC.</p>
           <div id="apArmSlideHint" class="text-center text-xs font-bold text-amber-400">
             Kéo hết sang phải (100%) để xác nhận lệnh ${defaultAct}
           </div>
@@ -569,26 +565,11 @@
       const sel = document.getElementById('apArmSlideSelect');
       const hint = document.getElementById('apArmSlideHint');
       const rng = document.getElementById('apArmSlideRange');
-      const forceWrap = document.getElementById('apForceArmWrap');
-      const chkForce = document.getElementById('chkApForceArm');
-      const quickStab = document.getElementById('btnArmQuickStabilize');
-      if (quickStab) {
-        quickStab.addEventListener('click', async () => {
-          quickStab.disabled = true;
-          const resM = await apApiPost('/api/ardupilot/mode', { mode: 'STABILIZE' }, 'chuyển Flight Mode -> STABILIZE');
-          if (resM) {
-            showToast('Đã chuyển Flight Mode -> STABILIZE! Kéo thanh trượt sang phải để ARM.', 'success');
-            quickStab.textContent = '✅ Đã chuyển STABILIZE';
-          } else {
-            quickStab.disabled = false;
-          }
-        });
-      }
       const updateHint = () => {
         const act = sel.value;
         hint.textContent = `Kéo hết sang phải (100%) để xác nhận lệnh ${act}`;
         hint.className = act === 'DISARM' ? 'text-center text-xs font-bold text-rose-400' : 'text-center text-xs font-bold text-amber-400';
-        if (forceWrap) forceWrap.classList.toggle('hidden', act === 'DISARM');
+
       };
       sel.addEventListener('change', () => { rng.value = '0'; updateHint(); });
       const closeModal = () => modal.remove();
@@ -600,10 +581,10 @@
         if (Number(rng.value) >= 100) {
           submitted = true;
           const act = sel.value;
-          const forceArm = (act === 'ARM') && Boolean(chkForce && chkForce.checked);
           closeModal();
-          const res = await apApiPost('/api/ardupilot/arm', { arm: act === 'ARM', force: forceArm, confirm: true }, `${act} động cơ UAV`);
-          if (res) showToast(`Đã gửi lệnh ${act}${forceArm ? ' (Force)' : ''} động cơ!`, act === 'ARM' ? 'success' : 'info');
+          if (armLink !== apState.link_id || !apState.link_alive) return showToast('Liên kết FC đã thay đổi.', 'error');
+          const res = await apApiPost('/api/ardupilot/arm', { arm: act === 'ARM', confirm: true }, `${act} động cơ UAV`);
+          if (res) showToast(`FC xác nhận ${act}.`, act === 'ARM' ? 'success' : 'info');
         } else {
           rng.value = '0';
         }
@@ -1126,8 +1107,60 @@
       });
     }
 
+    let apVerifiedDraft = null;
+    let apLastTelemetry = 0;
+    function apDraftSignature() {
+      return JSON.stringify([apState.draftHomeItem, apState.draftWaypoints, Boolean(document.getElementById('chkApMissionAutoRtl')?.checked)]);
+    }
+    function apAutoIssue() {
+      if (!apState.connected || !apState.link_alive) return 'Chờ HEARTBEAT từ FC';
+      if (apState.observer_only) return 'Đang ở chế độ chỉ giám sát';
+      if (apState.is_mock) return '';
+      if (apState.flight_mode === 'AUTO') return 'FC đang ở AUTO';
+      if (!apState.mission_verified || !apVerifiedDraft || apVerifiedDraft.id !== apState.mission_id ||
+          apVerifiedDraft.signature !== apDraftSignature()) return 'Nạp và kiểm chứng bản nhiệm vụ hiện tại khi DISARM';
+      if (apState.mission_current_seq !== 1) return 'Kiểm tra mục bắt đầu trên FC';
+      if (!apState.navigation_ready) return 'Chờ GPS 3D và vị trí mới từ FC';
+      if (!apState.armed) return 'FC chưa ARM';
+      return '';
+    }
+    function apRenderWireless() {
+      const status = document.getElementById('apK230Status');
+      const ready = document.getElementById('apAutoReady');
+      const btn = document.getElementById('btnApK230Listen');
+      const live = apState.connected && !apState.is_mock && String(apState.port || '').startsWith('K230-WIFI://');
+      const labels = {
+        waiting: 'Đang chờ K230 chủ động kết nối. Kiểm tra Wi-Fi, URL máy chủ, khóa và UART.',
+        heartbeat: 'K230 đã mở WebSocket. Đang chờ HEARTBEAT từ ArduCopter…',
+        unconfigured: 'Máy chủ chưa đặt K230_DEVICE_KEY riêng.',
+        paused: 'Đã tạm ngắt K230. Bấm Kết nối K230 Wi-Fi để nhận lại dữ liệu.'
+      };
+      if (status) status.textContent = live
+        ? (apState.link_alive ? `${apState.port.slice(12)} · MAVLink ${apState.baud} baud · SYS ${apState.target_system} · HEARTBEAT OK` : 'Mất HEARTBEAT. Đã khóa lệnh điều khiển.')
+        : apState.connected ? (apState.is_mock ? 'Mô phỏng đang chạy. Ngắt mô phỏng trước khi dùng K230.' : 'Đang dùng kết nối khác.')
+          : labels[apState.k230_phase] || 'Đang đồng bộ trạng thái K230…';
+      if (ready) ready.textContent = apState.connected && !apState.is_mock
+        ? ('AUTO · ' + (apAutoIssue() || 'Đã kiểm chứng nhiệm vụ. Kiểm tra vùng bay trước khi xác nhận.')) : '';
+      if (btn) {
+        btn.disabled = live && apState.link_alive;
+        btn.textContent = btn.disabled ? 'Đã kết nối K230' : 'Kết nối K230 Wi-Fi';
+      }
+      const locked = !apState.connected || !apState.link_alive || apState.observer_only;
+      document.querySelectorAll('.ap-mode-btn, #btnApRtl, #btnApLand, #btnApOpenArmSlider, #btnApTakeoff, #btnApUploadMission, #btnApStartAutoMission, #btnApConfirmGoto, #btnApSetHomeHere').forEach(el => {
+        el.disabled = locked;
+        el.classList.toggle('opacity-45', locked);
+      });
+    }
+
     function apApplyTelemetryState(st) {
       if (!st || typeof st !== 'object') return;
+      if (st.link_id !== apState.link_id) {
+        apVerifiedDraft = null;
+        apState.pendingGoto = null;
+        document.getElementById('apGotoConfirmBar')?.classList.add('hidden');
+        document.getElementById('apArmSlideModal')?.remove();
+      }
+      apLastTelemetry = Date.now();
       Object.assign(apState, st);
       if (apState._lastSeenMissionCompletedCount === null) {
         apState._lastSeenMissionCompletedCount = Number(st.mission_completed_count || 0);
@@ -1139,11 +1172,11 @@
           window.dsmartLoadPatrolReports();
         }
       }
-      if (Array.isArray(st.mission_waypoints) && st.mission_waypoints.length && apState.draftWaypoints.length === 0) {
+      if (Array.isArray(st.mission_waypoints) && st.mission_waypoints.length && !apState.draftWaypoints.length && !apVerifiedDraft) {
         apState.draftWaypoints = st.mission_waypoints.map(w => ({ cmd: 16, ...w }));
         apRenderMissionTable();
       }
-      if (st.mission_home_item && typeof st.mission_home_item === 'object') {
+      if (!apState.draftWaypoints.length && st.mission_home_item && typeof st.mission_home_item === 'object') {
         apState.draftHomeItem = { ...st.mission_home_item };
       }
 
@@ -1191,6 +1224,9 @@
         } else if (!apState.connected) {
           connBadge.textContent = 'DISCONNECTED';
           connBadge.className = 'px-2.5 py-0.5 rounded-full text-[11px] font-mono-code font-bold bg-slate-100 text-slate-700 border border-slate-300';
+        } else if (!apState.link_alive) {
+          connBadge.textContent = 'MẤT HEARTBEAT';
+          connBadge.className = 'text-xs font-bold text-rose-700';
         } else {
           const isK230Wifi = String(apState.port || '').startsWith('K230-WIFI://');
           connBadge.textContent = apState.is_mock
@@ -1253,7 +1289,7 @@
       const hLat = Number((apState.draftHomeItem && apState.draftHomeItem.lat) || apState.home_lat || 0);
       const hLon = Number((apState.draftHomeItem && apState.draftHomeItem.lon) || apState.home_lon || 0);
       setTxt('apMissionHomeText', _apIsValidCoord(hLat, hLon) ? `HOME: ${hLat.toFixed(5)}, ${hLon.toFixed(5)}` : 'HOME: Chưa có GPS/file');
-      if (st.mission_status) setTxt('apMissionStatusText', st.mission_status);
+      setTxt('apMissionStatusText', st.mission_status || '');
 
       const attText = document.getElementById('apAttitudeText');
       if (attText) {
@@ -1270,6 +1306,8 @@
         btn.disabled = Boolean(apState.observer_only);
         btn.classList.toggle('opacity-45', Boolean(apState.observer_only));
       });
+
+      apRenderWireless();
 
       // FC Status Log
       const logBox = document.getElementById('apStatusLogBox');
@@ -1544,6 +1582,20 @@
         if (menu && !menu.contains(ev.target)) _apHideContextMenu();
       });
 
+      setInterval(() => {
+        if (apState.connected && apState.link_alive && Date.now() - apLastTelemetry > 4500) {
+          apState.link_alive = false;
+          apState.navigation_ready = false;
+          apVerifiedDraft = null;
+          apRenderWireless();
+          document.getElementById('apConnBadge').textContent = 'MẤT TELEMETRY WEB';
+        }
+      }, 500);
+      bind('btnApK230Listen', async () => {
+        apStartTelemetryStream();
+        const res = await apApiPost('/api/ardupilot/k230/listen', {}, 'mở kết nối K230');
+        if (res && !res.ardupilot.connected) showToast('Đang chờ K230 gửi HEARTBEAT từ FC qua Wi-Fi.', 'info');
+      });
       bind('btnApScanPorts', () => apScanSerialPorts(false));
       bind('btnApWebSerial', () => apConnectWebSerial());
       bind('btnApConnect', async () => {
@@ -1562,6 +1614,7 @@
         }
       });
       bind('btnApQuickMock', async () => {
+        if (apState.connected && !apState.is_mock) return showToast('Hãy ngắt FC trước khi mô phỏng.', 'warning');
         await apDisconnectWebSerial(true);
         const res = await apApiPost('/api/ardupilot/connect', { port: 'MOCK://SITL-DEMO', baud: 57600 }, 'chạy Mô phỏng SITL');
         if (res) {
@@ -1570,6 +1623,7 @@
         }
       });
       bind('btnApDisconnect', async () => {
+        if (apState.connected && !apState.is_mock && !window.confirm('Ngắt liên kết điều khiển? UAV có thể tiếp tục nhiệm vụ hoặc kích hoạt failsafe.')) return;
         await apDisconnectWebSerial(true);
         const res = await apApiPost('/api/ardupilot/disconnect', {}, 'ngắt kết nối ArduPilot');
         if (res) showToast('Đã ngắt kết nối ArduPilot.', 'info');
@@ -1634,7 +1688,7 @@
         const applyBrowserPos = async (pos) => {
           const lat = pos.coords.latitude, lon = pos.coords.longitude;
           _apJumpMapTo(lat, lon, 'Vị trí của tôi');
-          if (apState.connected && apState.is_mock && !apState.armed && !apState.observer_only && isAdminRole()) {
+          if (apState.connected && apState.is_mock && !apState.armed && !apState.observer_only && isCurrentUserAdmin()) {
             const synced = await apApiPost('/api/ardupilot/set_home', { lat, lon }, 'đồng bộ Home MOCK SITL');
             if (synced) { showToast('Đã đưa bản đồ và Home MOCK SITL về vị trí hiện tại.', 'success'); return; }
           }
@@ -1771,55 +1825,45 @@
           return;
         }
         const autoRtl = Boolean(document.getElementById('chkApMissionAutoRtl')?.checked);
-        const verifyReadback = Boolean(document.getElementById('chkApMissionVerify')?.checked);
-        const res = await apApiPost(
-          '/api/ardupilot/mission/upload',
-          { home: apState.draftHomeItem, waypoints: apState.draftWaypoints, auto_rtl: autoRtl, verify_readback: verifyReadback },
-          'nạp Mission lên FC'
-        );
-        if (res) {
-          showToast(res.verified ? '✅ Đã nạp & đọc lại kiểm chứng Mission thành công!' : `Đã nạp ${res.count} mục Mission lên FC!`, 'success');
+        if (!apState.is_mock && !window.confirm(`Nạp ${apState.draftWaypoints.length} mục lên ${apState.port} và thay nhiệm vụ cũ? Hãy kiểm tra tọa độ, độ cao và điểm kết thúc.`)) return;
+        const signature = apDraftSignature();
+        apVerifiedDraft = null;
+        const res = await apApiPost('/api/ardupilot/mission/upload',
+          { home: apState.draftHomeItem, waypoints: apState.draftWaypoints, auto_rtl: autoRtl, verify_readback: true },
+          'nạp và kiểm chứng Mission');
+        if (res?.verified) {
+          apVerifiedDraft = { signature, id: res.state.mission_id };
+          apRenderWireless();
+          showToast('Đã nạp và kiểm chứng nhiệm vụ trên FC.', 'success');
         }
       });
       bind('btnApStartAutoMission', async () => {
         if (!_apCheckObserverGuard()) return;
-        if (apState.draftWaypoints.length > 0) {
-          const uploadedWps = Array.isArray(apState.mission_waypoints) ? apState.mission_waypoints : [];
-          const needUpload = uploadedWps.length !== apState.draftWaypoints.length
-            || apState.draftWaypoints.some((wp, idx) => {
-              const up = uploadedWps[idx];
-              return !up || Math.abs(up.lat - wp.lat) > 1e-6 || Math.abs(up.lon - wp.lon) > 1e-6 || Math.abs((up.alt ?? 15) - (wp.alt ?? 15)) > 0.1 || Number(up.cmd || 16) !== Number(wp.cmd || 16);
-            });
-          if (needUpload) {
-            const autoRtl = Boolean(document.getElementById('chkApMissionAutoRtl')?.checked);
-            const verifyReadback = Boolean(document.getElementById('chkApMissionVerify')?.checked);
-            const upRes = await apApiPost(
-              '/api/ardupilot/mission/upload',
-              { home: apState.draftHomeItem, waypoints: apState.draftWaypoints, auto_rtl: autoRtl, verify_readback: verifyReadback },
-              'tự động nạp Mission trước khi chạy AUTO'
-            );
-            if (!upRes) return;
-          }
-        } else if (apState.is_mock && (!Array.isArray(apState.mission_waypoints) || !apState.mission_waypoints.length)) {
-          showToast('Chưa có Waypoint nào — hãy chấm điểm hoặc chọn Mission 1/2 trước!', 'error');
-          return;
-        }
-        const res = await apApiPost('/api/ardupilot/mode', { mode: 'AUTO' }, 'kích hoạt chế độ AUTO');
-        if (res) {
-          if (typeof window.dsmartPatrolStart === 'function') {
-            window.dsmartPatrolStart('ardupilot_auto_mission', 'ardupilot://auto_mission');
-          }
-          showToast('Đã chuyển chế độ AUTO chạy Mission!', 'success');
+        const issue = apAutoIssue();
+        if (issue) return showToast(issue, 'warning');
+        if (apState.is_mock) {
+          if (!apState.draftWaypoints.length) return showToast('Chưa có nhiệm vụ mô phỏng.', 'warning');
+          const mock = await apApiPost('/api/ardupilot/mission/upload',
+            { home: apState.draftHomeItem, waypoints: apState.draftWaypoints, auto_rtl: Boolean(document.getElementById('chkApMissionAutoRtl')?.checked) },
+            'nạp mô phỏng');
+          if (!mock?.state?.is_mock) return;
+        } else if (!window.confirm(`Chuyển ${apState.port} (SYS ${apState.target_system}) sang AUTO với ${apState.mission_waypoints.length} mục? UAV có thể di chuyển ngay. Xác nhận vùng bay an toàn và sẵn sàng tiếp quản bằng RC.`)) return;
+        const res = await apApiPost('/api/ardupilot/mode', { mode: 'AUTO', confirm: true, mission_id: apState.mission_id || '' }, 'chuyển AUTO');
+        if (res?.state?.flight_mode === 'AUTO') {
+          if (typeof window.dsmartPatrolStart === 'function') window.dsmartPatrolStart('ardupilot_auto_mission', 'ardupilot://auto_mission');
+          showToast('FC xác nhận AUTO. Theo dõi tiến độ nhiệm vụ trên telemetry.', 'success');
         }
       });
       bind('btnApClearMission', async () => {
         if (!_apCheckObserverGuard()) return;
+        if (apState.connected) {
+          if (!apState.is_mock && !window.confirm('Xóa nhiệm vụ trên FC và bản nháp?')) return;
+          if (!await apApiPost('/api/ardupilot/mission/clear', {}, 'xóa Mission trên FC')) return;
+        }
+        apVerifiedDraft = null;
         apState.draftWaypoints = [];
         apRenderMissionTable();
         apUpdateMapObjects();
-        if (apState.connected) {
-          await apApiPost('/api/ardupilot/mission/clear', {}, 'xóa Mission trên FC');
-        }
       });
 
       bind('btnApRtl', async () => {
@@ -1836,6 +1880,7 @@
       bind('btnApTakeoff', async () => {
         if (!_apCheckObserverGuard()) return;
         const alt = Math.max(1, Math.min(120, Number(document.getElementById('apTakeoffAltInput')?.value || 10)));
+        if (!apState.is_mock && !window.confirm(`Xác nhận cất cánh GUIDED lên ${alt} m?`)) return;
         const res = await apApiPost('/api/ardupilot/takeoff', { altitude_m: alt, confirm: true }, `cất cánh Takeoff ${alt}m`);
         if (res) showToast(`Đã gửi lệnh Takeoff lên ${alt}m (GUIDED)!`, 'success');
       });
@@ -1845,6 +1890,7 @@
           if (!_apCheckObserverGuard()) return;
           const mode = btn.getAttribute('data-ap-mode');
           if (!mode) return;
+          if (mode === 'AUTO') return document.getElementById('btnApStartAutoMission').click();
           const res = await apApiPost('/api/ardupilot/mode', { mode }, `chuyển Flight Mode -> ${mode}`);
           if (res) showToast(`Đã chuyển chế độ bay -> ${mode}`, 'success');
         });
