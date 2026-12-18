@@ -75,6 +75,7 @@
       writer: null,
       ws: null,
       writeChain: Promise.resolve(),
+      rx: 0, tx: 0, closing: false, opening: false, radio: false, lastRx: 0,
     };
 
     function _updateApWebSerialBtnUI(active) {
@@ -86,36 +87,59 @@
         : 'px-2.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-300 text-xs font-semibold whitespace-nowrap transition';
     }
 
-    async function apDisconnectWebSerial(silent = false) {
-      apWebSerial.active = false;
-      _updateApWebSerialBtnUI(false);
-      if (apWebSerial.ws) {
-        try { apWebSerial.ws.close(); } catch (_) { }
-        apWebSerial.ws = null;
-      }
-      if (apWebSerial.reader) {
-        try { await apWebSerial.reader.cancel(); } catch (_) { }
-        try { apWebSerial.reader.releaseLock(); } catch (_) { }
-        apWebSerial.reader = null;
-      }
-      if (apWebSerial.writer) {
-        try { await apWebSerial.writer.close(); } catch (_) { }
-        try { apWebSerial.writer.releaseLock(); } catch (_) { }
-        apWebSerial.writer = null;
-      }
-      if (apWebSerial.portObj) {
-        try { await apWebSerial.portObj.close(); } catch (_) { }
-        apWebSerial.portObj = null;
-      }
-      if (!silent) showToast('Đã ngắt kết nối Web Serial ArduPilot.', 'info');
+    function apSerialInfo(message) {
+      const info = document.getElementById('apSerialStatus');
+      if (info) info.textContent = message;
     }
 
-    async function apConnectWebSerial() {
-      if (!requireAdminControl('kết nối ArduPilot FC qua USB Trình duyệt (Web Serial)')) return false;
+    function apSerialCounters() {
+      const field = document.getElementById('apSerialBytes');
+      const io = apWebSerial;
+      if (!field || !(io.active || io.rx || io.tx)) return;
+      const hb = apState.connected && String(apState.port).startsWith('WEBSERIAL://') && apState.heartbeat_age_ms != null
+        ? `HEARTBEAT cách đây ${((apState.heartbeat_age_ms + Math.max(0, Date.now() - apLastTelemetry)) / 1000).toFixed(1)} s` : 'Chưa có HEARTBEAT';
+      const rxAge = io.lastRx ? ` · RX gần nhất ${((Date.now() - io.lastRx) / 1000).toFixed(1)} s` : '';
+      field.textContent = `USB RX ${io.rx} B · TX ${io.tx} B${rxAge} · ${hb}`;
+    }
+
+    async function apDisconnectWebSerial(silent = false) {
+      if (apWebSerial.closing) return;
+      const {ws, reader, writer, portObj} = apWebSerial;
+      Object.assign(apWebSerial, {closing: true, active: false, ws: null, reader: null, writer: null, portObj: null});
+      _updateApWebSerialBtnUI(false);
+      try {
+        try { ws?.close(); } catch (_) {}
+        try { await reader?.cancel(); } catch (_) {}
+        try { reader?.releaseLock(); } catch (_) {}
+        try { await writer?.abort(); } catch (_) {}
+        try { writer?.releaseLock(); } catch (_) {}
+        try { await portObj?.close(); } catch (_) {}
+      } finally {
+        apWebSerial.closing = false;
+      }
+      if (!silent) {
+        apSerialInfo('Đã ngắt cổng USB.');
+        showToast('Đã ngắt kết nối Web Serial ArduPilot.', 'info');
+      }
+    }
+
+    async function apConnectWebSerial(radio = false) {
+      if (!requireAdminControl('kết nối FC qua Web Serial')) return false;
+      if (apWebSerial.closing || apWebSerial.opening) return false;
       if (apWebSerial.active) {
-        await apDisconnectWebSerial(false);
+        if (window.confirm('Ngắt kết nối USB với FC? UAV có thể tiếp tục nhiệm vụ hoặc kích hoạt failsafe.')) await apDisconnectWebSerial();
         return false;
       }
+      if (apState.connected) return showToast('Hãy ngắt phiên FC hoặc mô phỏng hiện tại trước.', 'warning');
+      apWebSerial.opening = true;
+      try {
+        return await apOpenSerialPort(radio);
+      } finally {
+        apWebSerial.opening = false;
+      }
+    }
+
+    async function apOpenSerialPort(radio) {
       if (typeof navigator === 'undefined' || !navigator.serial || typeof navigator.serial.requestPort !== 'function') {
         showToast('Trình duyệt hiện tại không hỗ trợ Web Serial API — hãy dùng Chrome hoặc Microsoft Edge trên HTTPS / http://127.0.0.1:8000!', 'error');
         return false;
@@ -146,6 +170,13 @@
         return false;
       }
 
+      if (!port.writable || !port.readable) {
+        try { await port.close(); } catch (_) {}
+        apSerialInfo('Cổng USB không hỗ trợ truyền hai chiều.');
+        return false;
+      }
+      Object.assign(apWebSerial, {rx: 0, tx: 0, lastRx: 0, radio});
+      apSerialInfo(`USB đã mở ở ${baud} baud. Chờ cầu WebSocket…`);
       apWebSerial.portObj = port;
       apWebSerial.writer = port.writable ? port.writable.getWriter() : null;
       apWebSerial.writeChain = Promise.resolve();
@@ -153,70 +184,67 @@
       _updateApWebSerialBtnUI(true);
 
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${proto}//${location.host}/ws/ardupilot/webserial?token=${encodeURIComponent(tok)}&baud=${baud}&label=${encodeURIComponent('WEBSERIAL://USB-FC')}`;
+      const wsUrl = `${proto}//${location.host}/ws/ardupilot/webserial?token=${encodeURIComponent(tok)}&baud=${baud}&label=${encodeURIComponent(radio ? 'WEBSERIAL://LORA' : 'WEBSERIAL://USB-FC')}`;
       const ws = new WebSocket(wsUrl);
       ws.binaryType = 'arraybuffer';
       apWebSerial.ws = ws;
 
-      let rxLoopStarted = false;
-      const startRxLoop = () => {
-        if (rxLoopStarted || !apWebSerial.active || !port.readable) return;
-        rxLoopStarted = true;
-        const reader = port.readable.getReader();
-        apWebSerial.reader = reader;
-        (async () => {
-          try {
-            while (apWebSerial.active && apWebSerial.reader === reader) {
-              const { value, done } = await reader.read();
-              if (done) break;
-              if (value && value.length > 0 && ws.readyState === WebSocket.OPEN) {
-                ws.send(value);
-              }
-            }
-          } catch (_) {
-          } finally {
-            if (apWebSerial.active) apDisconnectWebSerial(true);
-          }
-        })();
+      const current = () => apWebSerial.ws === ws && apWebSerial.active;
+      const stop = reason => {
+        if (!current()) return;
+        apSerialInfo(reason);
+        showToast(reason, 'error');
+        apDisconnectWebSerial(true);
       };
-
-      ws.onmessage = (ev) => {
-        if (typeof ev.data === 'string') {
-          try {
-            const msg = JSON.parse(ev.data);
-            if (msg.type === 'bridge_ready') {
-              showToast(`🌐 Đã mở cổng USB Trình duyệt (${baud} baud) — đang chờ HEARTBEAT từ FC...`, 'info');
-              startRxLoop();
-            } else if (msg.type === 'connected') {
-              if (msg.ardupilot) apApplyTelemetryState(msg.ardupilot);
-              apStartTelemetryStream();
-              showToast(`✅ Đã kết nối ArduPilot FC qua USB Trình duyệt (${baud} baud)!`, 'success');
-            } else if (msg.type === 'error') {
-              showToast('Lỗi MAVLink Web Serial: ' + (msg.detail || 'Không nhận được HEARTBEAT'), 'error');
-              apDisconnectWebSerial(true);
+      const pump = async () => {
+        try {
+          const reader = port.readable.getReader();
+          apWebSerial.reader = reader;
+          while (current()) {
+            const {value, done} = await reader.read();
+            if (done || !current()) break;
+            if (value?.length && ws.readyState === WebSocket.OPEN) {
+              apWebSerial.rx += value.length;
+              apWebSerial.lastRx = Date.now();
+              ws.send(value);
             }
-          } catch (_) { }
+          }
+          stop('USB ngừng nhận dữ liệu. Kiểm tra kết nối bộ thu.');
+        } catch (err) { stop('Lỗi đọc USB · ' + err.message); }
+      };
+      ws.onmessage = ev => {
+        if (!current()) return;
+        if (typeof ev.data === 'string') {
+          let msg;
+          try { msg = JSON.parse(ev.data); } catch (_) { return stop('Phản hồi WebSocket không hợp lệ.'); }
+          if (msg.type === 'bridge_ready' && !apWebSerial.reader) {
+            apSerialInfo(`Đã mở USB ${baud} baud. Đang chờ HEARTBEAT ArduCopter…`);
+            pump();
+          } else if (msg.type === 'connected') {
+            if (msg.ardupilot) apApplyTelemetryState(msg.ardupilot);
+            apStartTelemetryStream();
+            apSerialInfo(`${radio ? 'LoRa · lưu lượng thấp' : 'Web Serial'} · ${baud} baud. Dùng Kiểm tra PreArm để kiểm tra chiều gửi khi DISARM.`);
+          } else if (msg.type === 'error') {
+            const why = !apWebSerial.rx ? 'USB chưa nhận byte nào. Kiểm tra COM, nguồn và baud của ESP32.'
+              : 'Có byte USB nhưng thiếu HEARTBEAT hợp lệ. Kiểm tra MAVLink nhị phân, baud và liên kết radio.';
+            stop(String(msg.detail || '').includes('HEARTBEAT') ? why : msg.detail || why);
+          }
           return;
         }
-        if (apWebSerial.writer && ev.data) {
-          apWebSerial.writeChain = apWebSerial.writeChain.then(async () => {
-            if (!apWebSerial.active || !apWebSerial.writer) return;
-            const buf = (ev.data instanceof ArrayBuffer)
-              ? new Uint8Array(ev.data)
-              : new Uint8Array(await ev.data.arrayBuffer());
-            if (buf.length > 0) await apWebSerial.writer.write(buf);
-          }).catch(() => { });
-        }
+        const writer = apWebSerial.writer;
+        const received = performance.now();
+        apWebSerial.writeChain = apWebSerial.writeChain.then(async () => {
+          if (!current() || writer !== apWebSerial.writer) return;
+          if (performance.now() - received > 1000) return stop('Hàng đợi USB bị trễ. Đã ngắt để tránh gửi lệnh cũ.');
+          const buf = new Uint8Array(ev.data);
+          if (buf.length) {
+            await writer.write(buf);
+            if (current()) apWebSerial.tx += buf.length;
+          }
+        }).catch(err => stop('Lỗi ghi USB · ' + err.message));
       };
-      ws.onclose = () => {
-        if (apWebSerial.active) apDisconnectWebSerial(true);
-      };
-      ws.onerror = () => {
-        if (apWebSerial.active) {
-          showToast('Mất kết nối cầu WebSocket ArduPilot Web Serial.', 'error');
-          apDisconnectWebSerial(true);
-        }
-      };
+      ws.onclose = ev => stop(`Cầu USB đã đóng (WS ${ev.code}). Kiểm tra kết nối và quyền quản trị.`);
+      ws.onerror = () => stop('Mất kết nối WebSocket của cổng USB.');
       return true;
     }
 
@@ -495,6 +523,172 @@
       document.body.appendChild(menu);
     }
 
+    let fcLastReply = 0;
+    function showFcReport() {
+      const list = document.getElementById('fcReadings');
+      const live = apState.connected && apState.link_alive && !apState.is_mock;
+      const sys = live && apState.sensor_report;
+      const gps = live && apState.gps1_report;
+      const unknown = 'Chưa có dữ liệu mới';
+      const errors = live && !apState.armed ? (apState.prearm_warnings || []).join(' ') : '';
+      const hints = [];
+      const rows = [];
+      function row(label, value, tone = 0) {
+        rows.push([label, value, tone]);
+      }
+      function sensor(label, key, alarm, help, prefix = '') {
+        const fault = alarm.test(errors);
+        const status = sys ? sys[key] : null;
+        if (fault || status === false) hints.push(help);
+        const value = fault ? 'Có cảnh báo gần đây' : status === false ? 'FC báo lỗi'
+          : status === true ? 'FC báo tốt' : 'Chưa rõ';
+        row(label, prefix + value, fault || status === false ? -1 : status === true ? 1 : 0);
+      }
+      if (!live) {
+        fcLastReply = 0;
+        row('MAVLink', apState.is_mock ? 'Mô phỏng' : apState.connected ? 'Mất tín hiệu' : 'Chưa kết nối');
+      } else {
+        row('HEARTBEAT', 'Đang nhận · SYS ' + apState.target_system, 1);
+        row('Hai chiều', fcLastReply && performance.now() - fcLastReply < 10000
+          ? 'Đã nhận ACK 401 trong 10 s qua' : 'Chưa xác minh gần đây');
+        row('GPS 1', gps ? [gps.fix, gps.sat == null ? '' : gps.sat + ' vệ tinh',
+          gps.hdop == null ? '' : 'HDOP ' + gps.hdop.toFixed(2)].filter(Boolean).join(' · ') : unknown);
+        row('Home', apState.home_reported ? 'Đã nhận HOME_POSITION' : 'Chưa có xác nhận từ FC');
+        sensor('La bàn', 'compass', /compass|magnetometer/i,
+          'La bàn · Kiểm tra dây SDA, SCL và cảm biến trong Mission Planner.');
+        sensor('Pin 4S', 'battery', /battery|batt\b/i,
+          'Pin · Đối chiếu điện áp đo được với FC và ngưỡng BATT_ARM_VOLT.',
+          sys && sys.volts != null ? sys.volts.toFixed(2) + ' V · ' : '');
+        sensor('Bộ thu RC', 'rc', /\bRC\b/i,
+          'RC · Nếu chỉ dùng web, kiểm tra cấu hình GCS và phương án khi mất liên lạc.');
+        row('PreArm', apState.armed ? 'Đang ARM' : apState.prearm_health === false ? 'Chưa đạt'
+          : errors ? 'Xem cảnh báo 30 s gần đây' : apState.prearm_health === true ? 'FC báo đạt' : unknown,
+          !apState.armed && (errors || apState.prearm_health === false) ? -1 : 0);
+      }
+      const key = JSON.stringify(rows);
+      if (list.dataset.rows !== key) {
+        list.dataset.rows = key;
+        list.replaceChildren();
+        for (const [name, value, tone] of rows) {
+          const line = document.createElement('div');
+          line.style.cssText = 'display:flex;justify-content:space-between;gap:10px;border-bottom:1px solid #e7edf3;padding:6px 0';
+          const label = document.createElement('dt');
+          label.style.cssText = 'flex-shrink:0;color:#475569';
+          label.textContent = name;
+          const result = document.createElement('dd');
+          result.style.cssText = 'text-align:right;font-weight:600;color:' + (tone < 0 ? '#be123c' : tone > 0 ? '#047857' : '#475569');
+          result.textContent = value;
+          line.append(label, result);
+          list.append(line);
+        }
+      }
+      document.getElementById('fcHint').textContent = hints.join('\n');
+    }
+
+    function readFcParams(raw) {
+      const keys = ['FS_GCS_ENABLE','FS_GCS_TIMEOUT','FS_OPTIONS','FS_THR_ENABLE',
+        'BATT_MONITOR','BATT_ARM_VOLT','BATT_VOLT_MULT','COMPASS_USE','COMPASS_DEV_ID','GPS_TYPE','GPS1_TYPE'];
+      const values = new Map();
+      for (const line of raw.split(/\r?\n/)) {
+        const match = line.trim().match(/^([A-Z0-9_]+)(?:\s*,\s*|\s+)([-+\d.eE]+)$/);
+        if (!match || !keys.includes(match[1]) || !Number.isFinite(Number(match[2]))) continue;
+        if (values.has(match[1]) && values.get(match[1]) !== Number(match[2]))
+          return 'File chứa giá trị mâu thuẫn cho ' + match[1];
+        values.set(match[1], Number(match[2]));
+      }
+      if (!values.size) return 'Không thấy thông số phù hợp. Chọn file xuất từ Full Parameter List.';
+      const summary = keys.filter(k => values.has(k)).map(k => k + ' = ' + values.get(k));
+      if (values.get('FS_GCS_ENABLE') === 0) summary.unshift('Cảnh báo · File cho thấy bảo vệ mất kết nối GCS đang tắt.');
+      if (!values.has('FS_GCS_ENABLE')) summary.unshift('Thiếu FS_GCS_ENABLE trong file.');
+      return summary.join('\n');
+    }
+
+    async function loadFcParams(event) {
+      const input = event.target;
+      const file = input.files[0];
+      const out = document.getElementById('fcParams');
+      out.textContent = '';
+      if (!file) return;
+      if (!/\.par(am|m)$/i.test(file.name) || file.size > 1048576) {
+        out.textContent = 'Chọn file .param hoặc .parm tối đa 1 MB.';
+        return;
+      }
+      try {
+        const raw = await file.text();
+        if (input.files[0] === file) out.textContent = readFcParams(raw);
+      } catch {
+        if (input.files[0] === file) out.textContent = 'Không đọc được file.';
+      }
+    }
+
+    let armPending = false;
+    function armFeedback(message) {
+      document.getElementById('apArmFeedback').textContent = message;
+    }
+    function armLockReason() {
+      if (!isCurrentUserAdmin()) return 'Cần tài khoản quản trị để điều khiển.';
+      if (!apState.connected) return 'Chưa kết nối FC. Với ESP32, chọn LoRa / ESP32 qua USB.';
+      if (!apState.link_alive) return 'Mất HEARTBEAT hoặc telemetry web. Đã khóa ARM. Kiểm tra USB RX và đường truyền.';
+      if (apState.observer_only) return 'Đang bật Chỉ giám sát. Web không gửi lệnh.';
+      if (!apState.armed && !apState.is_mock && apState.flight_mode === 'AUTO') return 'FC đang ở AUTO. Web không ARM trong AUTO. Kiểm tra chế độ trên tay điều khiển.';
+      return '';
+    }
+    function renderArmPanel() {
+      showFcReport();
+      const reason = armLockReason();
+      const arm = document.getElementById('btnApOpenArmSlider');
+      const check = document.getElementById('btnApCheckPrearm');
+      const radio = document.getElementById('btnApRadio');
+      if (radio) radio.textContent = apWebSerial.active ? 'Ngắt USB' : 'LoRa / ESP32 qua USB';
+      arm.disabled = Boolean(reason) || armPending;
+      arm.classList.toggle('opacity-45', arm.disabled);
+      arm.title = reason;
+      check.disabled = armPending || !isCurrentUserAdmin() || !apState.connected || !apState.link_alive || apState.observer_only || apState.armed;
+      const health = apState.prearm_health === false ? 'FC báo chưa đạt PreArm.' :
+        apState.prearm_health === true ? 'SYS_STATUS báo PreArm đạt. FC vẫn kiểm tra lại khi ARM.' : 'Chưa có kết quả SYS_STATUS về PreArm.';
+      document.getElementById('apArmReason').textContent = reason || (apState.is_mock ? 'Đang mô phỏng.' :
+        apState.armed ? 'FC đang ARM.' : `${apState.flight_mode} · DISARM · ${health}`);
+      const warnings = apState.link_alive && !apState.armed ? (apState.prearm_warnings || []).join(' · ') : '';
+      document.getElementById('apFcWarnings').textContent = warnings ? 'Cảnh báo 30 giây gần đây · ' + warnings : '';
+      const modal = document.getElementById('apArmSlideModal');
+      if (modal && (reason || modal.dataset.mode !== apState.flight_mode || modal.dataset.armed !== String(apState.armed))) {
+        modal.remove();
+        armFeedback('Trạng thái liên kết hoặc FC đã đổi. Đã hủy xác nhận.');
+      }
+      apSerialCounters();
+    }
+
+    async function apArmRequest(action) {
+      if (armPending || !requireAdminControl(action)) return;
+      const link = apState.link_id;
+      const diagnostic = action === 'PreArm';
+      const body = diagnostic ? {link_id: link} : {link_id: link, arm: action === 'ARM', confirm: true};
+      armPending = true;
+      armFeedback(`Đang chờ FC phản hồi ${action}…`);
+      renderArmPanel();
+      try {
+        const res = await _k230AuthedFetch('/api/ardupilot/' + (diagnostic ? 'prearm' : 'arm'),
+          {method: 'POST', body: JSON.stringify(body)});
+        const data = await res.json();
+        if (link !== apState.link_id) return;
+        if (!res.ok) throw new Error(data.detail || 'HTTP ' + res.status);
+        if (data.state?.link_id !== link) throw new Error('Không xác minh được phiên FC.');
+        if (diagnostic) {
+          if (data.ack && data.ack !== 'MOCK' && apState.link_alive) fcLastReply = performance.now();
+          armFeedback(data.ack === 'MOCK' ? 'Mô phỏng, chưa có liên kết radio thật.' :
+            `Phản hồi hai chiều · ACK 401 = ${data.ack}. Đây là phản hồi lệnh kiểm tra. Xem SYS_STATUS và cảnh báo FC.`);
+        } else {
+          if (data.ack !== 'ACCEPTED' || data.state.armed !== body.arm) throw new Error('Chưa xác nhận trạng thái FC.');
+          armFeedback('FC xác nhận ' + action + '.');
+        }
+      } catch (err) {
+        if (link === apState.link_id) armFeedback(`${action} · ${err.message} Kiểm tra trạng thái FC trước khi thao tác tiếp.`);
+      } finally {
+        armPending = false;
+        renderArmPanel();
+      }
+    }
+
     function _apOpenArmSlideModal() {
       if (!requireAdminControl('ARM / DISARM động cơ UAV')) return;
       if (!_apCheckObserverGuard()) return;
@@ -509,25 +703,18 @@
       modal.id = 'apArmSlideModal';
       modal.className = 'fixed inset-0 z-[9999] bg-slate-950/65 flex items-center justify-center p-4';
       const armLink = apState.link_id;
+      modal.dataset.mode = apState.flight_mode;
+      modal.dataset.armed = String(apState.armed);
+      modal.style.overflowY = 'auto';
       const defaultAct = apState.armed ? 'DISARM' : 'ARM';
       const curMode = String(apState.flight_mode || 'UNKNOWN').toUpperCase();
       const gpsFix = Number(apState.gps_fix_type || 0);
       const gpsLabel = String(apState.gps_fix_label || 'No GPS');
       const batV = Number(apState.battery_v || 0);
-      const prearmList = Array.isArray(apState.prearm_warnings) && apState.prearm_warnings.length
-        ? apState.prearm_warnings
-        : (Array.isArray(apState.status_log) ? apState.status_log.slice(-20).reverse().filter(it => {
-          const t = String((it && it.text) || '');
-          return t.startsWith('[FC]') && (/prearm|arm|gyro|ekf|compass/i.test(t) || Number(it.severity ?? 6) <= 4);
-        }).slice(0, 3).map(it => it.text) : []);
-      const prearmHtml = prearmList.length
-        ? prearmList.map(w => `<div class="truncate">• ${_apEscHtml(w)}</div>`).join('')
-        : (batV < 6.0
-          ? '<div class="text-amber-300">• Lưu ý: Nếu FC chỉ cắm USB (chưa cắm pin LiPo) hoặc đang chờ GPS 3D Fix, ArduPilot có thể chặn ARM chuẩn.</div>'
-          : '<div class="text-emerald-300">• Chưa ghi nhận cảnh báo PreArm gần đây từ FC.</div>');
-
+      const prearmHtml = (apState.prearm_warnings || []).map(w => `<div>${_apEscHtml(w)}</div>`).join('')
+        || 'Xem trạng thái FC và kiểm tra PreArm trước khi xác nhận.';
       modal.innerHTML = `
-        <div class="w-full max-w-md rounded-3xl bg-slate-900 text-white border border-slate-700 shadow-2xl p-5 flex flex-col gap-3.5">
+        <div style="max-height:94vh;overflow:auto" class="w-full max-w-md rounded-3xl bg-slate-900 text-white border border-slate-700 shadow-2xl p-5 flex flex-col gap-3.5">
           <div class="flex items-center justify-between">
             <h3 class="text-sm font-extrabold">🔒 Xác nhận ARM / DISARM (Slide-to-Confirm)</h3>
             <button type="button" id="btnCloseArmModal" class="w-7 h-7 rounded-full bg-slate-800 hover:bg-slate-700 text-xs font-bold">✕</button>
@@ -541,13 +728,6 @@
           <div id="apArmPrearmBox" class="rounded-2xl bg-slate-950/70 border border-amber-500/35 px-3 py-2 text-[11px] text-amber-200 flex flex-col gap-1">
             ${prearmHtml}
           </div>
-          <label class="text-xs font-semibold text-slate-300 flex flex-col gap-1.5">
-            Chọn lệnh điều khiển động cơ:
-            <select id="apArmSlideSelect" class="rounded-xl bg-slate-800 border border-slate-600 px-3 py-2 text-xs font-mono-code font-bold text-white">
-              <option value="ARM" ${defaultAct === 'ARM' ? 'selected' : ''}>ARM (Kích hoạt động cơ)</option>
-              <option value="DISARM" ${defaultAct === 'DISARM' ? 'selected' : ''}>DISARM (Ngắt động cơ)</option>
-            </select>
-          </label>
           <p class="text-xs text-amber-200">Kiểm tra vùng cánh quạt. Khi thử trên bàn, tháo toàn bộ cánh trước khi cấp nguồn. Giữ nguyên kiểm tra PreArm của FC.</p>
           <div id="apArmSlideHint" class="text-center text-xs font-bold text-amber-400">
             Kéo hết sang phải (100%) để xác nhận lệnh ${defaultAct}
@@ -562,16 +742,10 @@
       `;
       document.body.appendChild(modal);
 
-      const sel = document.getElementById('apArmSlideSelect');
-      const hint = document.getElementById('apArmSlideHint');
       const rng = document.getElementById('apArmSlideRange');
-      const updateHint = () => {
-        const act = sel.value;
-        hint.textContent = `Kéo hết sang phải (100%) để xác nhận lệnh ${act}`;
-        hint.className = act === 'DISARM' ? 'text-center text-xs font-bold text-rose-400' : 'text-center text-xs font-bold text-amber-400';
-
-      };
-      sel.addEventListener('change', () => { rng.value = '0'; updateHint(); });
+      rng.addEventListener('input', () => {
+        document.getElementById('apArmSlideHint').textContent = `${defaultAct} · ${rng.value}% · Kéo đến 100% để xác nhận`;
+      });
       const closeModal = () => modal.remove();
       document.getElementById('btnCloseArmModal').addEventListener('click', closeModal);
       document.getElementById('btnCancelArmModal').addEventListener('click', closeModal);
@@ -580,13 +754,16 @@
         if (submitted) return;
         if (Number(rng.value) >= 100) {
           submitted = true;
-          const act = sel.value;
+          if (!modal.isConnected || armLink !== apState.link_id || armLockReason()
+              || modal.dataset.mode !== apState.flight_mode || modal.dataset.armed !== String(apState.armed)) {
+            closeModal();
+            return armFeedback('Đã hủy do trạng thái FC thay đổi.');
+          }
           closeModal();
-          if (armLink !== apState.link_id || !apState.link_alive) return showToast('Liên kết FC đã thay đổi.', 'error');
-          const res = await apApiPost('/api/ardupilot/arm', { arm: act === 'ARM', confirm: true }, `${act} động cơ UAV`);
-          if (res) showToast(`FC xác nhận ${act}.`, act === 'ARM' ? 'success' : 'info');
+          await apArmRequest(defaultAct);
         } else {
           rng.value = '0';
+          document.getElementById('apArmSlideHint').textContent = 'Chưa gửi lệnh. Cần kéo hết đến 100%.';
         }
       };
       rng.addEventListener('mouseup', releaseFn);
@@ -1150,11 +1327,14 @@
         el.disabled = locked;
         el.classList.toggle('opacity-45', locked);
       });
+      renderArmPanel();
     }
 
     function apApplyTelemetryState(st) {
       if (!st || typeof st !== 'object') return;
       if (st.link_id !== apState.link_id) {
+        fcLastReply = 0;
+        armFeedback('');
         apVerifiedDraft = null;
         apState.pendingGoto = null;
         document.getElementById('apGotoConfirmBar')?.classList.add('hidden');
@@ -1598,9 +1778,24 @@
       });
       bind('btnApScanPorts', () => apScanSerialPorts(false));
       bind('btnApWebSerial', () => apConnectWebSerial());
+      bind('btnApRadio', () => apConnectWebSerial(true));
+      bind('btnApCheckPrearm', () => apArmRequest('PreArm'));
+      document.getElementById('fcFile').addEventListener('change', loadFcParams);
+      const fitFlightPanel = () => {
+        if (window.innerWidth < 960 && !document.getElementById('tabPanel_ardupilot').classList.contains('hidden')
+            && !document.getElementById('geminiSidebar').classList.contains('hidden')) {
+          document.getElementById('btnCollapseSidebar').click();
+        }
+      };
+      window.addEventListener('resize', fitFlightPanel);
+      document.getElementById('tabBtn_ardupilot').addEventListener('click', () => requestAnimationFrame(fitFlightPanel));
+      setInterval(apSerialCounters, 500);
       bind('btnApConnect', async () => {
         const customPort = (document.getElementById('apCustomPortInput')?.value || '').trim();
         const selPort = (document.getElementById('apComPortSelect')?.value || '').trim();
+        if (/^COM[0-9]+$/i.test(customPort) && (appState.cloudMode || location.hostname.endsWith('.onrender.com'))) {
+          return showToast('Cổng COM ở máy của bạn. Chọn LoRa / ESP32 qua USB hoặc USB Trình duyệt.', 'warning');
+        }
         const port = customPort || selPort;
         if (port === 'WEBSERIAL://BROWSER-USB') {
           await apConnectWebSerial();

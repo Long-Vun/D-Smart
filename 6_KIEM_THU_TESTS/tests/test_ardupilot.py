@@ -757,7 +757,7 @@ class TestArduPilotIntegration(unittest.TestCase):
                     arm_result["resp"] = client.post(
                         "/api/ardupilot/arm",
                         headers={"X-Session-Token": a_tok},
-                        json={"arm": True, "force": False, "confirm": True},
+                        json={"arm": True, "force": False, "confirm": True, "link_id": conn_msg["ardupilot"]["link_id"]},
                     )
 
                 t_arm = threading.Thread(target=_call_arm, daemon=True)
@@ -997,6 +997,117 @@ class TestArduPilotIntegration(unittest.TestCase):
         self.assertFalse(bridge.seen_mavlink)
         self.assertEqual(bridge.rx_buf, b"")
 
+
+    def test_gcs_readonly_diagnostics(self):
+        svc = ArduPilotMavlinkService()
+        svc._state.update(connected=True, is_mock=False, link_alive=True)
+        svc._last_hb_mono = time.monotonic()
+        def receive(kind, **fields):
+            svc._handle_mavlink_message(SimpleNamespace(get_type=lambda: kind, **fields))
+        receive("GPS_RAW_INT", fix_type=3, satellites_visible=12, eph=81)
+        receive("GPS2_RAW", fix_type=6, satellites_visible=18)
+        self.assertEqual(svc.get_state()["gps1_report"], dict(fix="3D Fix", sat=12, hdop=0.81))
+        receive("GPS_RAW_INT", fix_type=1, satellites_visible=255, eph=65535)
+        self.assertEqual(svc.get_state()["gps1_report"], dict(fix="No Fix", sat=None, hdop=None))
+        receive("GPS_GLOBAL_ORIGIN", latitude=210000000, longitude=1050000000)
+        self.assertFalse(svc.get_state()["home_reported"])
+        receive("HOME_POSITION", latitude=210000000, longitude=1050000000)
+        self.assertTrue(svc.get_state()["home_reported"])
+        receive("SYS_STATUS", voltage_battery=15640, onboard_control_sensors_present=65540,
+                onboard_control_sensors_enabled=65540, onboard_control_sensors_health=65536)
+        self.assertEqual(svc.get_state()["sensor_report"],
+                         dict(compass=False, rc=True, battery=None, volts=15.64))
+        receive("SYS_STATUS", voltage_battery=65535)
+        self.assertTrue(all(v is None for v in svc.get_state()["sensor_report"].values()))
+        svc._last_prearm_sys -= 5
+        svc._last_gps_raw_ts -= 5
+        self.assertIsNone(svc.get_state()["sensor_report"])
+        self.assertIsNone(svc.get_state()["gps1_report"])
+        svc._reset_state_disconnected()
+        self.assertFalse(svc.get_state()["home_reported"])
+
+    def test_lora_prearm_status_and_stale_link(self):
+        from unittest.mock import Mock
+        from pymavlink import mavutil
+        svc = ArduPilotMavlinkService()
+        svc._state.update(connected=True, is_mock=False, link_alive=True, link_id="radio-1",
+                          radio_low_rate=True, flight_mode="LOITER")
+        svc._last_hb_mono = time.monotonic()
+        mav = Mock()
+        svc._conn = SimpleNamespace(mav=mav)
+        svc._request_telemetry_streams(svc._conn)
+        self.assertFalse(mav.mock_calls)
+        def ack(*args):
+            svc._handle_mavlink_message(SimpleNamespace(get_type=lambda: "COMMAND_ACK", command=args[2], result=0))
+        mav.command_long_send.side_effect = ack
+        with self.assertRaises(RuntimeError):
+            svc.check_prearm("old")
+        with self.assertRaises(RuntimeError):
+            svc.arm_disarm(True, confirm=True, link_id="old")
+        mav.command_long_send.assert_not_called()
+        res = svc.check_prearm("radio-1")
+        self.assertEqual(res["ack"], "ACCEPTED")
+        self.assertIsNone(res["state"]["prearm_health"])
+        self.assertFalse(res["state"]["armed"])
+        self.assertEqual(mav.command_long_send.call_args.args[2], mavutil.mavlink.MAV_CMD_RUN_PREARM_CHECKS)
+        bit = mavutil.mavlink.MAV_SYS_STATUS_PREARM_CHECK
+        for health in (0, bit):
+            svc._handle_mavlink_message(SimpleNamespace(get_type=lambda: "SYS_STATUS",
+                onboard_control_sensors_present=bit, onboard_control_sensors_enabled=bit,
+                onboard_control_sensors_health=health))
+            self.assertEqual(svc.get_state()["prearm_health"], bool(health))
+        svc._last_hb_mono -= 5
+        state = svc.get_state()
+        self.assertGreaterEqual(state["heartbeat_age_ms"], 5000)
+        self.assertIsNone(state["prearm_health"])
+        self.assertFalse(state["link_alive"])
+        with self.assertRaisesRegex(RuntimeError, "HEARTBEAT"):
+            svc.check_prearm("radio-1")
+        with self.assertRaisesRegex(RuntimeError, "HEARTBEAT"):
+            svc.arm_disarm(True, confirm=True, link_id="radio-1")
+        self.assertEqual(mav.command_long_send.call_count, 1)
+
+    def test_lora_prearm_diagnostics_without_motor_command(self):
+        from fastapi.testclient import TestClient
+        from pymavlink.dialects.v20 import ardupilotmega as m
+        with TestClient(self.app) as client:
+            token = client.post("/api/auth/login", json={"username":"admin_nitro", "password":"admin123"}).json()["token"]
+            headers = {"X-Session-Token":token}
+            path = "/api/ardupilot/prearm"
+            with client.websocket_connect(f"/ws/ardupilot/webserial?token={token}&label=WEBSERIAL://LORA&baud=115200") as ws:
+                self.assertEqual(ws.receive_json()["type"], "bridge_ready")
+                fc = m.MAVLink(None, srcSystem=42, srcComponent=1)
+                ws.send_bytes(fc.heartbeat_encode(2, 3, 1, 5, 3).pack(fc))
+                seen = []
+                for _ in range(10):
+                    pkt = ws.receive()
+                    if pkt.get("bytes"):
+                        seen.extend(fc.parse_buffer(pkt["bytes"]) or [])
+                    else:
+                        st = json.loads(pkt["text"])["ardupilot"]
+                        break
+                self.assertTrue(st["radio_low_rate"])
+                body = {"link_id": st["link_id"]}
+                self.assertEqual(client.post(path, headers=headers, json={"link_id": "old"}).status_code, 400)
+                result = []
+                t = threading.Thread(target=lambda: result.append(client.post(path, headers=headers, json=body)), daemon=True)
+                t.start()
+                for _ in range(10):
+                    pkt = ws.receive()
+                    seen.extend(fc.parse_buffer(pkt.get("bytes") or b"") or [])
+                    if any(x.get_type()=="COMMAND_LONG" for x in seen):
+                        break
+                tx = [x for x in seen if x.get_type()!="HEARTBEAT"]
+                self.assertEqual(len(tx), 1)
+                self.assertEqual((tx[0].command,tx[0].target_system),(401,42))
+                ws.send_bytes(fc.statustext_encode(4, b"PreArm: Need 3D Fix").pack(fc)
+                              + fc.command_ack_encode(401,0,0,0,255,190).pack(fc))
+                t.join(4)
+                self.assertEqual(result[0].status_code,200)
+                data = result[0].json()
+                self.assertEqual(data["ack"],"ACCEPTED")
+                self.assertFalse(data["state"]["armed"])
+                self.assertIn("[FC] PreArm: Need 3D Fix",data["state"]["prearm_warnings"])
 
 
 if __name__ == "__main__":

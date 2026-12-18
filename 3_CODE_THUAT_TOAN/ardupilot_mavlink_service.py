@@ -297,6 +297,7 @@ class ArduPilotMavlinkService:
         self._on_lap_complete_cb: Any = None
 
         self._state: Dict[str, Any] = self._build_initial_state()
+        self._last_prearm_sys = 0.0
         self._status_log: deque[Dict[str, Any]] = deque(maxlen=50)
 
     def set_patrol_callbacks(self, on_lap_start: Any = None, on_lap_complete: Any = None) -> None:
@@ -375,6 +376,11 @@ class ArduPilotMavlinkService:
             "mission_verified": False,
             "mission_id": "",
             "link_id": "",
+            "prearm_health": None,
+            "sensor_report": None,
+            "gps1_report": None,
+            "home_reported": False,
+            "radio_low_rate": False,
             "last_error": "",
         }
 
@@ -431,6 +437,7 @@ class ArduPilotMavlinkService:
         }
         with self._state_lock:
             self._status_log.append(entry)
+            self._updates.notify_all()
 
     def _recent_prearm_reasons_locked(self, since_ts: float = 0.0, limit: int = 3) -> List[str]:
         cutoff = since_ts if since_ts > 0.0 else (time.time() - 15.0)
@@ -444,7 +451,9 @@ class ArduPilotMavlinkService:
                 continue
             low = txt.lower()
             sev = int(entry.get("severity", 6))
-            if ("prearm" in low) or ("arm" in low) or ("gyro" in low) or ("ekf" in low) or ("compass" in low) or (sev <= 4):
+            if (re.search(r"\b(?:prearm|arm)\s*:", low) or
+                    (sev <= 4 and any(word in low for word in ("gyro", "ekf", "compass", "battery", "throttle", "failsafe", "gps", "safety")))):
+
                 if txt not in seen:
                     seen.add(txt)
                     out.append(txt)
@@ -461,6 +470,8 @@ class ArduPilotMavlinkService:
             self._state = self._build_initial_state()
             self._apply_persistent_prefs_locked()
             self._state["last_error"] = keep_error
+            self._last_prearm_sys = 0.0
+            self._status_log.clear()
             self._mock_target = None
             self._mock_mission_idx = 0
             self._last_hb_mono = self._last_fix_mono = self._last_seq_mono = 0.0
@@ -574,6 +585,7 @@ class ArduPilotMavlinkService:
             self._state["is_mock"] = False
             self._state["link_id"] = link_id or secrets.token_hex(12)
             self._state["port"] = shown_port
+            self._state["radio_low_rate"] = shown_port == "WEBSERIAL://LORA"
             self._state["baud"] = baud_int
             src_sys = int(getattr(hb, "get_srcSystem", lambda: 1)() or conn.target_system or 1)
             src_comp = int(getattr(hb, "get_srcComponent", lambda: 1)() or conn.target_component or 1)
@@ -618,6 +630,7 @@ class ArduPilotMavlinkService:
             self._apply_persistent_prefs_locked()
             self._state["connected"] = True
             self._state["is_mock"] = True
+            self._state["link_id"] = secrets.token_hex(12)
             self._state["port"] = port_label
             self._state["baud"] = baud_int
             self._state["link_alive"] = True
@@ -692,6 +705,10 @@ class ArduPilotMavlinkService:
             pass
 
     def _request_telemetry_streams(self, conn: Any) -> None:
+        # A transparent narrowband modem must not be flooded with ALL + attitude requests.
+        # Respect the rates configured by the pilot on the FC. Keep the GCS heartbeat.
+        if self._state.get("radio_low_rate"):
+            return
         try:
             with self._tx_lock:
                 t_sys = int(self._state.get("target_system", 1))
@@ -749,6 +766,8 @@ class ArduPilotMavlinkService:
                 mode_name = "UNKNOWN"
         prev_mode = str(self._state.get("flight_mode", "UNKNOWN"))
         prev_armed = bool(self._state.get("armed", False))
+        if armed_flag != prev_armed:
+            self._last_prearm_sys = 0.0
         self._state["armed"] = armed_flag
         self._state["flight_mode"] = mode_name
         self._state["mav_type"] = int(getattr(msg, "type", 0))
@@ -876,6 +895,19 @@ class ArduPilotMavlinkService:
             ca = int(getattr(msg, "current_battery", -1))
             rem = int(getattr(msg, "battery_remaining", -1))
             with self._state_lock:
+                bit = 1 << 28  # MAV_SYS_STATUS_PREARM_CHECK
+                present = int(getattr(msg, "onboard_control_sensors_present", 0))
+                enabled = int(getattr(msg, "onboard_control_sensors_enabled", 0))
+                health = int(getattr(msg, "onboard_control_sensors_health", 0))
+                self._state["prearm_health"] = bool(health & bit) if present & enabled & bit else None
+                def sensor(mask):
+                    return bool(health & mask) if present & enabled & mask else None
+
+                self._state["sensor_report"] = {
+                    "compass": sensor(4), "rc": sensor(65536), "battery": sensor(33554432),
+                    "volts": round(mv / 1000.0, 3) if 0 < mv < 65535 else None,
+                }
+                self._last_prearm_sys = time.monotonic()
                 if mv > 0 and mv != 65535:
                     self._state["battery_v"] = round(mv / 1000.0, 2)
                 if ca >= 0:
@@ -887,14 +919,19 @@ class ArduPilotMavlinkService:
         if mtype in ("GPS_RAW_INT", "GPS2_RAW"):
             fix_t = int(getattr(msg, "fix_type", 0))
             sats = int(getattr(msg, "satellites_visible", 0))
-            eph = int(getattr(msg, "eph", 9999))
+            eph = int(getattr(msg, "eph", 65535))
             raw_lat = _safe_float(getattr(msg, "lat", 0)) / 1e7
             raw_lon = _safe_float(getattr(msg, "lon", 0)) / 1e7
             raw_alt = _safe_float(getattr(msg, "alt", 0)) / 1000.0
             now_mono = time.monotonic()
-            if mtype == "GPS_RAW_INT":
-                self._last_gps_raw_ts = now_mono
             with self._state_lock:
+                if mtype == "GPS_RAW_INT":
+                    self._last_gps_raw_ts = now_mono
+                    self._state["gps1_report"] = {
+                        "fix": GPS_FIX_LABELS.get(fix_t, f"Fix {fix_t}"),
+                        "sat": sats if 0 <= sats < 255 else None,
+                        "hdop": round(eph / 100, 2) if 0 < eph < 65535 else None,
+                    }
                 if mtype == "GPS2_RAW":
                     gps1_stale = self._last_gps_raw_ts == 0.0 or (now_mono - self._last_gps_raw_ts) > 3.0
                     cur_fix = int(self._state.get("gps_fix_type", 0))
@@ -926,6 +963,8 @@ class ArduPilotMavlinkService:
             halt = _safe_float(getattr(msg, "altitude", 0)) / 1000.0
             if abs(hlat) > 0.0001 or abs(hlon) > 0.0001:
                 with self._state_lock:
+                    if mtype == "HOME_POSITION":
+                        self._state["home_reported"] = True
                     if mtype == "GPS_GLOBAL_ORIGIN" and (
                         abs(self._state["home_lat"]) > 0.0001 or abs(self._state["home_lon"]) > 0.0001
                     ):
@@ -1343,7 +1382,7 @@ class ArduPilotMavlinkService:
             if not self._state["is_mock"] and (
                 self._conn is None or not self._state["link_alive"] or time.monotonic() - self._last_hb_mono > 4
             ):
-                raise RuntimeError("Mất HEARTBEAT của FC. Kiểm tra UART, Wi-Fi và nguồn trước khi điều khiển.")
+                raise RuntimeError("Mất HEARTBEAT của FC. Kiểm tra nguồn, UART và đường truyền MAVLink.")
             return bool(self._state["is_mock"]), self._conn
 
     def _invalidate_mission_locked(self):
@@ -1467,11 +1506,36 @@ class ArduPilotMavlinkService:
         self._append_status(f"FC xác nhận chế độ {mode_u}.", severity=6)
         return {"status": "ok", "mode": mode_u, "ack": ack, "state": self.get_state()}
 
+    def _check_arm_link(self, expected_link: Optional[str]) -> None:
+        if expected_link is not None and expected_link != self._state["link_id"]:
+            raise RuntimeError("Phiên FC đã đổi. Kiểm tra lại thiết bị và trạng thái trước khi xác nhận.")
+
     @_exclusive
-    def arm_disarm(self, arm: bool, force: bool = False, confirm: bool = False) -> Dict[str, Any]:
+    def check_prearm(self, link_id: str) -> Dict[str, Any]:
+        """MAV_CMD_RUN_PREARM_CHECKS only. An ACK is not proof that the checks passed."""
+        self._ensure_control_allowed("PREARM")
+        mock, _ = self._require_connected()
+        self._check_arm_link(link_id)
+        if self._state["armed"]:
+            raise RuntimeError("FC đang ARM. Không chạy kiểm tra PreArm.")
+        if mock:
+            return {"status": "ok", "ack": "MOCK", "state": self.get_state()}
+        ack = self._send_command_long_with_ack(
+            mavutil.mavlink.MAV_CMD_RUN_PREARM_CHECKS, timeout_sec=3.0)
+        self._check_arm_link(link_id)
+        self._require_connected()
+        self._append_status(f"Kiểm tra PreArm • ACK 401 = {ack}. Xem SYS_STATUS và thông báo FC.")
+        return {"status": "ok", "ack": ack, "state": self.get_state()}
+
+    @_exclusive
+    def arm_disarm(self, arm: bool, force: bool = False, confirm: bool = False,
+                   link_id: Optional[str] = None) -> Dict[str, Any]:
         self._ensure_control_allowed("ARM" if arm else "DISARM")
-        if arm and not confirm:
-            raise ValueError("Yêu cầu xác nhận an toàn (confirm=True) trước khi ARM động cơ.")
+        if not confirm:
+            raise ValueError("Cần xác nhận thao tác ARM / DISARM.")
+        if force:
+            raise ValueError("Không cho phép bỏ qua kiểm tra an toàn của FC.")
+        self._check_arm_link(link_id)
         is_mock, _ = self._require_connected()
         if is_mock:
             with self._state_lock:
@@ -1485,10 +1549,10 @@ class ArduPilotMavlinkService:
             return {"status": "ok", "armed": bool(arm), "ack": "ACCEPTED", "state": self.get_state()}
 
         p1 = 1.0 if arm else 0.0
-        if force:
-            raise ValueError("Không cho phép bỏ qua kiểm tra an toàn của FC.")
+        if self._state["armed"] == bool(arm):
+            raise RuntimeError("Trạng thái FC đã thay đổi hoặc trùng với yêu cầu. Không gửi lại lệnh.")
         if arm and self._state["flight_mode"] == "AUTO":
-            raise RuntimeError("Không ARM từ web khi FC đang ở AUTO.")
+            raise RuntimeError("FC ở AUTO. Web không ARM trong AUTO. Kiểm tra chế độ trên tay điều khiển.")
         sent = time.monotonic()
         p2 = 0.0
         cmd_ts = time.time() - 0.5
@@ -1499,11 +1563,16 @@ class ArduPilotMavlinkService:
             timeout_sec=3.0,
         )
         label = "ARM" if arm else "DISARM"
+        self._check_arm_link(link_id)
         if ack != "ACCEPTED":
-            time.sleep(0.15)
-            reasons = self._recent_prearm_reasons(since_ts=cmd_ts, limit=3)
-            raise RuntimeError(f"FC từ chối {label} ({ack}). " + " | ".join(reasons))
+            # On a slow radio STATUSTEXT can arrive after the ACK.
+            with self._updates:
+                reasons = self._updates.wait_for(
+                    lambda: self._recent_prearm_reasons_locked(since_ts=cmd_ts, limit=3), timeout=0.8)
+            detail = " | ".join(reasons) if reasons else "Xem thông báo PreArm mới nhất từ FC."
+            raise RuntimeError(f"FC từ chối {label} ({ack}). {detail}")
         self._wait_fc("armed", bool(arm), sent)
+        self._check_arm_link(link_id)
         self._append_status(f"FC xác nhận {label}.", severity=5 if arm else 6)
         return {"status": "ok", "armed": bool(arm), "ack": ack, "state": self.get_state()}
 
@@ -2128,9 +2197,21 @@ class ArduPilotMavlinkService:
     def get_state(self) -> Dict[str, Any]:
         with self._state_lock:
             snap = dict(self._state)
+            age = time.monotonic() - self._last_hb_mono
+            snap["heartbeat_age_ms"] = round(age * 1000) if self._last_hb_mono else None
+            if (snap["armed"] or not snap["link_alive"] or age > 4
+                    or time.monotonic() - self._last_prearm_sys > 4):
+                snap["prearm_health"] = None
             snap["navigation_ready"] = snap["is_mock"] or self._navigation_ready()
             if not snap["is_mock"]:
                 snap["link_alive"] = snap["link_alive"] and time.monotonic() - self._last_hb_mono <= 4
+            live = snap["connected"] and snap["link_alive"] and not snap["is_mock"]
+            now = time.monotonic()
+            if not live or not self._last_prearm_sys or now - self._last_prearm_sys > 4:
+                snap["sensor_report"] = None
+            if not live or not self._last_gps_raw_ts or now - self._last_gps_raw_ts > 3:
+                snap["gps1_report"] = None
+            snap["home_reported"] = live and snap["home_reported"]
             snap["flight_path"] = [list(pt) for pt in self._state["flight_path"]]
             snap["mission_waypoints"] = [dict(wp) for wp in self._state["mission_waypoints"]]
             snap["mission_home_item"] = dict(self._state.get("mission_home_item") or make_home_item(0.0, 0.0, 0.0))

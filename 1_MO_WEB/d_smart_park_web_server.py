@@ -855,7 +855,12 @@ class ArduPilotModeRequest(BaseModel):
     mission_id: str = ""
 
 
+class ArduPilotPrearmRequest(BaseModel):
+    link_id: str
+
+
 class ArduPilotArmRequest(BaseModel):
+    link_id: Optional[str] = None
     arm: bool
     force: bool = False
     confirm: bool = False
@@ -3569,6 +3574,16 @@ def create_web_app(
         except (ValueError, RuntimeError) as e:
             raise HTTPException(status_code=400, detail=str(e))
 
+    @app.post("/api/ardupilot/prearm")
+    def api_ardupilot_prearm(req: ArduPilotPrearmRequest, user: Dict[str, Any] = Depends(get_current_user)):
+        try:
+            check_permission(user, "control_system")
+            return ap_service.check_prearm(req.link_id)
+        except PermissionError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+        except (ValueError, RuntimeError, OSError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
     @app.post("/api/ardupilot/arm")
     def api_ardupilot_arm(
         req: ArduPilotArmRequest,
@@ -3576,7 +3591,11 @@ def create_web_app(
     ) -> Dict[str, Any]:
         try:
             check_permission(user, "control_system")
-            return ap_service.arm_disarm(arm=req.arm, force=req.force, confirm=req.confirm)
+            active_link = ap_service.get_state()
+            if req.link_id is None and not active_link["is_mock"]:
+                raise ValueError("Thiếu mã phiên FC. Tải lại trang để cập nhật giao diện.")
+            return ap_service.arm_disarm(arm=req.arm, force=req.force, confirm=req.confirm,
+                                         link_id=req.link_id if req.link_id is not None else active_link["link_id"])
         except PermissionError as e:
             raise HTTPException(status_code=403, detail=str(e))
         except (ValueError, RuntimeError) as e:
@@ -3941,6 +3960,10 @@ def create_web_app(
                         except _sock_ws.timeout:
                             continue
                         if not chunk:
+                            # connect() closes TCP before raising its initial heartbeat error.
+                            # Let the watcher report it before tearing down the WebSocket.
+                            if not stop_flag and not t_watch.done():
+                                await _aio.wait({t_watch}, timeout=1.0)
                             break
                         await websocket.send_bytes(chunk)
                 except Exception:
@@ -3974,6 +3997,7 @@ def create_web_app(
                 for t_job in (t_ws, t_tcp, t_watch):
                     if not t_job.done():
                         t_job.cancel()
+                await _aio.gather(t_ws, t_tcp, t_watch, return_exceptions=True)
         except Exception as exc_ws:
             try:
                 await websocket.send_json({"type": "error", "detail": str(exc_ws)})
@@ -3981,6 +4005,10 @@ def create_web_app(
                 pass
         finally:
             stop_flag = True
+            try:
+                await websocket.close()
+            except Exception:
+                pass
             if k230_link["owner"] == link_id:
                 k230_link.update(owner="", phase="waiting")
             if srv_sock is not None:
@@ -4027,7 +4055,8 @@ def create_web_app(
         if not clean_lbl.startswith("WEBSERIAL://"):
             clean_lbl = "WEBSERIAL://USB-FC"
         await websocket.accept()
-        await _run_tcp_ws_mavlink_bridge(websocket, baud_i, clean_lbl, heartbeat_timeout_sec=6.0)
+        timeout = 12.0 if clean_lbl == "WEBSERIAL://LORA" else 6.0
+        await _run_tcp_ws_mavlink_bridge(websocket, baud_i, clean_lbl, heartbeat_timeout_sec=timeout)
 
     @app.websocket("/ws/k230/mavlink")
     async def ws_k230_mavlink_bridge(

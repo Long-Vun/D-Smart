@@ -2035,8 +2035,10 @@
               <div class="md:col-span-2">
                 <label class="block text-[11px] font-bold text-slate-700 mb-1">Baudrate</label>
                 <select id="apBaudSelect" class="w-full liquid-glass-input rounded-xl px-2.5 py-2 text-xs font-mono-code text-slate-900 bg-white">
+                  <option value="9600">9600</option>
+                  <option value="19200">19200</option>
                   <option value="57600" selected>57600 (SiK Telemetry)</option>
-                  <option value="115200">115200 (Pixhawk USB)</option>
+                  <option value="115200">115200 (ESP32 / USB)</option>
                   <option value="921600">921600 (High Speed)</option>
                   <option value="38400">38400</option>
                 </select>
@@ -2050,6 +2052,13 @@
                 <button id="btnApDisconnect" type="button" class="px-2.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-300 text-xs font-semibold whitespace-nowrap transition">Ngắt</button>
                 <button id="btnApWebSerial" type="button" title="Kết nối FC / SiK USB bằng Chrome Web Serial (chạy được trên Cloud Render)" class="px-2.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-300 text-xs font-semibold whitespace-nowrap transition">🌐 USB Trình duyệt</button>
                 <button id="btnApQuickMock" type="button" title="Khởi chạy nhanh ArduPilot SITL mô phỏng" class="px-2.5 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-300 text-xs font-semibold whitespace-nowrap transition">🧪 SITL</button>
+              </div>
+            </div>
+            <div class="flex flex-wrap gap-2 items-center bg-sky-50 rounded-xl border border-sky-200 px-3 py-2">
+              <button id="btnApRadio" type="button" class="px-3 py-2 rounded-xl bg-blue-600 text-white text-xs font-bold">LoRa / ESP32 qua USB</button>
+              <div class="flex-1 text-xs text-slate-700">
+                <p id="apSerialStatus" role="status">Chọn baud USB của ESP32 ở trên rồi mở cổng. Cần MAVLink hai chiều, dữ liệu đếm xe JSON không điều khiển được FC.</p>
+                <p id="apSerialBytes" class="font-mono-code text-[11px]"></p>
               </div>
             </div>
           </div>
@@ -2244,10 +2253,26 @@
                 </div>
               </div>
 
+              <section class="glass-card rounded-3xl p-3.5 text-xs" id="fcPanel" style="min-width:0;overflow-wrap:anywhere">
+                <h3 class="font-extrabold text-slate-800 uppercase">Chẩn đoán trước chuyến bay</h3>
+                <p class="text-slate-500 mt-1">Hồ sơ HGLRC M100 · 6 chân · LiPo 4S</p>
+                <dl id="fcReadings" style="margin:8px 0"></dl>
+                <p id="fcHint" style="white-space:pre-line;line-height:1.55;color:#9f3412"></p>
+                <details style="min-width:0;max-width:100%;margin-top:9px;border-top:1px solid #dbe4ed;padding-top:9px">
+                  <summary style="cursor:pointer;font-weight:700;color:#075985">Đọc file .param từ Mission Planner</summary>
+                  <p class="my-2">Chỉ đọc tại trình duyệt. Giá trị trong file có thể khác cấu hình hiện tại trên FC.</p>
+                  <input id="fcFile" type="file" accept=".param,.parm" style="width:100%;max-width:100%;min-width:0">
+                  <p id="fcParams" role="status" style="white-space:pre-line;line-height:1.65;margin-top:6px"></p>
+                </details>
+              </section>
               <!-- ARM Slide-to-Confirm & Takeoff -->
               <div class="glass-card rounded-3xl p-3.5 flex flex-col gap-2.5">
                 <h3 class="text-xs font-extrabold text-slate-800 uppercase">Động cơ &amp; Cất cánh</h3>
-                <button id="btnApOpenArmSlider" type="button" class="w-full px-3 py-2.5 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold shadow-sm transition">🔒 ARM / DISARM (Kéo thanh trượt xác nhận)</button>
+                <p id="apArmReason" class="text-xs font-semibold text-slate-700">Đang chờ trạng thái FC.</p>
+                <button id="btnApCheckPrearm" type="button" disabled class="px-3 py-2 rounded-xl bg-sky-50 text-sky-800 border border-sky-200 text-xs font-bold">Kiểm tra PreArm · không bật động cơ</button>
+                <p id="apArmFeedback" role="status" class="text-xs font-semibold text-slate-800"></p>
+                <p id="apFcWarnings" class="text-xs font-semibold text-rose-700"></p>
+                <button id="btnApOpenArmSlider" disabled type="button" class="w-full px-3 py-2.5 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold shadow-sm transition">🔒 ARM / DISARM (Kéo thanh trượt xác nhận)</button>
                 <div class="flex items-center gap-2 pt-1.5 border-t border-slate-200">
                   <label class="text-xs font-semibold text-slate-700 whitespace-nowrap">Độ cao (m):</label>
                   <input id="apTakeoffAltInput" type="number" min="1" max="120" step="1" value="10" class="w-20 liquid-glass-input rounded-xl px-2.5 py-1.5 text-xs font-mono-code text-slate-900" />
@@ -2347,7 +2372,7 @@
   <script src="/assets/dsmart_samples.js?v=20261214f"></script>
   <script src="/assets/dsmart_fpv_engine.js?v=20261216a"></script>
   <script src="/assets/dsmart_app.js?v=20261216a.2"></script>
-  <script src="/assets/dsmart_ardupilot.js?v=20261217k"></script>
+  <script src="/assets/dsmart_ardupilot.js?v=m100-1"></script>
 </body>
 
 </html>

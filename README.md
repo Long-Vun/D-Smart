@@ -63,6 +63,7 @@ Dữ liệu SQLite được lưu bền vững tại `/app/data/dsmart_park_web.d
 
 ## 4. Kết nối CanMV K230 Mini & ESP32 E01-2G4M27SX
 
+- **ESP32-WROOM qua LoRa và USB**. Xem [kiểm tra MAVLink hai chiều, lỗi mất HEARTBEAT và PreArm](DOCS_HUONG_DAN/ESP32_LORA_ARM.md) trước khi dùng mẫu UART.
 - **SpeedyBee F405 Mini chạy ArduCopter qua K230 Wi-Fi**. Xem [đấu UART, cấu hình thẻ nhớ và kiểm tra AUTO](DOCS_HUONG_DAN/F405_MINI_K230.md). Cần cập nhật chương trình K230 cùng máy chủ. Đặt thông tin riêng trong `/sdcard/k230_local.py`, dùng mẫu `3_CODE_THUAT_TOAN/k230_local.example.py`. Kiểm tra trước ở chế độ `mavlink_only`, sau đó chọn `stream_and_telemetry` nếu dùng cả camera và KPU.
 - **RF ngoài trời (E01-2G4M27SX + ESP32)**: Nạp `3_CODE_THUAT_TOAN/esp32_e01_ground_rx/esp32_e01_ground_rx.ino` vào ESP32 mặt đất, cắm USB vào máy trạm chạy Ground Control để đẩy dữ liệu telemetry/báo cáo vòng lên dashboard qua `esp32_rf_serial_service.py`.
 
