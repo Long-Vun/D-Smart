@@ -12,7 +12,7 @@
 
 - Cảnh báo chỉ xuất hiện khi đang mở mục này, có mạng và đã yêu cầu dự báo. Trình duyệt có thể tạm dừng bộ hẹn giờ khi ở nền. Dự báo tự làm mới sau tối đa 15 phút hoặc khi sang giờ mới. Nếu API không trả đủ dự báo hợp lệ, web chuyển về trạng thái chưa xác định.
 - Dữ liệu mưa từ mô hình thời tiết không xác nhận bãi đỗ có ngập hay không. Độ sâu nước, diện tích ngập, trạng thái đường và số xe bị ảnh hưởng chưa được đo. Đối chiếu bản tin cơ quan khí tượng, cảm biến và quan sát tại chỗ. Không tự động thay đổi nhiệm vụ hoặc điều khiển UAV.
-- Bản đồ sử dụng Leaflet, CARTO và OpenStreetMap. Dịch vụ bản đồ nhận yêu cầu ô bản đồ khi xem. Dự báo gửi tọa độ làm tròn đến 0,01 độ qua máy chủ ứng dụng tới Open-Meteo. Tọa độ làm tròn có thể có trong nhật ký HTTP và lịch sử trên thiết bị.
+- Bản đồ sử dụng Leaflet và [OpenStreetMap](https://www.openstreetmap.org/copyright). Dịch vụ bản đồ nhận yêu cầu ô bản đồ và tên miền của trang khi xem. Nếu nền bản đồ bị thiếu, bấm Thử tải lại bản đồ. Vẫn có thể nhập tọa độ và yêu cầu dự báo khi không tải được bản đồ. Dự báo gửi tọa độ làm tròn đến 0,01 độ qua máy chủ ứng dụng tới Open-Meteo. Tọa độ làm tròn có thể có trong nhật ký HTTP và lịch sử trên thiết bị.
 - Dữ liệu thời tiết [Open-Meteo](https://open-meteo.com/en/docs), CC BY 4.0, đã tổng hợp lại theo giờ. API miễn phí chỉ cho mục đích phi thương mại theo [điều khoản](https://open-meteo.com/en/terms). Cần dùng gói phù hợp và cấu hình lại nguồn nếu thương mại hóa.
 
 ## Cập nhật
@@ -20,3 +20,18 @@
 Giải nén gói cập nhật ở thư mục gốc của dự án M100-GCS. Gói chứa cả bản sửa lưu S1/S2. Sao lưu nhiệm vụ bằng Lưu File trước khi triển khai lại Render Free. Cập nhật cùng lúc máy chủ, HTML, CSS và JavaScript. Không cần train model, thay đổi firmware hay thêm thư viện Python. Máy chủ cần kết nối HTTPS tới api.open-meteo.com. Sau khi khởi động lại, tải lại trang bằng Ctrl+F5.
 
 API GET /api/flood/forecast dùng quyền xem đã đăng nhập. Đặt hai tham số lat và lon. Máy chủ giữ bộ nhớ đệm riêng tối đa 15 phút theo tọa độ và không dùng lại kết quả của giờ trước. Giới hạn 40 lượt gọi nguồn mỗi phút, 360 mỗi giờ trên mỗi tiến trình.
+
+## Thử cảnh báo tại Triều Khúc
+
+Mở **Nguy cơ ngập → Mô phỏng mưa ngập**. Bản đồ chuyển tới điểm tham chiếu [Triều Khúc, Hà Nội](https://www.geonames.org/1563875/trieu-khuc.html) theo GeoNames. Điểm này chỉ dùng minh họa. Không suy ra hiện trạng ngập của tuyến đường từ vị trí đánh dấu.
+
+Chọn thủ công từng kịch bản hoặc nhấn **Chạy 4 bước**. Bước đầu hiển thị ngay, sau đó mỗi 5 giây chuyển sang bước kế tiếp. Kết thúc ở bước 4 để bạn xem kết quả. Bấm **Tạm dừng** để dừng ở bước đang xem.
+
+| Kịch bản | Tổng mưa 3 giờ | Độ sâu nước đặt sẵn | Kết quả với ngưỡng 30 mm |
+| --- | ---: | ---: | --- |
+| Mưa nhẹ | 6 mm | 0 cm | Dưới ngưỡng |
+| Mưa tăng | 30 mm | 0 cm | Chạm ngưỡng, cảnh báo mưa |
+| Ngập giả lập | 75 mm | 25 cm | Cảnh báo mưa và nước trên đường |
+| Nước rút | 6 mm | 5 cm | Dưới ngưỡng mưa, vẫn có nước |
+
+Các bước là tình huống giả định độc lập, không phải mô hình thủy văn. Không có dự báo hay số liệu ngập thật trong chế độ thử. Bạn có thể thay đổi ngưỡng thử mà không ảnh hưởng ngưỡng dự báo thật. Mô phỏng không cần kết nối FC, không gửi lệnh bay và không ghi lịch sử dự báo. Bản đồ nền vẫn cần mạng. Nhấn **Thoát mô phỏng** để trở về tọa độ cũ. Nếu đã bật dự báo trước đó, trang sẽ lấy lại dự báo khi quay về.

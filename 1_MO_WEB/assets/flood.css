@@ -42,3 +42,19 @@
  #rain.rain-print{position:static}
  #rain.rain-print tr{break-inside:avoid}
 }
+
+#rain #rainPending:not(:empty){background:#f0f6fa;padding:14px;border-radius:12px;font-size:14px;color:#345169}
+#rainBars:empty,#rain #rainRetry[hidden]{display:none}
+#rain #rainRetry{margin-top:8px}
+#rain #rainDemo{border:1px solid #bfcced;background:#f4f7ff;padding:13px 18px}
+#rain #rainToggle,#rain #rainPlay{background:#36449b;color:white;border-color:#36449b}
+#rain.testing #rainDemo{border:2px solid #6954bd;background:#f7f5ff}
+#rain.testing #rainTag,#rain.testing #rainChartTitle{color:#6340a7}
+#rain.testing :is(#rainGPS,#rainForm,#rainSource,#rainHistory,#rainDisclaimer),#rainScenarios[hidden]{display:none!important}
+#rainCases{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:12px 0}
+#rain #rainCases button{text-align:left;display:grid;gap:4px}
+#rain #rainCases span,#rainStep{font-size:12px;font-weight:500}
+#rain #rainCases [aria-pressed=true]{border-color:#6555ba;box-shadow:inset 0 0 0 1px #6555ba;background:#eae6ff;color:#43288d}
+#rain #rainTestLimit{display:inline-block;width:90px;margin-left:6px}
+#rain.testing #rainMap{cursor:grab}
+@media(max-width:760px){#rainCases{grid-template-columns:repeat(2,minmax(0,1fr))}}
