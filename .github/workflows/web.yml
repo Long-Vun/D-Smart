@@ -19,6 +19,7 @@ jobs:
           python -m pip install -r requirements-web.txt httpx==0.28.1
           node --check 1_MO_WEB/assets/dsmart_app.js
           node --check 1_MO_WEB/assets/dsmart_ardupilot.js
+          node --check 1_MO_WEB/assets/flood.js
           python -B 6_KIEM_THU_TESTS/verify_preserved.py
           python -B -m unittest discover -s 6_KIEM_THU_TESTS/tests
       - name: Test Docker startup with fresh settings

@@ -87,9 +87,7 @@ from uav_gcs_mission import (
     format_qgc_waypoints_text,
     make_home_item,
     normalize_mission_structure,
-    parse_qgc_waypoints,
     parse_qgc_waypoints_text,
-    save_qgc_waypoints,
 )
 from esp32_rf_serial_service import Esp32RfSerialService
 from patrol_lap_aggregator import PatrolLapManager
@@ -287,8 +285,25 @@ class DSmartParkDatabase:
         conn.row_factory = sqlite3.Row
         return conn
 
+    def read_mission_slot(self, slot_id: int) -> Optional[str]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT wpl FROM mission_slots WHERE slot_id=?", (slot_id,)).fetchone()
+            return row["wpl"] if row else None
+
+    def write_mission_slot(self, slot_id: int, wpl: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO mission_slots(slot_id,wpl) VALUES(?,?) "
+                "ON CONFLICT(slot_id) DO UPDATE SET wpl=excluded.wpl",
+                (slot_id, wpl),
+            )
+
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS mission_slots ("
+                "slot_id INTEGER PRIMARY KEY CHECK(slot_id IN (1,2)), wpl TEXT NOT NULL)"
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS users (
@@ -1536,6 +1551,21 @@ def create_web_app(
         if sess is None:
             raise HTTPException(status_code=401, detail="Yêu cầu đăng nhập trước khi truy cập.")
         return sess
+
+    from flood_weather import WeatherCache
+    rain_cache = WeatherCache()
+
+    @app.get("/api/flood/forecast")
+    def flood_forecast(lat: float, lon: float, user: Dict[str, Any] = Depends(get_current_user)):
+        check_permission(user, "view_stream")
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise HTTPException(422, "Tọa độ ngoài phạm vi.")
+        try:
+            return rain_cache.get(lat, lon)
+        except OverflowError:
+            raise HTTPException(429, "Đã đạt giới hạn truy vấn. Thử lại sau.")
+        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+            raise HTTPException(503, "Thiếu dự báo hợp lệ từ Open-Meteo. Chưa thể đánh giá nguy cơ.")
 
     @app.get("/healthz")
     def api_healthz() -> Dict[str, Any]:
@@ -3680,12 +3710,19 @@ def create_web_app(
             raise HTTPException(status_code=403, detail=str(e))
         return ap_service.clear_path()
 
-    def _resolve_mission_slot_read_path(slot_id: int) -> Path:
-        primary = MISSION_SLOT_DIR / f"mission_{slot_id}.waypoints"
-        if primary.exists():
-            return primary
-        fallback = ROOT / "UAV_GCS" / "mission_slots" / f"mission_{slot_id}.waypoints"
-        return fallback if fallback.exists() else primary
+    def _read_mission_slot(slot_id: int):
+        # Slots are shared as before. The code directory is read-only in Docker.
+        try:
+            saved = db.read_mission_slot(slot_id)
+            if saved is not None:
+                return saved, "database"
+            for directory in (MISSION_SLOT_DIR, ROOT / "UAV_GCS" / "mission_slots"):
+                path = directory / f"mission_{slot_id}.waypoints"
+                if path.is_file():
+                    return path.read_text(encoding="utf-8-sig"), "file"
+            return None, None
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(status_code=503, detail="Không đọc được kho Mission. Kiểm tra bộ nhớ máy chủ.") from exc
 
     @app.post("/api/ardupilot/observer")
     def api_ardupilot_observer(
@@ -3781,18 +3818,18 @@ def create_web_app(
         check_permission(user, "view_stream")
         slots = []
         for slot_id in (1, 2):
-            p = _resolve_mission_slot_read_path(slot_id)
-            exists = p.exists()
+            wpl, source = _read_mission_slot(slot_id)
+            exists = wpl is not None
             count = 0
             valid = False
             if exists:
                 try:
-                    _, items = parse_qgc_waypoints(p)
+                    _, items = parse_qgc_waypoints_text(wpl)
                     count = len(items)
                     valid = True
                 except Exception:  # noqa: BLE001
                     valid = False
-            slots.append({"slot_id": slot_id, "exists": exists, "valid": valid, "count": count})
+            slots.append({"slot_id": slot_id, "source": source, "exists": exists, "valid": valid, "count": count})
         return {"status": "ok", "slots": slots}
 
     @app.get("/api/ardupilot/mission/slots/{slot_id}")
@@ -3803,15 +3840,15 @@ def create_web_app(
         check_permission(user, "view_stream")
         if slot_id not in (1, 2):
             raise HTTPException(status_code=404, detail="Chỉ hỗ trợ Mission slot 1 hoặc 2.")
-        p = _resolve_mission_slot_read_path(slot_id)
-        if not p.exists():
+        wpl_text, source = _read_mission_slot(slot_id)
+        if wpl_text is None:
             raise HTTPException(status_code=404, detail=f"Mission {slot_id} chưa được gán file.")
         try:
-            wpl_text = p.read_text(encoding="utf-8-sig")
             home_item, wps = parse_qgc_waypoints_text(wpl_text)
             return {
                 "status": "ok",
                 "slot_id": slot_id,
+                "source": source,
                 "home": home_item,
                 "waypoints": wps,
                 "wpl_text": wpl_text,
@@ -3848,9 +3885,16 @@ def create_web_app(
                 )
             else:
                 raise ValueError("Cần cung cấp nội dung wpl_text hoặc danh sách waypoints để lưu slot.")
-            MISSION_SLOT_DIR.mkdir(parents=True, exist_ok=True)
-            target_path = MISSION_SLOT_DIR / f"mission_{slot_id}.waypoints"
-            save_qgc_waypoints(target_path, home_item, wps)
+            if not wps or (req.wpl_text is None and len(wps) != len(req.waypoints)):
+                raise ValueError("Danh sách điểm trống hoặc không hợp lệ. Giữ nguyên Mission đã lưu.")
+            wpl = format_qgc_waypoints_text(home_item, wps)
+            home_item, wps = parse_qgc_waypoints_text(wpl)
+            try:
+                db.write_mission_slot(slot_id, wpl)
+            except sqlite3.Error as exc:
+                raise HTTPException(status_code=503, detail=(
+                    f"Chưa lưu được S{slot_id}. Dùng Lưu File để giữ bản nháp và kiểm tra cơ sở dữ liệu máy chủ."
+                )) from exc
             return {
                 "status": "ok",
                 "slot_id": slot_id,

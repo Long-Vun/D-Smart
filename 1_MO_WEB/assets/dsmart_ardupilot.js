@@ -1604,37 +1604,50 @@
       }
     }
 
-    async function apLoadMissionSlot(slotId) {
-      try {
-        const resp = await _k230AuthedFetch(`/api/ardupilot/mission/slots/${slotId}`, { method: 'GET' });
-        const data = await resp.json().catch(() => ({}));
-        if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
-        apState.draftHomeItem = data.home || apState.draftHomeItem;
-        apState.draftWaypoints = Array.isArray(data.waypoints) ? data.waypoints : [];
-        apRenderMissionTable();
-        apUpdateMapObjects();
-        _apFitMissionBounds(apState.draftWaypoints, apState.draftHomeItem);
-        const stEl = document.getElementById('apMissionStatusText');
-        if (stEl) stEl.textContent = `⚡ Đã nạp Mission Slot ${slotId} (${apState.draftWaypoints.length} mục)`;
-        showToast(`⚡ Đã chuyển sang Mission ${slotId} (${apState.draftWaypoints.length} mục)!`, 'success');
-      } catch (e) {
-        showToast(`Không nạp được Mission ${slotId}: ${e.message}`, 'error');
-      }
-    }
-
-    async function apSaveMissionSlot(slotId) {
-      if (!requireAdminControl(`lưu Mission vào Slot ${slotId}`)) return;
-      if (!apState.draftWaypoints.length) {
-        showToast('Chưa có Waypoint để lưu vào Slot!', 'warning');
+    let apSlotBusy = false;
+    async function apMissionSlot(slotId, save) {
+      if (apSlotBusy || (save && !requireAdminControl('lưu Mission'))) return;
+      if (save && !apState.draftWaypoints.length) {
+        showToast('Chưa có Waypoint để lưu.', 'warning');
         return;
       }
-      const res = await apApiPost(
-        `/api/ardupilot/mission/slots/${slotId}`,
-        { home: apState.draftHomeItem, waypoints: apState.draftWaypoints },
-        `lưu Mission Slot ${slotId}`
-      );
-      if (res) {
-        showToast(`💾 Đã lưu lộ trình (${res.count} mục) vào Mission ${slotId}!`, 'success');
+      const status = document.getElementById('apSlotResult');
+      const signature = apDraftSignature();
+      const action = save ? 'lưu' : 'mở';
+      apSlotBusy = true;
+      status.style.color = '#475569';
+      status.textContent = 'Đang ' + action + ' S' + slotId + '…';
+      try {
+        const resp = await _k230AuthedFetch(`/api/ardupilot/mission/slots/${slotId}`, save
+          ? {method:'POST', body: JSON.stringify({home:apState.draftHomeItem, waypoints:apState.draftWaypoints})}
+          : {method:'GET', cache:'no-store'});
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'HTTP ' + resp.status);
+        if (data.slot_id !== slotId || !Array.isArray(data.waypoints) || !data.waypoints.length)
+          throw new Error('Phản hồi thiếu lộ trình.');
+        if (save) {
+          status.textContent = `Đã lưu S${slotId} · ${data.count} mục trên máy chủ.` +
+            (signature !== apDraftSignature() ? ' Bản nháp đã thay đổi sau khi bấm lưu.' : '') +
+            (appState.cloudMode || location.hostname.endsWith('.onrender.com') ? ' Trên Render Free, dữ liệu có thể mất khi máy chủ ngủ hoặc khởi động lại. Bấm Lưu File để giữ bản sao.' : '');
+        } else {
+          if (signature !== apDraftSignature()) throw new Error('Bản nháp đã thay đổi. Hãy mở lại.');
+          apVerifiedDraft = null;
+          apState.draftHomeItem = data.home;
+          apState.draftWaypoints = data.waypoints;
+          apRenderMissionTable();
+          apUpdateMapObjects();
+          _apFitMissionBounds(data.waypoints, data.home);
+          const source = data.source === 'file' ? ' · từ file có sẵn trên máy chủ' : '';
+          status.textContent = `Đã mở S${slotId} · ${data.waypoints.length} mục${source}. Chưa nạp vào FC.`;
+        }
+        status.style.color = '#047857';
+        showToast(status.textContent, 'success');
+      } catch (e) {
+        status.style.color = '#be123c';
+        status.textContent = `Lỗi ${action} S${slotId} · ${e.message}`;
+        showToast(status.textContent, 'error');
+      } finally {
+        apSlotBusy = false;
       }
     }
 
@@ -1940,10 +1953,10 @@
       });
 
       // QGC Mission Slots, Import/Export, Download FC & Verified Upload
-      bind('btnApSlotLoad1', () => apLoadMissionSlot(1));
-      bind('btnApSlotLoad2', () => apLoadMissionSlot(2));
-      bind('btnApSlotSave1', () => apSaveMissionSlot(1));
-      bind('btnApSlotSave2', () => apSaveMissionSlot(2));
+      bind('btnApSlotLoad1', () => apMissionSlot(1, false));
+      bind('btnApSlotLoad2', () => apMissionSlot(2, false));
+      bind('btnApSlotSave1', () => apMissionSlot(1, true));
+      bind('btnApSlotSave2', () => apMissionSlot(2, true));
       bind('btnApImportWpl', () => document.getElementById('apWplFileInput')?.click());
       const wplInp = document.getElementById('apWplFileInput');
       if (wplInp) {

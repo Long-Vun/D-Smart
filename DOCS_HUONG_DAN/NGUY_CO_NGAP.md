@@ -1,0 +1,22 @@
+# Theo dõi nguy cơ ngập do mưa
+
+## Sử dụng
+
+1. Đăng nhập và mở **Nguy cơ ngập**. Điểm mặc định 21.03, 105.85 chỉ dùng để thử tại Hà Nội. Chọn vị trí bãi đỗ trên bản đồ hoặc nhập vĩ độ, kinh độ. **Lấy GPS từ UAV** lấy một lần vị trí hiện tại khi trạm có dữ liệu định vị thật và mới. Điểm theo dõi không di chuyển theo UAV.
+2. Đặt ngưỡng tổng lượng mưa dự báo cho 3 giờ. Giá trị khởi tạo 30 mm là ví dụ thử tính năng. Cần hiệu chỉnh bằng thông tin thoát nước và các sự kiện ngập tại chỗ trước khi vận hành.
+3. Bấm **Xem dự báo**. Vòng tròn và khung màu cam xuất hiện nếu tổng lượng mưa trong giờ hiện tại và hai giờ kế tiếp đạt hoặc vượt ngưỡng. Màu xanh lam chỉ biểu thị dưới ngưỡng. Màu xám biểu thị chưa có đánh giá. Thay đổi vị trí hoặc ngưỡng sẽ xóa đánh giá cũ cho tới khi bấm lại.
+4. Xem biểu đồ 24 giờ theo múi giờ Việt Nam, tính từ đầu giờ hiện tại. Giờ 14h biểu diễn lượng mưa từ 14h tới 15h. Di chuột lên từng cột để đọc chi tiết.
+5. **Xuất CSV** tải lịch sử để mở trong Excel. **In / PDF** mở hộp thoại in của trình duyệt. Lịch sử giữ tối đa 100 bản ghi gần nhất theo tên đăng nhập trong bộ nhớ trình duyệt. Dữ liệu không đồng bộ giữa các thiết bị. Xóa dữ liệu trang web sẽ xóa cả lịch sử.
+
+## Giới hạn và quyền riêng tư
+
+- Cảnh báo chỉ xuất hiện khi đang mở mục này, có mạng và đã yêu cầu dự báo. Trình duyệt có thể tạm dừng bộ hẹn giờ khi ở nền. Dự báo tự làm mới sau tối đa 15 phút hoặc khi sang giờ mới. Nếu API không trả đủ dự báo hợp lệ, web chuyển về trạng thái chưa xác định.
+- Dữ liệu mưa từ mô hình thời tiết không xác nhận bãi đỗ có ngập hay không. Độ sâu nước, diện tích ngập, trạng thái đường và số xe bị ảnh hưởng chưa được đo. Đối chiếu bản tin cơ quan khí tượng, cảm biến và quan sát tại chỗ. Không tự động thay đổi nhiệm vụ hoặc điều khiển UAV.
+- Bản đồ sử dụng Leaflet, CARTO và OpenStreetMap. Dịch vụ bản đồ nhận yêu cầu ô bản đồ khi xem. Dự báo gửi tọa độ làm tròn đến 0,01 độ qua máy chủ ứng dụng tới Open-Meteo. Tọa độ làm tròn có thể có trong nhật ký HTTP và lịch sử trên thiết bị.
+- Dữ liệu thời tiết [Open-Meteo](https://open-meteo.com/en/docs), CC BY 4.0, đã tổng hợp lại theo giờ. API miễn phí chỉ cho mục đích phi thương mại theo [điều khoản](https://open-meteo.com/en/terms). Cần dùng gói phù hợp và cấu hình lại nguồn nếu thương mại hóa.
+
+## Cập nhật
+
+Giải nén gói cập nhật ở thư mục gốc của dự án M100-GCS. Gói chứa cả bản sửa lưu S1/S2. Sao lưu nhiệm vụ bằng Lưu File trước khi triển khai lại Render Free. Cập nhật cùng lúc máy chủ, HTML, CSS và JavaScript. Không cần train model, thay đổi firmware hay thêm thư viện Python. Máy chủ cần kết nối HTTPS tới api.open-meteo.com. Sau khi khởi động lại, tải lại trang bằng Ctrl+F5.
+
+API GET /api/flood/forecast dùng quyền xem đã đăng nhập. Đặt hai tham số lat và lon. Máy chủ giữ bộ nhớ đệm riêng tối đa 15 phút theo tọa độ và không dùng lại kết quả của giờ trước. Giới hạn 40 lượt gọi nguồn mỗi phút, 360 mỗi giờ trên mỗi tiến trình.

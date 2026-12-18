@@ -543,6 +543,50 @@ class TestArduPilotIntegration(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_uploaded_mission(prepared, bad)
 
+    def test_flood_readonly(self):
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+        from flood_weather import WeatherCache
+        url = "/api/flood/forecast?lat=21&lon=105"
+        with TestClient(self.app) as client, patch.object(WeatherCache,"get") as fetch:
+            self.assertEqual(client.get(url).status_code,401)
+            token = client.post("/api/auth/login",json={"username":"operator1","password":"viewer123"}).json()["token"]
+            client.headers.update({"X-Session-Token":token})
+            self.assertEqual(client.get(url.replace("lat=21","lat=91")).status_code,422)
+            fetch.assert_not_called()
+            fetch.side_effect = TimeoutError()
+            self.assertEqual(client.get(url).status_code,503)
+            fetch.side_effect = None
+            fetch.return_value = {"fetched":100}
+            self.assertEqual(client.get(url).json()["fetched"],100)
+
+    def test_slot_sqlite_and_readonly_fallback(self):
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+        import sqlite3
+        import d_smart_park_web_server as server
+        url = "/api/ardupilot/mission/slots"
+        with TestClient(self.app) as client:
+            token = client.post("/api/auth/login", json={"username":"admin_nitro","password":"admin123"}).json()["token"]
+            client.headers.update({"X-Session-Token":token})
+            original = client.get(url+"/1").json()
+            self.assertEqual(original["source"], "file")
+            second = client.get(url+"/2").json()
+            data = {"home":original["home"], "waypoints":original["waypoints"][:3]}
+            with patch.object(server, "MISSION_SLOT_DIR", self.root/"absent"):
+                saved = client.post(url+"/1", json=data)
+                self.assertEqual(saved.status_code, 200, saved.text)
+                self.assertFalse((self.root/"absent").exists())
+                self.assertEqual(client.get(url+"/1").json()["waypoints"], data["waypoints"])
+            self.assertEqual(client.get(url).json()["slots"][0]["count"], 3)
+            self.assertEqual(client.get(url+"/2").json(), second)
+            self.assertEqual(client.post(url+"/1",json={"waypoints":[]}).status_code,400)
+            with patch.object(server.DSmartParkDatabase, "write_mission_slot", side_effect=sqlite3.OperationalError()):
+                self.assertEqual(client.post(url+"/1", json={"wpl_text":second["wpl_text"]}).status_code,503)
+            wpl = server.DSmartParkDatabase(self.root/"ap_test.db").read_mission_slot(1)
+            self.assertEqual(wpl, client.get(url+"/1").json()["wpl_text"])
+            self.assertEqual(len(server.parse_qgc_waypoints_text(wpl)[1]),3)
+
     def test_uav_gcs_observer_slots_land_at_and_verified_readback(self):
         from fastapi.testclient import TestClient
 

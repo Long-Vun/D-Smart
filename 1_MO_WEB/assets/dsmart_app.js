@@ -9662,7 +9662,7 @@
     // =========================================================================
     function switchTab(tabKey) {
       appState.activeTab = tabKey;
-      const tabs = ['dashboard', 'ardupilot', 'config', 'history', 'architecture'];
+      const tabs = ['dashboard', 'ardupilot', 'flood', 'config', 'history', 'architecture'];
       tabs.forEach(t => {
         const panel = document.getElementById('tabPanel_' + t);
         const btn = document.getElementById('tabBtn_' + t);
@@ -9692,6 +9692,7 @@
           qBtn.className = 'quick-header-tab px-2.5 py-1 rounded-lg text-[11px] font-medium text-slate-600 hover:text-slate-900 transition';
         }
       });
+      window.dsmartRainTab?.(tabKey);
       if (tabKey === 'ardupilot' && typeof apOnTabActivated === 'function') {
         apOnTabActivated();
       }
@@ -9864,7 +9865,7 @@
       });
 
       // 1. Attach Tab Navigation Listeners First (Sidebar + Header Quick Switcher)
-      ['dashboard', 'ardupilot', 'config', 'history', 'architecture'].forEach(t => {
+      ['dashboard', 'ardupilot', 'flood', 'config', 'history', 'architecture'].forEach(t => {
         const btn = document.getElementById('tabBtn_' + t);
         if (btn) btn.addEventListener('click', () => switchTab(t));
       });

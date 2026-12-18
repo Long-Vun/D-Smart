@@ -365,6 +365,7 @@
       display: none;
     }
   </style>
+  <link rel="stylesheet" href="/assets/flood.css?v=1">
 </head>
 
 <body class="min-h-screen flex flex-col selection:bg-emerald-500/30 selection:text-emerald-800">
@@ -786,6 +787,9 @@
               class="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-600 font-mono-code text-[11px] font-bold shrink-0">OFF</span>
           </button>
 
+          <button id="tabBtn_flood" type="button" class="gemini-nav-item">
+            <span class="flex items-center gap-3"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 9Q5 5 9 9T16 9T23 9M2 15Q5 11 9 15T16 15T23 15M2 21Q5 17 9 21T16 21T23 21"/></svg>Nguy cơ ngập</span>
+          </button>
           <button id="tabBtn_config" type="button" class="gemini-nav-item">
             <span class="flex items-center gap-3">
               <svg class="w-4 h-4 text-slate-500 shrink-0" fill="none" stroke="currentColor" stroke-width="1.8"
@@ -1984,6 +1988,36 @@
         <!-- =========================================================
          TAB 5: TRẠM BAY UAV GCS (TÍCH HỢP UAV_GCS + WEB SERIAL)
          ========================================================= -->
+        <section id="tabPanel_flood" class="hidden">
+          <div id="rain">
+            <div class="rainRow"><div><small>D-SMART &nbsp; / &nbsp; DỰ BÁO THEO KHU VỰC</small>
+            <h2>Giám sát nguy cơ ngập</h2></div><button id="rainGPS">Lấy GPS từ UAV</button></div>
+            <form class="rainRow box" id="rainForm">
+              <label>Vĩ độ<input required id="rainLat" type="number" step="any" min="-90" max="90" value="21.03"></label>
+              <label>Kinh độ<input required id="rainLon" type="number" step="any" min="-180" max="180" value="105.85"></label>
+              <label>Ngưỡng mưa 3 giờ (mm)<input id="rainLimit" required type="number" min="0.1" max="999" step="0.1" value="30"></label>
+              <button class="primary" id="rainSubmit">Xem dự báo</button>
+              <p>Điểm mẫu tại Hà Nội. Chọn trên bản đồ hoặc nhập tọa độ. Ngưỡng 30 mm là ví dụ để thử, chưa hiệu chỉnh cho địa phương. Khi xem dự báo, tọa độ được làm tròn đến 0,01° và gửi tới Open-Meteo.</p>
+            </form>
+            <div class="rainGrid">
+              <div class="box"><div class="rainRow"><h3>Điểm theo dõi</h3><span id="rainPoint"></span></div>
+              <div id="rainMap">Đang tải bản đồ…</div><p id="rainMapNote">Màu điểm thể hiện mức mưa dự báo. Không biểu thị ranh giới ngập.</p></div>
+              <div class="box">
+                <div id="rainAlert" role="status"></div>
+                <div id="rainMetrics"></div>
+                <p id="rainStamp"></p>
+                <p>Chưa có số đo mực nước. Không dùng dự báo mưa để kết luận đường an toàn hoặc bãi xe đã ngập.</p>
+              </div>
+            </div>
+            <div class="box"><div class="rainRow"><h3>Lượng mưa theo giờ · 24 giờ</h3><span>mm &nbsp; / &nbsp; giờ Việt Nam</span></div>
+            <div class="scroll"><div id="rainBars"></div></div><p id="rainLegend">Mỗi cột đại diện cho một giờ, bắt đầu từ giờ hiện tại.</p></div>
+            <div class="box"><div class="rainRow"><h3>Lịch sử dự báo</h3><div><button id="rainCSV">Xuất CSV</button> <button id="rainPrint">In / PDF</button></div></div>
+              <p id="rainStorage">100 bản ghi gần nhất của tài khoản trên trình duyệt này.</p>
+              <div class="scroll"><table><thead><tr><th>Giờ lấy dữ liệu</th><th>Vĩ độ, kinh độ</th><th>Mưa 3 giờ</th><th>Ngưỡng</th><th>Đánh giá</th></tr></thead><tbody id="rainLog"></tbody></table></div>
+            </div>
+            <p>Dữ liệu từ <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo · CC BY 4.0</a>, tổng hợp theo giờ. Đối chiếu <a target="_blank" rel="noopener" href="https://nchmf.gov.vn/">bản tin khí tượng chính thức</a>. Tự cập nhật mỗi 15 phút khi mở tab này và đã chọn Xem dự báo.</p>
+          </div>
+        </section>
         <section id="tabPanel_ardupilot" class="hidden flex flex-col gap-3">
           <div id="apPatrolReportBanner" class="glass-card rounded-2xl px-4 py-2 border border-emerald-200 bg-emerald-50/70 flex flex-wrap items-center justify-between gap-2">
             <span id="apPatrolReportText" class="text-xs font-mono-code font-semibold text-emerald-900">
@@ -2201,6 +2235,7 @@
                     <button id="btnApDownloadMission" type="button" class="px-2 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 text-[11px] font-semibold transition">📥 Đọc từ FC</button>
                   </div>
                 </div>
+                <p role="status" id="apSlotResult" class="text-xs font-semibold"></p>
                 <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100">
                   <div class="flex flex-wrap items-center gap-3">
                     <label class="flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 cursor-pointer"><input id="chkApMissionVerify" type="checkbox" checked disabled class="accent-emerald-600 w-3.5 h-3.5" />Kiểm chứng đọc lại FC (<=0.5m)</label>
@@ -2371,8 +2406,9 @@
 
   <script src="/assets/dsmart_samples.js?v=20261214f"></script>
   <script src="/assets/dsmart_fpv_engine.js?v=20261216a"></script>
-  <script src="/assets/dsmart_app.js?v=20261216a.2"></script>
-  <script src="/assets/dsmart_ardupilot.js?v=m100-1"></script>
+  <script src="/assets/dsmart_app.js?v=20261216a.3-rain"></script>
+  <script src="/assets/dsmart_ardupilot.js?v=slots-2"></script>
+  <script src="/assets/flood.js?v=1"></script>
 </body>
 
 </html>
