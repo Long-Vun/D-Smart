@@ -365,7 +365,7 @@
       display: none;
     }
   </style>
-  <link rel="stylesheet" href="/assets/flood.css?v=weather3">
+  <link rel="stylesheet" href="/assets/flood.css?v=hanoi1">
 </head>
 
 <body class="min-h-screen flex flex-col selection:bg-emerald-500/30 selection:text-emerald-800">
@@ -1447,7 +1447,7 @@
                     </button>
                   </div>
                   <span id="uavTelemetrySummaryText" class="text-[11px] font-mono-code text-slate-600">
-                    FPS: 0.0 • ALT: 14.5m • PITCH: -26°
+                    FPS: 0.0 • ALT: — • PITCH: -26°
                   </span>
                 </div>
                 <div id="k230ControlPanel" class="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-xl border border-sky-200 bg-sky-50/80 px-3 py-2">
@@ -1992,6 +1992,27 @@
           <div id="rain">
             <div class="rainRow"><div><small>D-SMART &nbsp; / &nbsp; DỰ BÁO THEO KHU VỰC</small>
             <h2>Giám sát nguy cơ ngập</h2></div><button id="rainGPS">Lấy GPS từ UAV</button></div>
+            <section class="box" id="rainCity">
+              <div class="rainRow">
+                <div><small>HÀ NỘI · DỰ BÁO KHU VỰC</small><h3 id="rainCityStatus" role="status">Đang lấy dữ liệu…</h3></div>
+                <button type="button" id="rainCityRefresh">Cập nhật Hà Nội</button>
+              </div>
+              <p id="rainCityTime"></p>
+              <div class="cityGrid">
+                <div>
+                  <div id="rainCityMap" aria-label="Bản đồ các điểm dự báo Hà Nội"></div>
+                  <p>● Xanh lam dưới ngưỡng &nbsp; <b style="color:#ac4707">● Cam đạt ngưỡng 3 giờ</b> &nbsp; ● Xám thiếu dữ liệu</p>
+                </div>
+                <div style="min-width:0">
+                  <div class="rainRow">
+                    <input id="rainFind" aria-label="Tìm khu vực Hà Nội" type="search" placeholder="Tìm khu vực, ví dụ Hà Đông">
+                    <select id="rainSort" aria-label="Xếp theo lượng mưa"><option value="3">Mưa 3 giờ</option><option value="1">Mưa 1 giờ</option><option value="24">Mưa 24 giờ</option><option value="0">Tên A–Z</option></select>
+                  </div>
+                  <div class="scroll cityScroll"><table><thead><tr><th>Khu vực</th><th>1 giờ</th><th>3 giờ</th><th>24 giờ</th></tr></thead><tbody id="rainAreas"></tbody></table></div>
+                </div>
+              </div>
+              <p>Đơn vị mm, tính từ đầu giờ hiện tại. Chọn một tên hoặc điểm trên bản đồ để xem biểu đồ bên dưới. Các điểm đại diện có thể dùng chung ô dự báo. Dữ liệu mưa không xác nhận tình trạng ngập.</p>
+            </section>
             <div id="rainDemo" class="box">
               <div class="rainRow">
                 <div><small id="rainTag">THỬ CẢNH BÁO</small><h3>Triều Khúc · Hà Nội</h3></div>
@@ -2125,11 +2146,11 @@
             <div class="glass-card rounded-2xl p-3 flex flex-col justify-between gap-1">
               <span class="text-xs font-bold text-slate-500 uppercase">Độ cao (REL)</span>
               <div class="flex items-baseline gap-1.5">
-                <span id="apAltRelText" class="text-xl font-extrabold font-mono-code text-blue-700">0.0</span>
+                <span id="apAltRelText" class="text-xl font-extrabold font-mono-code text-blue-700">—</span>
                 <span class="text-xs font-semibold text-slate-500">m</span>
-                <span id="apClimbText" class="ml-auto text-xs font-mono-code text-emerald-700">+0.0 m/s</span>
+                <span id="apClimbText" class="ml-auto text-xs font-mono-code text-emerald-700">—</span>
               </div>
-              <div id="apAltMslText" class="text-[11px] font-mono-code text-slate-500">MSL: 0.0 m</div>
+              <div id="apAltMslText" class="text-[11px] font-mono-code text-slate-500">Chưa kết nối FC</div>
             </div>
             <div class="glass-card rounded-2xl p-3 flex flex-col justify-between gap-1">
               <span class="text-xs font-bold text-slate-500 uppercase">Tốc độ &amp; Hướng</span>
@@ -2421,9 +2442,9 @@
 
   <script src="/assets/dsmart_samples.js?v=20261214f"></script>
   <script src="/assets/dsmart_fpv_engine.js?v=20261216a"></script>
-  <script src="/assets/dsmart_app.js?v=20261216a.3-rain"></script>
-  <script src="/assets/dsmart_ardupilot.js?v=slots-2"></script>
-  <script src="/assets/flood.js?v=weather3"></script>
+  <script src="/assets/dsmart_app.js?v=20261216a.4-alt1"></script>
+  <script src="/assets/dsmart_ardupilot.js?v=alt1"></script>
+  <script src="/assets/flood.js?v=hanoi1"></script>
 </body>
 
 </html>

@@ -41,3 +41,13 @@ Các bước là tình huống giả định độc lập, không phải mô hì
 Để lấy dự báo thật tại Triều Khúc, thoát mô phỏng, bấm **Chọn Triều Khúc** rồi bấm **Xem dự báo**. Nếu máy chủ không kết nối được hoặc hết thời gian chờ, tích **Lấy trực tiếp từ Open-Meteo bằng trình duyệt** và bấm lại **Xem dự báo**. Trình duyệt sẽ gọi Open-Meteo trực tiếp, tiết lộ địa chỉ IP và tọa độ làm tròn cho dịch vụ. Mã phiên D-Smart không được gửi tới dịch vụ. Bỏ tích và bấm lại để dùng máy chủ.
 
 Nếu gặp HTTP 429, hãy chờ trước khi thử lại. Nếu thiếu dữ liệu giờ hiện tại, kiểm tra đồng hồ hệ thống. Nếu vẫn thiếu dự báo, giữ trạng thái chưa xác định. Cả hai lựa chọn đều dùng Open-Meteo và cần kết nối Internet. Chế độ mô phỏng dùng dữ liệu riêng.
+
+## So sánh lượng mưa trong Hà Nội
+
+Khi mở tab **Nguy cơ ngập**, bảng Hà Nội tự lấy dự báo cho 31 điểm đại diện qua một truy vấn Open-Meteo. Điểm được đặt gần khu vực có tên tương ứng, không đại diện cho toàn bộ diện tích địa giới hành chính. Các điểm gần nhau có thể có cùng dự báo. Mưa theo mô hình không xác nhận độ sâu hay phạm vi ngập.
+
+- Các cột là tổng lượng mưa dự kiến trong 1, 3 và 24 giờ, tính từ đầu giờ hiện tại theo giờ Việt Nam. Chọn khoảng thời gian để xếp theo tổng mưa giảm dần hoặc chọn tên A–Z. Tìm kiếm chấp nhận chữ không dấu.
+- Chọn tên hoặc dấu tròn trên bản đồ để mở biểu đồ 24 giờ tại điểm đó. Có thể nhập tọa độ khác nếu cần xem một điểm ngoài danh sách.
+- Màu cam ứng với tổng 3 giờ bằng hoặc cao hơn ngưỡng trong ô bên dưới. Dấu gạch ngang biểu thị thiếu dữ liệu. Tổng số điểm vượt hoặc chạm ngưỡng tính trên cả danh sách có dữ liệu kể cả khi đang lọc.
+- Dữ liệu làm mới sau tối đa 15 phút khi mở tab hoặc lúc sang giờ mới. Bấm Cập nhật Hà Nội để lấy kết quả hiện có. Máy chủ dùng chung bộ nhớ đệm. Khi bật lấy trực tiếp, trình duyệt gửi danh sách tọa độ chuẩn tới Open-Meteo. Tùy chọn này cần kết nối máy chủ để lấy danh sách điểm.
+- Chế độ thử Triều Khúc tạm ẩn bảng Hà Nội. Khi thoát mô phỏng, bảng được cập nhật lại. Lịch sử và CSV vẫn dành cho các dự báo chi tiết đã chọn.

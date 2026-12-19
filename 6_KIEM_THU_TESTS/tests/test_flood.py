@@ -37,3 +37,28 @@ class RainTest(unittest.TestCase):
         with patch.object(weather.time,"time",return_value=3600):
             self.assertEqual(cache.get(21.031,105.851)["hours"][0]["mm"],2)
             self.assertEqual(api.call_count,2)
+
+    def test_hanoi_partial_and_ranking_inputs(self):
+        data = [example() for _ in weather.HANOI]
+        data[1]["hourly"]["precipitation"][2] = None
+        data[2]["location_id"] = 9
+        rows = weather.hanoi_window(data, 0)
+        self.assertEqual(len(rows),31)
+        self.assertIsNone(rows[1]["hours"])
+        self.assertIsNone(rows[2]["hours"])
+        self.assertEqual(sum(h["mm"] for h in rows[0]["hours"][:3]),6)
+        with self.assertRaises(ValueError):
+            weather.hanoi_window(data[:-1],0)
+        with self.assertRaises(ValueError):
+            weather.hanoi_window([None]*len(data),0)
+
+    @patch.object(weather,'forecast')
+    def test_hanoi_shared_cache(self, api):
+        api.return_value = [example() for _ in weather.HANOI]
+        cache = weather.HanoiCache()
+        with patch.object(weather.time,'time',return_value=3599):
+            self.assertEqual(cache.get(),cache.get())
+            self.assertEqual(api.call_count,1)
+        with patch.object(weather.time,'time',return_value=3600):
+            cache.get()
+            self.assertEqual(api.call_count,2)

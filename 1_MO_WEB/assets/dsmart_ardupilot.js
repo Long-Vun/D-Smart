@@ -553,6 +553,8 @@
           ? 'Đã nhận ACK 401 trong 10 s qua' : 'Chưa xác minh gần đây');
         row('GPS 1', gps ? [gps.fix, gps.sat == null ? '' : gps.sat + ' vệ tinh',
           gps.hdop == null ? '' : 'HDOP ' + gps.hdop.toFixed(2)].filter(Boolean).join(' · ') : unknown);
+        row('REL gốc từ FC', apState.altitude_fresh && Number.isFinite(apState.alt_rel_m)
+          ? apState.alt_rel_m.toFixed(2) + ' m · Chỉ để đối chiếu' : 'Chưa có dữ liệu mới');
         row('Home', apState.home_reported ? 'Đã nhận HOME_POSITION' : 'Chưa có xác nhận từ FC');
         sensor('La bàn', 'compass', /compass|magnetometer/i,
           'La bàn · Kiểm tra dây SDA, SCL và cảm biến trong Mission Planner.');
@@ -1330,6 +1332,24 @@
       renderArmPanel();
     }
 
+    function apRenderAltitude(s) {
+      const live = s.connected && s.link_alive;
+      const fresh = live && (s.is_mock || s.altitude_fresh) && Number.isFinite(s.alt_rel_m);
+      const ready = fresh && (s.is_mock || (s.home_reported && s.navigation_ready));
+      const reason = !live ? 'Mất kết nối FC' : !fresh ? 'Chờ độ cao mới từ FC'
+        : !s.home_reported ? 'Chưa xác nhận HOME' : 'Chờ GPS 3D và vị trí mới';
+      const set = (id, value) => { const el = document.getElementById(id); if (el) el.textContent = value; };
+      const estimated = fresh && !ready && s.armed;
+      set('apAltRelText', ready ? s.alt_rel_m.toFixed(1) : estimated ? '≈' + s.alt_rel_m.toFixed(1) : '—');
+      const climb = Number.isFinite(s.climb_ms) ? Math.round(s.climb_ms * 10) / 10 : null;
+      set('apClimbText', ready && climb !== null ? (climb > 0 ? '+' : '') + climb.toFixed(1) + ' m/s' : '—');
+      set('apAltMslText', ready ? (s.is_mock ? 'Mô phỏng · ' : '') + 'MSL: ' +
+        (Number.isFinite(s.alt_msl_m) ? s.alt_msl_m.toFixed(1) + ' m' : '—')
+        : (estimated ? 'Ước tính FC · ' : '') + reason);
+      appState.uavState.altitudeM = ready ? s.alt_rel_m : null;
+      appState.uavState.altitudeMock = Boolean(ready && s.is_mock);
+    }
+
     function apApplyTelemetryState(st) {
       if (!st || typeof st !== 'object') return;
       if (st.link_id !== apState.link_id) {
@@ -1436,9 +1456,7 @@
       const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
       setTxt('apFlightModeText', apState.flight_mode || 'UNKNOWN');
       setTxt('apModeSubText', apState.connected ? (apState.link_alive ? 'Heartbeat: OK' : 'Heartbeat: Chậm') : 'Chưa kết nối FC');
-      setTxt('apAltRelText', Number(apState.alt_rel_m || 0).toFixed(1));
-      setTxt('apClimbText', `${Number(apState.climb_ms || 0) >= 0 ? '+' : ''}${Number(apState.climb_ms || 0).toFixed(1)} m/s`);
-      setTxt('apAltMslText', `MSL: ${Number(apState.alt_msl_m || 0).toFixed(1)} m`);
+      apRenderAltitude(st);
       setTxt('apGroundSpeedText', Number(apState.groundspeed_ms || 0).toFixed(1));
       setTxt('apHeadingText', `${Math.round(Number(apState.heading_deg || 0))}°`);
       setTxt('apThrottleText', `Ga (Throttle): ${Number(apState.throttle_pct || 0)}%`);
@@ -1507,13 +1525,13 @@
 
       // Sync Telemetry to Dashboard UAV HUD/OSD
       if (apState.connected) {
-        appState.uavState.altitudeM = Number(apState.alt_rel_m || 0);
+
         appState.uavState.pitchDeg = Number(apState.pitch_deg || 0);
         appState.uavState.rollDeg = Number(apState.roll_deg || 0);
         appState.uavState.yawDeg = Number(apState.yaw_deg || 0);
         if (Number(apState.battery_v || 0) > 1.0) appState.uavState.batteryV = Number(apState.battery_v);
-        updateUavTelemetryUI();
       }
+      updateUavTelemetryUI();
 
       if (appState.activeTab === 'ardupilot') {
         apUpdateMapObjects();
@@ -1779,6 +1797,8 @@
         if (apState.connected && apState.link_alive && Date.now() - apLastTelemetry > 4500) {
           apState.link_alive = false;
           apState.navigation_ready = false;
+          apRenderAltitude(apState);
+          updateUavTelemetryUI();
           apVerifiedDraft = null;
           apRenderWireless();
           document.getElementById('apConnBadge').textContent = 'MẤT TELEMETRY WEB';

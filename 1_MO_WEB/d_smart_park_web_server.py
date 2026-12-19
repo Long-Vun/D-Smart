@@ -1554,7 +1554,8 @@ def create_web_app(
 
     from urllib.error import HTTPError
     from http.client import HTTPException as UpstreamError
-    from flood_weather import WeatherCache
+    from flood_weather import WeatherCache, HanoiCache, HANOI
+    city_cache = HanoiCache()
     rain_cache = WeatherCache()
 
     @app.get("/api/flood/forecast")
@@ -1562,8 +1563,20 @@ def create_web_app(
         check_permission(user, "view_stream")
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
             raise HTTPException(422, "Tọa độ ngoài phạm vi.")
+        return _weather_response(lambda: rain_cache.get(lat, lon))
+
+    @app.get("/api/flood/hanoi")
+    def hanoi_forecast(catalog: bool = False, user: Dict[str, Any] = Depends(get_current_user)):
+        check_permission(user, "view_stream")
+        if catalog:
+            return [dict(name=n, lat=a, lon=b) for n,a,b in HANOI]
+        return _weather_response(city_cache.get)
+
+    def _weather_response(read):
         try:
-            return rain_cache.get(lat, lon)
+            return read()
+        except RuntimeError as exc:
+            raise HTTPException(503, "Đang chờ nguồn dự báo Hà Nội. Thử lại sau 30 giây.") from exc
         except OverflowError:
             raise HTTPException(429, "Đã đạt giới hạn truy vấn. Thử lại sau.")
         except HTTPError as exc:

@@ -288,7 +288,7 @@ class ArduPilotMavlinkService:
         # GPS / GCS heartbeat tracking for real FC links
         self._connected_mono_ts: float = 0.0
         self._last_gcs_hb_ts: float = 0.0
-        self._last_global_pos_ts: float = 0.0
+        self._last_alt_ts = self._last_global_pos_ts = 0.0
         self._last_gps_raw_ts: float = 0.0
         self._last_stream_req_ts: float = 0.0
         self._mission_uploading: bool = False
@@ -477,7 +477,7 @@ class ArduPilotMavlinkService:
             self._last_hb_mono = self._last_fix_mono = self._last_seq_mono = 0.0
             self._connected_mono_ts = 0.0
             self._last_gcs_hb_ts = 0.0
-            self._last_global_pos_ts = 0.0
+            self._last_alt_ts = self._last_global_pos_ts = 0.0
             self._last_gps_raw_ts = 0.0
             self._last_stream_req_ts = 0.0
             self._mission_uploading = False
@@ -599,7 +599,7 @@ class ArduPilotMavlinkService:
         now_mono = time.monotonic()
         self._connected_mono_ts = now_mono
         self._last_gcs_hb_ts = 0.0
-        self._last_global_pos_ts = 0.0
+        self._last_alt_ts = self._last_global_pos_ts = 0.0
         self._last_gps_raw_ts = 0.0
         self._last_stream_req_ts = now_mono
         if not self._observer_only:
@@ -869,6 +869,9 @@ class ArduPilotMavlinkService:
                         self._state["home_lat"] = round(lat, 7)
                         self._state["home_lon"] = round(lon, 7)
                     self._append_path_point_locked(lat, lon)
+                self._last_alt_ts = time.monotonic() if all(
+                    isinstance(getattr(msg, key, None), int) for key in ("alt", "relative_alt")
+                ) else 0.0
                 self._state["alt_msl_m"] = round(alt_msl, 2)
                 self._state["alt_rel_m"] = round(alt_rel, 2)
                 if 0 <= hdg_raw < 36000:
@@ -2211,6 +2214,7 @@ class ArduPilotMavlinkService:
                 snap["sensor_report"] = None
             if not live or not self._last_gps_raw_ts or now - self._last_gps_raw_ts > 3:
                 snap["gps1_report"] = None
+            snap["altitude_fresh"] = bool(live and self._last_alt_ts and now - self._last_alt_ts < 3)
             snap["home_reported"] = live and snap["home_reported"]
             snap["flight_path"] = [list(pt) for pt in self._state["flight_path"]]
             snap["mission_waypoints"] = [dict(wp) for wp in self._state["mission_waypoints"]]

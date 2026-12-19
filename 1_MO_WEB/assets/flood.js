@@ -63,10 +63,162 @@
     text('Play','Ⅱ Tạm dừng');
     displayCase(0);
   };
+  // City data uses public reference points only. Individual GPS coordinates stay in the point form.
+  let cityMap, pins, cityTimer, cityVersion=0, cityRows=[], cityUntil=0, citySource='';
+  function stopCity(){
+    cityVersion++;
+    clearTimeout(cityTimer);
+    el('CityRefresh').disabled=false;
+  }
+  function cityMapInit() {
+    if(!window.L){text('CityMap','Không tải được bản đồ. Chọn khu vực trong bảng.');return;}
+    if(cityMap){cityMap.invalidateSize();return;}
+    cityMap=L.map('rainCityMap',{scrollWheelZoom:false}).setView([21.02,105.8],10);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{
+      maxZoom:19,referrerPolicy:'strict-origin',
+      attribution:'© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>'
+    }).addTo(cityMap);
+    pins=L.layerGroup().addTo(cityMap);
+  }
+  const fold=s=>s.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/đ/g,'d');
+  const cityLimit=()=>el('Limit').checkValidity()?el('Limit').valueAsNumber:null;
+  function chooseArea(row){
+    if(!active() || demo) return;
+    if(cityLimit()===null){el('Limit').reportValidity();return;}
+    select(row.lat,row.lon);
+    if(map) map.setView([row.lat,row.lon],13,{animate:false});
+    if(row.hours && Date.now()<cityUntil) {
+      enabled=true;
+      render(row,cityLimit());
+      el('Stamp').append(' · '+row.name+' · '+citySource);
+    } else {
+      enabled=true;
+      refresh();
+    }
+    text('MapLabel',row.name);
+    drawCity();
+    el('Form').scrollIntoView({block:'start',behavior:'smooth'});
+  }
+  function drawCity(){
+    pins?.clearLayers();
+    el('Areas').replaceChildren();
+    if(!cityRows.length) return;
+    const limit=cityLimit(), timedOut=Date.now()>=cityUntil;
+    const valid=cityRows.filter(r=>r.hours && !timedOut);
+    const exceeded=valid.filter(r=>limit!==null && r.totals[3]>=limit);
+    text('CityStatus', timedOut?'Dữ liệu đã hết hạn · Cập nhật lại':limit===null?'Cần ngưỡng mưa hợp lệ':
+      exceeded.length+' / '+valid.length+' điểm đạt ngưỡng '+mm(limit)+' trong 3 giờ'+
+      (valid.length<cityRows.length?' · '+(cityRows.length-valid.length)+' điểm thiếu dữ liệu':''));
+    const term=fold(el('Find').value.trim());
+    const sort=Number(el('Sort').value);
+    const list=cityRows.filter(r=>fold(r.name).includes(term)).sort((a,b)=>
+      (sort ? (b.totals?.[sort]??-1)-(a.totals?.[sort]??-1) : 0)||a.name.localeCompare(b.name,'vi'));
+    const [lat,lon]=coords();
+    for(const row of list){
+      const ok=!!row.hours && !timedOut;
+      const selected=lat===row.lat && lon===row.lon;
+      const wet=ok && limit!==null && row.totals[3]>=limit;
+      const tr=node('tr'), cell=node('td'), btn=node('button',row.name);
+      tr.classList.toggle('wet',wet);
+      tr.classList.toggle('selected',selected);
+      btn.type='button';btn.onclick=()=>chooseArea(row);
+      cell.append(btn);tr.append(cell);
+      for(const count of [1,3,24]) tr.append(node('td',ok?row.totals[count].toFixed(1):'—'));
+      el('Areas').append(tr);
+      if(pins){
+        const marker=L.circleMarker([row.lat,row.lon],{radius:selected?10:7,color:selected?'#10264a':'white',weight:2,fillOpacity:1,
+          fillColor:!ok||limit===null?'#778292':wet?'#bd490e':'#087e93'});
+        marker.bindTooltip(node('span',row.name+' · '+(ok?mm(row.totals[3])+' / 3 giờ':'Thiếu dữ liệu')));
+        marker.on('click',()=>chooseArea(row)).addTo(pins);
+      }
+    }
+    if(!list.length){
+      const tr=node('tr'),td=node('td','Không tìm thấy khu vực. Có thể chọn tọa độ bên dưới.');
+      td.colSpan=4;tr.append(td);el('Areas').append(tr);
+    }
+  }
+  async function loadCity(){
+    if(demo || appState.activeTab!=='flood')return;
+    if(!active()){
+      text('CityStatus','Đang chờ đăng nhập để lấy dự báo Hà Nội…');
+      clearTimeout(cityTimer);
+      cityTimer=setTimeout(()=>{
+        if(appState.activeTab!=='flood'||demo)return;
+        if(appState.user?.authenticated)window.dsmartRainTab('flood');
+        else text('CityStatus','Hãy đăng nhập và bấm Cập nhật Hà Nội.');
+      },1200);
+      return;
+    }
+    stopCity();
+    const seq=cityVersion, direct=el('Direct').checked;
+    cityMapInit();
+    cityRows=[];drawCity();
+    text('CityStatus','Đang cập nhật dự báo Hà Nội…');
+    text('CityTime','');
+    el('CityRefresh').disabled=true;
+    const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),18000);
+    const opts={signal:controller.signal,cache:'no-store'};
+    try {
+      const response=await _k230AuthedFetch('/api/flood/hanoi'+(direct?'?catalog=true':''),opts);
+      const data=await response.json();
+      if(seq!==cityVersion || !active() || demo)return;
+      if(!response.ok){
+        const problem=Error(typeof data.detail==='string'?data.detail:'Không lấy được dự báo Hà Nội.');
+        problem.busy=response.status===503;
+        throw problem;
+      }
+      let rows=data;
+      if(direct){
+        const query='latitude='+data.map(p=>p.lat).join(',')+'&longitude='+data.map(p=>p.lon).join(',');
+        const res=await fetch('https://api.open-meteo.com/v1/forecast?'+query+
+          '&hourly=precipitation,precipitation_probability&forecast_days=3&timezone=Asia%2FHo_Chi_Minh&timeformat=unixtime',
+          {...opts,credentials:'omit',referrerPolicy:'no-referrer',redirect:'error'});
+        if(!res.ok)throw Error('Open-Meteo · HTTP '+res.status);
+        const raw=await res.json();
+        if(!Array.isArray(raw)||raw.length!==data.length)throw Error('Thiếu danh sách điểm dự báo.');
+        rows=data.map((p,i)=>{
+          try{
+            if((raw[i]?.location_id??i)!==i)throw Error();
+            return {...p,...directWindow(raw[i],p.lat,p.lon)};
+          }catch{return {...p,hours:null};}
+        });
+      }
+      if(seq!==cityVersion || !active() || demo)return;
+      const valid=rows.filter(r=>r.hours?.length===24);
+      if(!valid.length)throw Error('Không đủ dữ liệu mưa Hà Nội.');
+      const first=valid[0];
+      cityUntil=Math.min(first.fetched+900,first.hours[0].end)*1000;
+      if(cityUntil<=Date.now())throw Error('Dữ liệu đã hết hạn. Kiểm tra đồng hồ và cập nhật lại.');
+      citySource=direct?'Open-Meteo trực tiếp':'Open-Meteo qua D-Smart';
+      text('CityTime',rows.length+' điểm · '+citySource+' · '+date(first.fetched)+' · Tổng mưa tính từ '+clock(first.hours[0].end-3600)+' giờ Việt Nam');
+      cityRows=rows.map(r=>({...r,totals:r.hours?Object.fromEntries([1,3,24].map(n=>[n,Math.round(r.hours.slice(0,n).reduce((v,h)=>v+h.mm,0)*100)/100])):null}));
+      drawCity();
+      fitCity();
+      cityTimer=setTimeout(loadCity,cityUntil-Date.now()+500);
+    }catch(err){
+      if(seq!==cityVersion || !active() || demo)return;
+      cityRows=[];drawCity();
+      text('CityStatus',err.name==='Error'?err.message:'Chưa lấy được dự báo Hà Nội. Vui lòng thử lại.');
+      text('CityTime','Chưa xác định lượng mưa. Vẫn có thể xem dự báo từng điểm bên dưới.');
+      cityTimer=setTimeout(loadCity,err.busy?31000:900000);
+    }finally{
+      clearTimeout(timeout);
+      if(seq===cityVersion)el('CityRefresh').disabled=false;
+    }
+  }
+  function fitCity(){
+    if(cityMap && pins.getLayers().length)
+      cityMap.fitBounds(pins.getLayers().map(m=>m.getLatLng()),{padding:[18,18],maxZoom:13,animate:false});
+  }
+  el('Find').oninput=()=>{drawCity();fitCity();};
+  el('Sort').onchange=drawCity;
+  el('CityRefresh').onclick=loadCity;
+  el('Direct').onchange=loadCity;
   function setDemo(on, resume=true) {
     ++version;
     clearTimeout(timer);clearTimeout(expires);pauseDemo();
     demo=on;
+    stopCity();
     el('').classList.toggle('testing',on);
     el('Scenarios').hidden=!on;
     el('Toggle').setAttribute('aria-expanded',String(on));
@@ -86,6 +238,7 @@
       if(map && previousView) map.setView(...previousView,{animate:false});
       el('Submit').disabled=false;
       clear('Chưa đánh giá · Bấm Xem dự báo');
+      if (resume) loadCity();
       if (resume && enabled) refresh();
     }
   }
@@ -118,6 +271,8 @@
   function changed() {
     version++;
     enabled = false;
+    text('MapLabel',cityRows.find(r=>r.lat===coords()[0] && r.lon===coords()[1])?.name || 'Điểm theo dõi');
+    if(!demo)drawCity();
     el('Submit').disabled = false;
     clear('Chưa đánh giá · Bấm Xem dự báo',true);
   }
@@ -292,12 +447,14 @@
   el('Print').onclick=()=>{el('').classList.add('rain-print');try{window.print();}finally{el('').classList.remove('rain-print');}};
   window.dsmartRainTab=tab=>{
     version++;clearTimeout(timer);clearTimeout(expires);
+    stopCity();
     if (demo) setDemo(false,false);
     if (tab!=='flood') return;
     if (owner!==appState.user.username) {
       owner=appState.user.username; key='dsmart.rain.v1.'+owner;
       enabled=false;history=[];
       el('Form').reset();
+      el('Find').value='';
       try {
         const rows=JSON.parse(localStorage.getItem(key)||'[]');
         history=rows.filter(r=>r && [r.t,r.lat,r.lon,r.limit,r.sum].every(Number.isFinite) &&
@@ -306,8 +463,12 @@
     }
     if (innerWidth<960 && !document.getElementById('geminiSidebar').classList.contains('hidden'))
       document.getElementById('btnCollapseSidebar').click();
-    initMap();renderLog();
+    initMap();renderLog();loadCity();
     if(enabled) refresh();else changed();
   };
-  document.addEventListener('visibilitychange',()=>{if(!document.hidden && active() && enabled) refresh();});
+  document.addEventListener('visibilitychange',()=>{
+    if(document.hidden || !active() || demo)return;
+    if(cityRows.length && Date.now()>=cityUntil)loadCity();
+    if(enabled)refresh();
+  });
 })();

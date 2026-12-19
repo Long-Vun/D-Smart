@@ -543,6 +543,21 @@ class TestArduPilotIntegration(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_uploaded_mission(prepared, bad)
 
+    def test_hanoi_readonly(self):
+        from fastapi.testclient import TestClient
+        from unittest.mock import patch
+        with TestClient(self.app) as client, patch('flood_weather.HanoiCache.get') as get:
+            url = '/api/flood/hanoi'
+            self.assertEqual(client.get(url).status_code,401)
+            tok=client.post("/api/auth/login",json={"username":"operator1","password":"viewer123"}).json()["token"]
+            client.headers.update({"X-Session-Token":tok})
+            names = [x["name"] for x in client.get(url+"?catalog=true").json()]
+            self.assertIn("Triều Khúc",names)
+            self.assertIn("Ba Đình",names)
+            get.assert_not_called()
+            get.return_value=[{"name":"Ba Đình"}]
+            self.assertEqual(client.get(url).json(),get.return_value)
+
     def test_flood_readonly(self):
         from fastapi.testclient import TestClient
         from unittest.mock import patch
@@ -1047,6 +1062,20 @@ class TestArduPilotIntegration(unittest.TestCase):
         self.assertFalse(bridge.seen_mavlink)
         self.assertEqual(bridge.rx_buf, b"")
 
+
+    def test_usb_altitude_without_home(self):
+        svc = ArduPilotMavlinkService()
+        svc._state.update(connected=True, link_alive=True, is_mock=False)
+        svc._last_hb_mono = time.monotonic()
+        svc._handle_mavlink_message(SimpleNamespace(get_type=lambda: "GLOBAL_POSITION_INT",
+            lat=0, lon=0, alt=3100, relative_alt=41200))
+        st = svc.get_state()
+        self.assertEqual(st["alt_rel_m"], 41.2)
+        self.assertTrue(st["altitude_fresh"])
+        self.assertFalse(st["home_reported"])
+        self.assertFalse(st["navigation_ready"])
+        svc._last_alt_ts -= 4
+        self.assertFalse(svc.get_state()["altitude_fresh"])
 
     def test_gcs_readonly_diagnostics(self):
         svc = ArduPilotMavlinkService()

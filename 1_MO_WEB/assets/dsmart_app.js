@@ -64,7 +64,7 @@
         sanitizedUrl: 'rtsp://***:***@192.168.1.108:554/uav/fpv_main',
         deviceLabel: 'USB 5.8GHz FPV Receiver (UVC)',
         mediaStream: null,
-        altitudeM: 14.5,
+        altitudeM: null,
         pitchDeg: -26.4,
         rollDeg: 0.6,
         yawDeg: 182.0,
@@ -6015,7 +6015,7 @@
           ? `UAV LIVE (${appState.uavState.mode.toUpperCase()})`
           : 'UAV OSD STANDBY';
         ctx.fillText(
-          `${linkModeLabel} | ALT: ${appState.uavState.altitudeM.toFixed(1)}m | TILT: ${appState.uavState.pitchDeg.toFixed(1)}°`,
+          `${linkModeLabel} | ALT: ${uavAltitudeLabel()} | TILT: ${appState.uavState.pitchDeg.toFixed(1)}°`,
           boxX + 10,
           boxY + 22
         );
@@ -7129,7 +7129,6 @@
         frameCounter += 1;
         const tsMs = frameCounter * (1000.0 / targetFps);
         appState.uavState.tickCount += 1;
-        appState.uavState.altitudeM = 14.5 + Math.sin(frameCounter * 0.04) * 0.4;
         appState.uavState.rollDeg = Math.sin(frameCounter * 0.05) * 1.8;
         appState.uavState.pitchDeg = -26.0 + Math.cos(frameCounter * 0.03) * 0.9;
 
@@ -7276,7 +7275,6 @@
 
         if (appState.activeSourceType === 'uav_rtsp') {
           appState.uavState.tickCount += 1;
-          appState.uavState.altitudeM = 14.5 + Math.sin(subTick * 0.04) * 0.6;
           appState.uavState.rollDeg = Math.sin(subTick * 0.05) * 1.9;
           appState.uavState.pitchDeg = -26.0 + Math.cos(subTick * 0.03) * 0.8;
           appState.uavState.rssiDbm = -60 - (subTick % 3);
@@ -7342,6 +7340,11 @@
       showToast(`Đã khởi chạy luồng UAV (${targetFps} FPS) • stream_id=${appState.streamId}`, 'success');
     }
 
+    function uavAltitudeLabel() {
+      const s = appState.uavState;
+      return Number.isFinite(s.altitudeM) ? s.altitudeM.toFixed(1) + 'm' + (s.altitudeMock ? ' (mô phỏng)' : '') : '—';
+    }
+
     function updateUavTelemetryUI() {
       const badge = document.getElementById('uavConnectionStateBadge');
       const summary = document.getElementById('uavTelemetrySummaryText');
@@ -7357,7 +7360,7 @@
         }
       }
       if (summary) {
-        summary.textContent = `FPS: ${fpsVal} • ALT: ${appState.uavState.altitudeM.toFixed(1)}m • PITCH: ${appState.uavState.pitchDeg.toFixed(0)}° • 4S ${appState.uavState.batteryV.toFixed(1)}V`;
+        summary.textContent = `FPS: ${fpsVal} • ALT: ${uavAltitudeLabel()} • PITCH: ${appState.uavState.pitchDeg.toFixed(0)}° • 4S ${appState.uavState.batteryV.toFixed(1)}V`;
       }
     }
 
