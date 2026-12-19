@@ -365,7 +365,7 @@
       display: none;
     }
   </style>
-  <link rel="stylesheet" href="/assets/flood.css?v=trieukhuc1">
+  <link rel="stylesheet" href="/assets/flood.css?v=weather3">
 </head>
 
 <body class="min-h-screen flex flex-col selection:bg-emerald-500/30 selection:text-emerald-800">
@@ -2005,11 +2005,14 @@
               </div>
             </div>
             <form class="rainRow box" id="rainForm">
+              <button type="button" id="rainLocal">Chọn Triều Khúc</button>
               <label>Vĩ độ<input required id="rainLat" type="number" step="any" min="-90" max="90" value="21.03"></label>
               <label>Kinh độ<input required id="rainLon" type="number" step="any" min="-180" max="180" value="105.85"></label>
               <label>Ngưỡng mưa 3 giờ (mm)<input id="rainLimit" required type="number" min="0.1" max="999" step="0.1" value="30"></label>
               <button class="primary" id="rainSubmit">Xem dự báo</button>
-              <p>Điểm mẫu tại Hà Nội. Chọn trên bản đồ hoặc nhập tọa độ. Ngưỡng 30 mm là ví dụ để thử, chưa hiệu chỉnh cho địa phương. Khi xem dự báo, tọa độ được làm tròn đến 0,01° và gửi tới Open-Meteo.</p>
+              <div style="flex-basis:100%"><label style="display:inline-flex;align-items:center;gap:8px"><input id="rainDirect" type="checkbox" style="width:16px;min-height:16px;margin:0">Lấy trực tiếp từ Open-Meteo bằng trình duyệt</label>
+                <p>Bật khi máy chủ mất kết nối. Open-Meteo sẽ nhận IP của trình duyệt và tọa độ làm tròn. Bấm Xem dự báo để bắt đầu.</p></div>
+              <p>Chọn điểm trên bản đồ hoặc nhập tọa độ. Ngưỡng 30 mm là ví dụ để thử, chưa hiệu chỉnh cho địa phương. Khi xem dự báo, tọa độ được làm tròn đến 0,01° và gửi tới Open-Meteo.</p>
             </form>
             <div class="rainGrid">
               <div class="box"><div class="rainRow"><h3 id="rainMapLabel">Điểm theo dõi</h3><span id="rainPoint"></span></div>
@@ -2420,7 +2423,7 @@
   <script src="/assets/dsmart_fpv_engine.js?v=20261216a"></script>
   <script src="/assets/dsmart_app.js?v=20261216a.3-rain"></script>
   <script src="/assets/dsmart_ardupilot.js?v=slots-2"></script>
-  <script src="/assets/flood.js?v=trieukhuc1"></script>
+  <script src="/assets/flood.js?v=weather3"></script>
 </body>
 
 </html>

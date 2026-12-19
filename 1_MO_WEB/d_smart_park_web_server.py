@@ -1453,7 +1453,7 @@ def create_web_app(
                 "font-src 'self' https://fonts.gstatic.com data:; "
                 "img-src 'self' data: blob: https://*.google.com https://*.googleapis.com https://server.arcgisonline.com https://tile.openstreetmap.org https://unpkg.com; "
                 "media-src 'self' blob: data:; "
-                "connect-src 'self' blob: data: ws: wss: https://nominatim.openstreetmap.org; "
+                "connect-src 'self' blob: data: ws: wss: https://nominatim.openstreetmap.org https://api.open-meteo.com; "
                 "worker-src 'self' blob:; "
                 "frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
             ),
@@ -1552,6 +1552,8 @@ def create_web_app(
             raise HTTPException(status_code=401, detail="Yêu cầu đăng nhập trước khi truy cập.")
         return sess
 
+    from urllib.error import HTTPError
+    from http.client import HTTPException as UpstreamError
     from flood_weather import WeatherCache
     rain_cache = WeatherCache()
 
@@ -1564,8 +1566,16 @@ def create_web_app(
             return rain_cache.get(lat, lon)
         except OverflowError:
             raise HTTPException(429, "Đã đạt giới hạn truy vấn. Thử lại sau.")
-        except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
-            raise HTTPException(503, "Thiếu dự báo hợp lệ từ Open-Meteo. Chưa thể đánh giá nguy cơ.")
+        except HTTPError as exc:
+            if exc.code == 429:
+                raise HTTPException(429, "Open-Meteo đã giới hạn lượt truy cập. Vui lòng thử lại sau.") from exc
+            raise HTTPException(502, f"Open-Meteo trả về HTTP {exc.code}.") from exc
+        except TimeoutError as exc:
+            raise HTTPException(503, "Máy chủ chờ Open-Meteo quá lâu.") from exc
+        except (OSError, UpstreamError) as exc:
+            raise HTTPException(503, "Máy chủ không kết nối được với Open-Meteo.") from exc
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+            raise HTTPException(502, "Open-Meteo không trả đủ 24 giờ mưa hợp lệ.") from exc
 
     @app.get("/healthz")
     def api_healthz() -> Dict[str, Any]:

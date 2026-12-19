@@ -556,6 +556,12 @@ class TestArduPilotIntegration(unittest.TestCase):
             fetch.assert_not_called()
             fetch.side_effect = TimeoutError()
             self.assertEqual(client.get(url).status_code,503)
+            from urllib.error import HTTPError
+            for error,status in ((HTTPError(url,429,"Quota",{},None),429),
+                                 (HTTPError(url,500,"Server",{},None),502),
+                                 (OSError("network"),503),(ValueError("missing"),502)):
+                fetch.side_effect = error
+                self.assertEqual(client.get(url).status_code,status)
             fetch.side_effect = None
             fetch.return_value = {"fetched":100}
             self.assertEqual(client.get(url).json()["fetched"],100)

@@ -222,6 +222,21 @@
     clearTimeout(expires);
     expires=setTimeout(()=>{ if(active() && enabled) refresh(); },validUntil-Date.now()+1000);
   }
+  function directWindow(raw,lat,lon) {
+    const now=Math.floor(Date.now()/1000), start=now-now%3600;
+    const h=raw?.hourly;
+    const idx=Array.isArray(h?.time)?h.time.indexOf(start+3600):-1;
+    if(idx<0 || raw.hourly_units?.precipitation!=='mm')
+      throw Error('Thiếu dữ liệu giờ hiện tại. Kiểm tra ngày giờ trên máy.');
+    const hours=Array.from({length:24},(_,offset)=>{
+      const i=idx+offset, end=start+(offset+1)*3600;
+      const mm=h.precipitation?.[i], chance=h.precipitation_probability?.[i];
+      if(h.time[i]!==end || !Number.isFinite(mm) || mm<0)
+        throw Error('Open-Meteo không trả đủ 24 giờ mưa hợp lệ.');
+      return {end,mm,chance:Number.isFinite(chance)&&chance>=0&&chance<=100?chance:null};
+    });
+    return {hours,lat:Number(lat),lon:Number(lon),fetched:now};
+  }
   async function refresh() {
     if (demo || !active() || !enabled || !el('Form').checkValidity()) return;
     clearTimeout(timer);
@@ -229,16 +244,30 @@
     const [lat,lon] = coords(), limit=el('Limit').valueAsNumber;
     el('Submit').disabled=true;
     clear('Đang lấy dự báo…',true);
+    const direct=el('Direct').checked;
     const abort=new AbortController(), timeout=setTimeout(()=>abort.abort(),16000);
     try {
-      const res=await _k230AuthedFetch('/api/flood/forecast?lat='+lat.toFixed(2)+'&lon='+lon.toFixed(2),{signal:abort.signal,cache:'no-store'});
-      const data=await res.json();
-      if (request!==version || !active()) return;
-      if (!res.ok) throw Error(typeof data.detail==='string'?data.detail:'Thiếu dữ liệu dự báo.');
+      const x=lat.toFixed(2), y=lon.toFixed(2);
+      const opts={signal:abort.signal,cache:'no-store'};
+      // Never forward the GCS session token to the external service.
+      const res=direct
+        ? await fetch('https://api.open-meteo.com/v1/forecast?latitude='+x+'&longitude='+y+
+          '&hourly=precipitation,precipitation_probability&forecast_days=3&timezone=Asia%2FHo_Chi_Minh&timeformat=unixtime',
+          {...opts,credentials:'omit',referrerPolicy:'no-referrer',redirect:'error'})
+        : await _k230AuthedFetch('/api/flood/forecast?lat='+x+'&lon='+y,opts);
+      const raw=await res.json().catch(()=>null);
+      if(request!==version || !active() || demo) return;
+      if(res.status===429) throw Error('Giới hạn lượt truy cập. Hãy thử lại sau.');
+      if(!res.ok) throw Error(!direct && typeof raw?.detail==='string'?raw.detail:'HTTP '+res.status+' khi lấy dự báo.');
+      if(!raw) throw Error('Phản hồi dự báo không đúng định dạng.');
+      const data=direct?directWindow(raw,x,y):raw;
       render(data,limit);
+      el('Stamp').append(direct?' · Trực tiếp từ Open-Meteo':' · Qua máy chủ D-Smart');
     } catch (err) {
-      if (request!==version || !active()) return;
-      clear('Chưa xác định · '+(err.name==='Error'?err.message:'Không lấy được dự báo. Kiểm tra mạng và thử lại.'));
+      if (request!==version || !active() || demo) return;
+      const why=err.name==='AbortError'?'Hết thời gian chờ.':err.name==='Error'?err.message:'Không kết nối được. Kiểm tra mạng.';
+      const help=!direct && !/Giới hạn|401|403/.test(why)?' Có thể chọn lấy trực tiếp rồi bấm Xem dự báo.':'';
+      clear('Chưa xác định · '+why+help);
       timer=setTimeout(refresh,900000);
     } finally {
       clearTimeout(timeout);
@@ -247,6 +276,7 @@
   }
   el('Form').addEventListener('input',changed);
   el('Form').addEventListener('submit',e=>{e.preventDefault();enabled=true;refresh();});
+  el('Local').onclick=()=>select(...trieuKhuc);
   el('GPS').onclick=()=>{
     if (!apState.connected || apState.is_mock || !apState.link_alive || !apState.navigation_ready ||
         Date.now()-apLastTelemetry>3000 || !_apIsValidCoord(apState.lat,apState.lon))

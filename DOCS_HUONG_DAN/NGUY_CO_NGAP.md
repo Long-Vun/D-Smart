@@ -35,3 +35,9 @@ Chọn thủ công từng kịch bản hoặc nhấn **Chạy 4 bước**. Bư�
 | Nước rút | 6 mm | 5 cm | Dưới ngưỡng mưa, vẫn có nước |
 
 Các bước là tình huống giả định độc lập, không phải mô hình thủy văn. Không có dự báo hay số liệu ngập thật trong chế độ thử. Bạn có thể thay đổi ngưỡng thử mà không ảnh hưởng ngưỡng dự báo thật. Mô phỏng không cần kết nối FC, không gửi lệnh bay và không ghi lịch sử dự báo. Bản đồ nền vẫn cần mạng. Nhấn **Thoát mô phỏng** để trở về tọa độ cũ. Nếu đã bật dự báo trước đó, trang sẽ lấy lại dự báo khi quay về.
+
+## Khi không tải được dự báo
+
+Để lấy dự báo thật tại Triều Khúc, thoát mô phỏng, bấm **Chọn Triều Khúc** rồi bấm **Xem dự báo**. Nếu máy chủ không kết nối được hoặc hết thời gian chờ, tích **Lấy trực tiếp từ Open-Meteo bằng trình duyệt** và bấm lại **Xem dự báo**. Trình duyệt sẽ gọi Open-Meteo trực tiếp, tiết lộ địa chỉ IP và tọa độ làm tròn cho dịch vụ. Mã phiên D-Smart không được gửi tới dịch vụ. Bỏ tích và bấm lại để dùng máy chủ.
+
+Nếu gặp HTTP 429, hãy chờ trước khi thử lại. Nếu thiếu dữ liệu giờ hiện tại, kiểm tra đồng hồ hệ thống. Nếu vẫn thiếu dự báo, giữ trạng thái chưa xác định. Cả hai lựa chọn đều dùng Open-Meteo và cần kết nối Internet. Chế độ mô phỏng dùng dữ liệu riêng.

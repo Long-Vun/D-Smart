@@ -3,15 +3,16 @@ import json
 import math
 import threading
 import time
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from collections import deque
 
 
 def forecast(lat, lon):
     url = ("https://api.open-meteo.com/v1/forecast?"
            f"latitude={lat}&longitude={lon}&hourly=precipitation,precipitation_probability"
-           "&forecast_days=2&timezone=Asia%2FHo_Chi_Minh&timeformat=unixtime")
-    with urlopen(url, timeout=10) as response:
+           "&forecast_days=3&timezone=Asia%2FHo_Chi_Minh&timeformat=unixtime")
+    req = Request(url, headers={"User-Agent": "D-Smart-Park/1.1", "Accept":"application/json"})
+    with urlopen(req, timeout=10) as response:
         return json.loads(response.read(100000))
 
 
