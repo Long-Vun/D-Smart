@@ -365,7 +365,7 @@
       display: none;
     }
   </style>
-  <link rel="stylesheet" href="/assets/flood.css?v=hanoi1">
+  <link rel="stylesheet" href="/assets/flood.css?v=rain-v4">
 </head>
 
 <body class="min-h-screen flex flex-col selection:bg-emerald-500/30 selection:text-emerald-800">
@@ -1998,6 +1998,12 @@
                 <button type="button" id="rainCityRefresh">Cập nhật Hà Nội</button>
               </div>
               <p id="rainCityTime"></p>
+              <div class="rainRow radarBox">
+                <label><input type="checkbox" id="rainRadar"> Ảnh radar mưa · RainViewer</label>
+                <span id="rainRadarTime" role="status"></span>
+                <a href="https://www.jma.go.jp/bosai/map.html#6/21.03/105.85/&amp;elem=ir&amp;contents=himawari&amp;lang=en" target="_blank" rel="noopener noreferrer">Mở ảnh vệ tinh Himawari ↗</a>
+              </div>
+              <p>Radar khu vực thử cập nhật mỗi 10 phút khi bật. Nơi trống có thể ngoài vùng phủ sóng. Ảnh không cho biết độ sâu nước trên đường.</p>
               <div class="cityGrid">
                 <div>
                   <div id="rainCityMap" aria-label="Bản đồ các điểm dự báo Hà Nội"></div>
@@ -2015,14 +2021,20 @@
             </section>
             <div id="rainDemo" class="box">
               <div class="rainRow">
-                <div><small id="rainTag">THỬ CẢNH BÁO</small><h3>Triều Khúc · Hà Nội</h3></div>
+                <div><small id="rainTag">THỬ CẢNH BÁO</small><h3>Mưa và thoát nước · 31 điểm Hà Nội</h3></div>
                 <button type="button" id="rainToggle" aria-expanded="false" aria-controls="rainScenarios">Mô phỏng mưa ngập</button>
               </div>
               <div id="rainScenarios" hidden>
-                <p>Dữ liệu giả lập riêng cho bài thử. Mưa và độ sâu nước là hai giá trị đặt sẵn, không phải số đo thực địa.</p>
+                <p>Chọn vị trí để đặt ghim. Mọi điểm dùng chung giả định địa hình. Ba số trên mỗi nút là lượng mưa từng giờ.</p>
+                <div class="rainRow"><label>Khu vực <select id="rainDistrict"></select></label>
+                <label>Thoát nước giả định · <b id="rainFlow"></b><input id="rainDrain" type="range" min="0" max="60" step="1" value="12"></label></div>
                 <div id="rainCases"></div>
+                <div class="hydro"><div><small>ĐỘ SÂU GIẢ LẬP</small><h2 id="rainDepth"></h2><p id="rainBalance"></p></div>
+                  <div><div id="rainCurve"></div><input aria-label="Phút mô phỏng" id="rainMinute" type="range" min="0" max="180" value="0" step="15"><div class="rainRow"><span>0 phút</span><span>60</span><span>120</span><span>180 phút</span></div></div>
+                </div>
+                <p>Tính mỗi phút với 80% mưa tạo dòng chảy, trừ khả năng thoát nước rồi dồn phần dư vào vùng trũng bằng 1/5 diện tích. Ban đầu khô. Đây là bài thử chưa hiệu chỉnh, không dùng để dự đoán ngập thực tế.</p>
                 <div class="rainRow"><label>Ngưỡng thử (mm / 3 giờ) <input type="number" id="rainTestLimit" min="0.1" max="999" step="0.1" value="30"></label>
-                <button type="button" id="rainPlay">▶ Chạy 4 bước</button><span id="rainStep"></span></div>
+                <button type="button" id="rainPlay">▶ Phát diễn biến</button><span id="rainStep"></span></div>
               </div>
             </div>
             <form class="rainRow box" id="rainForm">
@@ -2051,7 +2063,7 @@
               <p id="rainStorage">100 bản ghi gần nhất của tài khoản trên trình duyệt này.</p>
               <div class="scroll"><table><thead><tr><th>Giờ lấy dữ liệu</th><th>Vĩ độ, kinh độ</th><th>Mưa 3 giờ</th><th>Ngưỡng</th><th>Đánh giá</th></tr></thead><tbody id="rainLog"></tbody></table></div>
             </div>
-            <p id="rainSource">Dữ liệu từ <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo · CC BY 4.0</a>, tổng hợp theo giờ. Đối chiếu <a target="_blank" rel="noopener" href="https://nchmf.gov.vn/">bản tin khí tượng chính thức</a>. Tự cập nhật mỗi 15 phút khi mở tab này và đã chọn Xem dự báo.</p>
+            <p id="rainSource">Dự phòng cho 31 điểm cố định từ <a href="https://api.met.no/" target="_blank" rel="noopener">MET Norway · CC BY 4.0</a>. Nguồn chính từ <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo · CC BY 4.0</a>, tổng hợp theo giờ. Đối chiếu <a target="_blank" rel="noopener" href="https://nchmf.gov.vn/">bản tin khí tượng chính thức</a>. Tự cập nhật mỗi 15 phút khi mở tab này và đã chọn Xem dự báo.</p>
           </div>
         </section>
         <section id="tabPanel_ardupilot" class="hidden flex flex-col gap-3">
@@ -2444,7 +2456,7 @@
   <script src="/assets/dsmart_fpv_engine.js?v=20261216a"></script>
   <script src="/assets/dsmart_app.js?v=20261216a.4-alt1"></script>
   <script src="/assets/dsmart_ardupilot.js?v=alt1"></script>
-  <script src="/assets/flood.js?v=hanoi1"></script>
+  <script src="/assets/flood.js?v=rain-v4"></script>
 </body>
 
 </html>

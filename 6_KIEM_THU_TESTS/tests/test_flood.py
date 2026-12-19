@@ -62,3 +62,19 @@ class RainTest(unittest.TestCase):
         with patch.object(weather.time,'time',return_value=3600):
             cache.get()
             self.assertEqual(api.call_count,2)
+
+class BackupTest(unittest.TestCase):
+    def test_met_start_and_expiry(self):
+        from datetime import datetime, timezone
+        def stamp(t):
+            return datetime.fromtimestamp(t,timezone.utc).isoformat()
+        raw={"properties":{"meta":{"units":{"precipitation_amount":"mm"},"updated_at":stamp(0)},
+            "timeseries":[{"time":stamp(i*3600),"data":{"next_1_hours":{"details":{"precipitation_amount":i}}}} for i in range(48)]}}
+        hours,_=weather.met_hours(raw,3599)
+        self.assertEqual([p['mm'] for p in hours[:3]],[0,1,2])
+        self.assertEqual(weather.met_hours(raw,3600)[0][0]['mm'],1)
+        with self.assertRaises(ValueError):
+            weather.met_hours(raw,43201)
+        raw['properties']['timeseries'][4]['data']['next_1_hours']['details']['precipitation_amount']=None
+        with self.assertRaises(ValueError):
+            weather.met_hours(raw,0)

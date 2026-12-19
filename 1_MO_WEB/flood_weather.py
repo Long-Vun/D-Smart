@@ -12,7 +12,7 @@ def forecast(lat, lon):
            f"latitude={lat}&longitude={lon}&hourly=precipitation,precipitation_probability"
            "&forecast_days=3&timezone=Asia%2FHo_Chi_Minh&timeformat=unixtime")
     req = Request(url, headers={"User-Agent": "D-Smart-Park/1.1", "Accept":"application/json"})
-    with urlopen(req, timeout=10) as response:
+    with urlopen(req, timeout=5) as response:
         return json.loads(response.read(100000))
 
 
@@ -122,10 +122,97 @@ class HanoiCache:
                     return self.rows
             if now < self.next_try:
                 raise RuntimeError("cooldown")
-            self.next_try = now + 30
+            self.next_try = now + 300
             raw = forecast(",".join(str(x[1]) for x in HANOI), ",".join(str(x[2]) for x in HANOI))
             self.rows = hanoi_window(raw, int(time.time()))
             self.next_try = 0
             return self.rows
         finally:
             self.lock.release()
+
+
+# Only the fixed, public city catalogue is sent to MET. The API time is
+# the start of next_1_hours, unlike the Open-Meteo accumulation end.
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+
+
+def met_hours(raw, now):
+    props = raw["properties"]
+    if props["meta"]["units"]["precipitation_amount"] != "mm":
+        raise ValueError("units")
+    def epoch(value):
+        return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+    updated = epoch(props["meta"]["updated_at"])
+    if not -300 <= now - updated <= 43200:
+        raise ValueError("old forecast")
+    series = {epoch(x["time"]): x["data"] for x in props["timeseries"]}
+    start = now // 3600 * 3600
+    hours = []
+    for t in range(start, start + 86400, 3600):
+        amount = series[t]["next_1_hours"]["details"]["precipitation_amount"]
+        if type(amount) not in (int, float) or not math.isfinite(amount) or amount < 0:
+            raise ValueError("invalid precipitation")
+        hours.append(dict(end=t+3600, mm=amount, chance=None))
+    return hours, updated
+
+
+class MetBackup:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="weather")
+        self.pending = set()
+        self.cache = {}
+        self.retry = {}
+        self.stop_until = 0
+        self.slot = 0
+
+    def _load(self, point):
+        name, lat, lon = point
+        try:
+            with self.lock:
+                self.slot = max(self.slot, time.monotonic()) + 0.22
+                slot = self.slot
+            time.sleep(max(0, slot-time.monotonic()))
+            with self.lock:
+                if self.stop_until > time.time():
+                    return
+            req = Request(f"https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={lat}&lon={lon}",
+                          headers={"User-Agent":"D-Smart/1.3 https://d-smart-1.onrender.com/"})
+            with urlopen(req, timeout=6) as response:
+                raw = json.loads(response.read(500000))
+            now = int(time.time())
+            met_hours(raw, now)
+            with self.lock:
+                self.cache[name] = (raw, now)
+                self.retry[name] = now + 10800
+        except Exception as error:
+            with self.lock:
+                self.retry[name] = time.time()+900
+                if getattr(error, "code", 0) in (403,429):
+                    self.stop_until = time.time()+1800
+        finally:
+            with self.lock:
+                self.pending.discard(name)
+
+    def get(self, first=""):
+        rows = []
+        now = int(time.time())
+        with self.lock:
+            for point in sorted(HANOI, key=lambda x: x[0] != first):
+                name, lat, lon = point
+                row = dict(name=name, lat=lat, lon=lon, hours=None)
+                if name in self.cache:
+                    raw, received = self.cache[name]
+                    try:
+                        hours, updated = met_hours(raw, now)
+                        row.update(hours=hours, fetched=now, received=received,
+                                   updated=updated, source="MET Norway")
+                    except (ValueError, KeyError, TypeError):
+                        pass
+                if (name not in self.pending and now >= self.stop_until
+                        and self.retry.get(name,0) <= now):
+                    self.pending.add(name)
+                    self.pool.submit(self._load, point)
+                rows.append(row)
+            return dict(rows=rows, pending=len(self.pending))

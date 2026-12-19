@@ -74,3 +74,12 @@
 #rainSort{background:white;padding:9px;border-radius:10px;border:1px solid #c5dbe4;font-size:13px}
 @media(max-width:1080px){#rain .cityGrid{grid-template-columns:minmax(0,1fr)}#rainCityMap{height:246px}}
 @media print{#rain #rainCity{display:none}}
+#rain .radarBox{margin:12px 0 0;background:#f0f7fa;padding:10px 14px;border-radius:12px;font-size:12px}
+#rain #rainRadar{display:inline;width:16px;min-height:16px;vertical-align:middle;margin:0 6px 0 0}
+#rain #rainDistrict{padding:8px;background:white;border:1px solid #d0d5ea;border-radius:10px;margin:8px}
+#rain .hydro{display:grid;grid-template-columns:1fr 2fr;align-items:center;gap:18px;padding:16px;background:white;border-radius:16px;margin:12px 0;color:#37348b;font-size:11px}
+#rain #rainCurve{display:flex;gap:4px;height:82px;align-items:end}
+#rain #rainCurve button{flex:1;min-height:4px;min-width:0;padding:0;background:#a8cdec;border:none;border-radius:4px 4px 0 0}
+#rain #rainCurve button[aria-pressed=true]{background:#5144bd}
+#rain input[type=range]{padding:0;min-height:20px;accent-color:#5144bd}
+@media(max-width:650px){#rain .hydro{grid-template-columns:1fr}}

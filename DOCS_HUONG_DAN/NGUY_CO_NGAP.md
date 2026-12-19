@@ -17,30 +17,25 @@
 
 ## Cập nhật
 
-Giải nén gói cập nhật ở thư mục gốc của dự án M100-GCS. Gói chứa cả bản sửa lưu S1/S2. Sao lưu nhiệm vụ bằng Lưu File trước khi triển khai lại Render Free. Cập nhật cùng lúc máy chủ, HTML, CSS và JavaScript. Không cần train model, thay đổi firmware hay thêm thư viện Python. Máy chủ cần kết nối HTTPS tới api.open-meteo.com. Sau khi khởi động lại, tải lại trang bằng Ctrl+F5.
+Giải nén gói cập nhật ở thư mục gốc của dự án M100-GCS. Gói chứa cả bản sửa lưu S1/S2. Sao lưu nhiệm vụ bằng Lưu File trước khi triển khai lại Render Free. Cập nhật cùng lúc máy chủ, HTML, CSS và JavaScript. Không cần train model, thay đổi firmware hay thêm thư viện Python. Máy chủ cần kết nối HTTPS tới api.open-meteo.com và api.met.no. Sau khi khởi động lại, tải lại trang bằng Ctrl+F5.
 
 API GET /api/flood/forecast dùng quyền xem đã đăng nhập. Đặt hai tham số lat và lon. Máy chủ giữ bộ nhớ đệm riêng tối đa 15 phút theo tọa độ và không dùng lại kết quả của giờ trước. Giới hạn 40 lượt gọi nguồn mỗi phút, 360 mỗi giờ trên mỗi tiến trình.
 
-## Thử cảnh báo tại Triều Khúc
+## Thử mưa và thoát nước
 
-Mở **Nguy cơ ngập → Mô phỏng mưa ngập**. Bản đồ chuyển tới điểm tham chiếu [Triều Khúc, Hà Nội](https://www.geonames.org/1563875/trieu-khuc.html) theo GeoNames. Điểm này chỉ dùng minh họa. Không suy ra hiện trạng ngập của tuyến đường từ vị trí đánh dấu.
+Chọn Mô phỏng mưa ngập, chọn khu vực, mức thoát nước và một trong bốn kịch bản. Bấm Phát diễn biến hoặc chọn một cột để xem từng mốc 15 phút trong 3 giờ. Mỗi kịch bản giả định mưa đều trong từng giờ. Mỗi phút, độ sâu thay đổi theo công thức 5 × (0,8 × cường độ mưa − khả năng thoát) / 600 cm, giới hạn dưới bằng 0. Hai tốc độ nhập theo mm/giờ. Hệ số 5 giả định diện tích đọng nước bằng 1/5 lưu vực.
 
-Chọn thủ công từng kịch bản hoặc nhấn **Chạy 4 bước**. Bước đầu hiển thị ngay, sau đó mỗi 5 giây chuyển sang bước kế tiếp. Kết thúc ở bước 4 để bạn xem kết quả. Bấm **Tạm dừng** để dừng ở bước đang xem.
-
-| Kịch bản | Tổng mưa 3 giờ | Độ sâu nước đặt sẵn | Kết quả với ngưỡng 30 mm |
-| --- | ---: | ---: | --- |
-| Mưa nhẹ | 6 mm | 0 cm | Dưới ngưỡng |
-| Mưa tăng | 30 mm | 0 cm | Chạm ngưỡng, cảnh báo mưa |
-| Ngập giả lập | 75 mm | 25 cm | Cảnh báo mưa và nước trên đường |
-| Nước rút | 6 mm | 5 cm | Dưới ngưỡng mưa, vẫn có nước |
-
-Các bước là tình huống giả định độc lập, không phải mô hình thủy văn. Không có dự báo hay số liệu ngập thật trong chế độ thử. Bạn có thể thay đổi ngưỡng thử mà không ảnh hưởng ngưỡng dự báo thật. Mô phỏng không cần kết nối FC, không gửi lệnh bay và không ghi lịch sử dự báo. Bản đồ nền vẫn cần mạng. Nhấn **Thoát mô phỏng** để trở về tọa độ cũ. Nếu đã bật dự báo trước đó, trang sẽ lấy lại dự báo khi quay về.
+Ví dụ với mưa dồn dập và thoát 12 mm/giờ, độ sâu giả lập lần lượt là 12, 32 và 36 cm sau 1, 2 và 3 giờ. Các hệ số chung cho 31 vị trí chỉ dùng thử giao diện. Chọn địa danh thay ghim bản đồ. Chưa có địa hình hoặc số đo mực nước thực địa. Mô phỏng không ghi vào lịch sử dự báo.
 
 ## Khi không tải được dự báo
 
-Để lấy dự báo thật tại Triều Khúc, thoát mô phỏng, bấm **Chọn Triều Khúc** rồi bấm **Xem dự báo**. Nếu máy chủ không kết nối được hoặc hết thời gian chờ, tích **Lấy trực tiếp từ Open-Meteo bằng trình duyệt** và bấm lại **Xem dự báo**. Trình duyệt sẽ gọi Open-Meteo trực tiếp, tiết lộ địa chỉ IP và tọa độ làm tròn cho dịch vụ. Mã phiên D-Smart không được gửi tới dịch vụ. Bỏ tích và bấm lại để dùng máy chủ.
+Bảng Hà Nội vẫn hiển thị danh sách điểm. Dấu gạch ngang biểu thị chưa có dữ liệu. Khi máy chủ không đọc được dự báo tổng hợp Open-Meteo, web gọi /api/flood/backup và lấy dần dữ liệu của 31 điểm cố định từ [MET Norway](https://api.met.no/) theo CC BY 4.0. Máy chủ dùng lại bản tin trong 3 giờ và tính lại cửa sổ 24 giờ khi sang giờ mới. Bản tin quá 12 giờ sẽ bị bỏ. Khi đổi địa chỉ triển khai, cập nhật User-Agent trong flood_weather.py với địa chỉ liên hệ của dự án.
 
-Nếu gặp HTTP 429, hãy chờ trước khi thử lại. Nếu thiếu dữ liệu giờ hiện tại, kiểm tra đồng hồ hệ thống. Nếu vẫn thiếu dự báo, giữ trạng thái chưa xác định. Cả hai lựa chọn đều dùng Open-Meteo và cần kết nối Internet. Chế độ mô phỏng dùng dữ liệu riêng.
+Với vị trí ngoài danh sách, web vẫn dùng Open-Meteo. Khi bật lấy trực tiếp, trình duyệt gửi IP và tọa độ làm tròn cho Open-Meteo, không gửi mã phiên. Bỏ tích để dùng máy chủ và nguồn dự phòng cho bảng Hà Nội.
+
+## Ảnh thời tiết
+
+Bật Ảnh radar mưa để tải lớp [RainViewer](https://www.rainviewer.com/api/weather-maps-api.html) khi có vùng phủ. Trình duyệt gửi yêu cầu ô bản đồ đến dịch vụ này. Lớp ảnh khu vực giới hạn ở zoom gốc 7. Giờ hiển thị là lúc tạo khung ảnh. Khung quá 30 phút được bỏ qua khi tải. Bấm Mở ảnh vệ tinh Himawari để xem trên trang của JMA. Không suy ra đường khô từ ảnh trống. Chưa kết nối camera quan sát mặt đường.
 
 ## So sánh lượng mưa trong Hà Nội
 
@@ -50,4 +45,4 @@ Khi mở tab **Nguy cơ ngập**, bảng Hà Nội tự lấy dự báo cho 31 �
 - Chọn tên hoặc dấu tròn trên bản đồ để mở biểu đồ 24 giờ tại điểm đó. Có thể nhập tọa độ khác nếu cần xem một điểm ngoài danh sách.
 - Màu cam ứng với tổng 3 giờ bằng hoặc cao hơn ngưỡng trong ô bên dưới. Dấu gạch ngang biểu thị thiếu dữ liệu. Tổng số điểm vượt hoặc chạm ngưỡng tính trên cả danh sách có dữ liệu kể cả khi đang lọc.
 - Dữ liệu làm mới sau tối đa 15 phút khi mở tab hoặc lúc sang giờ mới. Bấm Cập nhật Hà Nội để lấy kết quả hiện có. Máy chủ dùng chung bộ nhớ đệm. Khi bật lấy trực tiếp, trình duyệt gửi danh sách tọa độ chuẩn tới Open-Meteo. Tùy chọn này cần kết nối máy chủ để lấy danh sách điểm.
-- Chế độ thử Triều Khúc tạm ẩn bảng Hà Nội. Khi thoát mô phỏng, bảng được cập nhật lại. Lịch sử và CSV vẫn dành cho các dự báo chi tiết đã chọn.
+- Chế độ mô phỏng tạm ẩn bảng Hà Nội. Khi thoát mô phỏng, bảng được cập nhật lại. Lịch sử và CSV vẫn dành cho các dự báo chi tiết đã chọn.

@@ -1451,9 +1451,9 @@ def create_web_app(
                 "script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://unpkg.com; "
                 "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://unpkg.com; "
                 "font-src 'self' https://fonts.gstatic.com data:; "
-                "img-src 'self' data: blob: https://*.google.com https://*.googleapis.com https://server.arcgisonline.com https://tile.openstreetmap.org https://unpkg.com; "
+                "img-src 'self' data: blob: https://*.google.com https://*.googleapis.com https://server.arcgisonline.com https://tile.openstreetmap.org https://tilecache.rainviewer.com https://unpkg.com; "
                 "media-src 'self' blob: data:; "
-                "connect-src 'self' blob: data: ws: wss: https://nominatim.openstreetmap.org https://api.open-meteo.com; "
+                "connect-src 'self' blob: data: ws: wss: https://nominatim.openstreetmap.org https://api.open-meteo.com https://api.rainviewer.com; "
                 "worker-src 'self' blob:; "
                 "frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
             ),
@@ -1554,8 +1554,14 @@ def create_web_app(
 
     from urllib.error import HTTPError
     from http.client import HTTPException as UpstreamError
-    from flood_weather import WeatherCache, HanoiCache, HANOI
+    from flood_weather import WeatherCache, HanoiCache, HANOI, MetBackup
     city_cache = HanoiCache()
+    met_cache = MetBackup()
+
+    @app.get("/api/flood/backup")
+    def met_backup(first: str = "", user: Dict[str, Any] = Depends(get_current_user)):
+        check_permission(user, "view_stream")
+        return met_cache.get(first)
     rain_cache = WeatherCache()
 
     @app.get("/api/flood/forecast")
@@ -1576,7 +1582,7 @@ def create_web_app(
         try:
             return read()
         except RuntimeError as exc:
-            raise HTTPException(503, "Đang chờ nguồn dự báo Hà Nội. Thử lại sau 30 giây.") from exc
+            raise HTTPException(503, "Đang chờ nguồn dự báo Hà Nội. Hãy thử lại sau.") from exc
         except OverflowError:
             raise HTTPException(429, "Đã đạt giới hạn truy vấn. Thử lại sau.")
         except HTTPError as exc:
