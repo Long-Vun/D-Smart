@@ -11,8 +11,8 @@
  *   1. VCC  ---> Nguon ha ap 3.3V doc lap >= 1.5A + tu 100uF~470uF gan chan VCC-GND
  *                (TUYET DOI KHONG CAP 5V! KHONG lay tu chan 3V3 yeu cua mach nap vi PA an toi 720mA!)
  *   2. GND  ---> GND chung giua Nguon 3.3V, E01 va ESP32
- *   3. CE   ---> GPIO 4
- *   4. CSN  ---> GPIO 5
+ *   3. CE   ---> GPIO 22
+ *   4. CSN  ---> GPIO 21
  *   5. SCK  ---> GPIO 18
  *   6. MISO ---> GPIO 19
  *   7. MOSI ---> GPIO 23
@@ -27,8 +27,8 @@
 #include <SPI.h>
 #include <RF24.h>
 
-#define PIN_CE   4
-#define PIN_CSN  5
+#define PIN_CE   22
+#define PIN_CSN  21
 
 static const uint8_t E01_SYNC_0 = 0xAA;
 static const uint8_t E01_SYNC_1 = 0x55;

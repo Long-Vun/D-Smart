@@ -165,7 +165,7 @@ if PARKING_LINK:
     if RF_E01_ENABLED:
         pins = getattr(_local, "RF_E01_PINS", ())
         if (not isinstance(pins,(tuple,list)) or len(pins)!=5 or
-                not all(type(i) is int and i in (3,4,41,42,46,47) for i in pins)
+                not all(type(i) is int and i in (3,4,41,42,43,46,47) for i in pins)
                 or len(set(pins))!=5):
             print("[PARK] E01 OFF: verify CE CSN SCK MOSI MISO in k230_local.py")
             RF_E01_ENABLED = False
