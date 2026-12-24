@@ -2287,6 +2287,77 @@
     // =========================================================================
     // 4C. ESP32 + E01-2G4M27SX USB RECEIVER (WEB SERIAL API + SERVER COM FALLBACK)
     // =========================================================================
+    const parkingLinks = { ipAt: -Infinity, rfAt: -Infinity, lastKey: '', lastServerStamp: 0, details:'' };
+    // Read-only display. Do not route any of these values to apState or mission controls.
+    const parkingFc = { rf:null, ip:null, lastServer:0 };
+    function readParkingFc(data,link,age=0) {
+      if(!data || data.type!=='fc' || typeof data.heartbeat!=='boolean' ||
+         !Number.isFinite(age)||age<0||age>=5 || (link==='rf' && data.crc_ok!==true))return;
+      parkingFc[link]={data,at:performance.now()-age*1000};
+      showParkingFc();
+    }
+    function showParkingFc(){
+      const now=performance.now();
+      const rf=_esp32Rf.connected && parkingFc.rf && now-parkingFc.rf.at<5000;
+      const ip=parkingFc.ip && now-parkingFc.ip.at<5000;
+      const packet=rf?parkingFc.rf:ip?parkingFc.ip:null;
+      const d=packet?.data, ok=d?.heartbeat===true;
+      const gps=ok && Number.isInteger(d.lat_e7) && Number.isInteger(d.lon_e7) &&
+        Math.abs(d.lat_e7)<=900000000 && Math.abs(d.lon_e7)<=1800000000 && !!(d.lat_e7||d.lon_e7);
+      const modes={0:'STABILIZE',2:'ALT_HOLD',3:'AUTO',4:'GUIDED',5:'LOITER',6:'RTL',9:'LAND',16:'POSHOLD',17:'BRAKE'};
+      const fields={
+        Link:packet?(rf?'E01':'Wi-Fi / 4G')+' · '+(ok?'Có HEARTBEAT':'Thiếu HEARTBEAT')+' · '+Math.floor((now-packet.at)/1000)+' giây trước':'Chưa có gói mới',
+        Mode:ok && typeof d.armed==='boolean'?(d.armed?'ARMED':'DISARMED')+' · '+(modes[d.mode] || (Number.isInteger(d.mode)?'Mode '+d.mode:'—')):'—',
+        Gps:gps?(d.lat_e7/1e7).toFixed(6)+', '+(d.lon_e7/1e7).toFixed(6):ok?'Chưa có vị trí 3D':'—',
+        Rel:gps&&Number.isInteger(d.rel_dm)&&Math.abs(d.rel_dm)<=32767?(d.rel_dm/10).toFixed(1)+' m':gps?'Chờ HOME / REL':'—',
+        Batt:ok&&Number.isInteger(d.batt_dv)&&d.batt_dv>=10&&d.batt_dv<255?(d.batt_dv/10).toFixed(1)+' V':'—',
+        Lot:_esp32Rf.connected && now-parkingLinks.rfAt<5000?parkingLinks.details:'Chưa có gói bãi xe mới'
+      };
+      for(const [id,val] of Object.entries(fields)){
+        const n=document.getElementById('parkingFc'+id);
+        if(n && n.textContent!==val)n.textContent=val;
+      }
+      const btn=document.getElementById('parkingFcUsb');
+      if(btn)btn.textContent=_esp32Rf.connected?'Ngắt ESP32 E01':'Mở ESP32 E01 (USB)';
+    }
+    let parkingReading=false;
+    setInterval(async()=>{
+      showParkingFc();
+      if(parkingReading || document.hidden || appState.activeTab!=='ardupilot' || !appState.user?.authenticated)return;
+      if(_esp32Rf.connected && parkingFc.rf && performance.now()-parkingFc.rf.at<5000)return;
+      parkingReading=true;
+      const ctl=new AbortController(),timer=setTimeout(()=>ctl.abort(),3000);
+      const started=performance.now();
+      try{
+        const r=await _k230AuthedFetch('/api/k230/telemetry/latest',{signal:ctl.signal,cache:'no-store'});
+        if(r.ok){
+          const body=await r.json();
+          if(body.status==='ok')readParkingFc(body.telemetry_packet?.fc_monitor,'ip',body.age_sec+(performance.now()-started)/1000);
+        }
+      }catch{}finally{clearTimeout(timer);parkingReading=false;}
+    },1000);
+    function resetParkingRadio(){
+      parkingFc.rf=null; parkingFc.lastServer=0;
+      parkingLinks.rfAt = -Infinity;
+      parkingLinks.lastKey = '';
+      parkingLinks.lastServerStamp = 0;
+      _esp32Rf.rxCount = 0;
+      _esp32Rf.seenKeys.clear();
+    }
+    function displayParkingLinks(){
+      const line=document.getElementById('parkingLinks');
+      if(!line)return;
+      const now=performance.now(), fresh=now-parkingLinks.ipAt<5000;
+      const age=Math.floor((now-parkingLinks.rfAt)/1000);
+      const rf=_esp32Rf.connected && age<5;
+      const msg=!_esp32Rf.connected?'Chưa mở USB':!Number.isFinite(age)?'Đang chờ gói E01':
+        !rf?'E01 mất cập nhật '+age+' giây':'E01 · '+parkingLinks.details;
+      line.textContent=(fresh?'Có số liệu qua mạng':'Chưa có số liệu mạng mới')+'  |  '+msg;
+      line.style.color=rf||fresh?'#036b64':'#934318';
+      if(_esp32Rf.connected && Number.isFinite(age) && !rf)
+        _updateEsp32RfUiBadge('E01 · Dữ liệu cũ',true);
+    }
+    setInterval(displayParkingLinks,1000);
     const _esp32Rf = {
       connected: false,
       mode: 'off', // 'off' | 'webserial' | 'server_com'
@@ -2314,11 +2385,12 @@
 
     async function handleEsp32RfJsonObject(obj) {
       if (!obj || typeof obj !== 'object') return;
+      if(obj.type==='fc'){readParkingFc(obj,'rf');return;}
       if (obj.type === 'status') {
         if (obj.radio_ready === false) {
           showToast(`⚠️ ESP32 E01: ${obj.msg || 'Kiểm tra dây SPI & nguồn 3.3V >= 1.5A'}`, 'warning');
         } else if (obj.msg) {
-          _updateEsp32RfUiBadge(`RF CH108 • RX:${_esp32Rf.rxCount}`, true);
+          _updateEsp32RfUiBadge(`RF ${Number.isInteger(obj.channel)?'CH'+obj.channel:'E01'} • RX:${_esp32Rf.rxCount}`, true);
         }
         return;
       }
@@ -2335,6 +2407,12 @@
       if (isLap && seqNo > 0 && _esp32Rf.seenKeys.has(dedupKey)) return;
       if (isLap && seqNo > 0) _esp32Rf.seenKeys.add(dedupKey);
 
+      if(!isLap && Number.isInteger(obj.seq)){
+        const k=dedupKey+':'+obj.frames_scanned;
+        if(parkingLinks.lastKey===k && performance.now()-parkingLinks.rfAt<5000)return;
+        parkingLinks.lastKey=k;
+      }
+      parkingLinks.rfAt=performance.now();
       _esp32Rf.rxCount += 1;
       const occ = Math.max(0, Number(obj.occupied_slots || 0));
       const totS = Math.max(occ + Math.max(0, Number(obj.free_slots || 0)), Number(obj.total_slots || 0));
@@ -2346,10 +2424,12 @@
       if (_esp32Rf.rxCount === 1) {
         showToast(`📡 Đã nhận gói RF E01 Binary+CRC16 đầu tiên (${totV} xe • ${freeS}/${totS} trống)!`, 'success');
       }
+      parkingLinks.details=(obj.scan_only===true?'Chỉ RF · ':'')+'Gói #'+seqNo+' · '+totV+' xe · '+freeS+'/'+totS+' trống';
+      displayParkingLinks();
       const canUpdateTopKpis = (
         appState.activeSourceType === 'standby' ||
-        appState.activeSourceType === 'k230_edge_telemetry' ||
-        (appState.activeSourceType === 'k230_stream_and_telemetry' && !(appState.k230Control && appState.k230Control.streamEnabled))
+        (['k230_edge_telemetry','k230_stream_and_telemetry'].includes(appState.activeSourceType) &&
+          performance.now()-parkingLinks.ipAt>=5000)
       );
       if (canUpdateTopKpis) {
         _setTextIfChanged('kpiVisibleSlotsCount', String(totS));
@@ -2426,6 +2506,7 @@
     }
 
     async function disconnectEsp32Usb() {
+      resetParkingRadio();
       _esp32Rf.connected = false;
       _esp32Rf.mode = 'off';
       if (_esp32Rf.pollTimer) {
@@ -2465,7 +2546,8 @@
           _esp32Rf.portObj = port;
           _esp32Rf.connected = true;
           _esp32Rf.mode = 'webserial';
-          _updateEsp32RfUiBadge('RF USB LIVE', true);
+          resetParkingRadio();
+          _updateEsp32RfUiBadge('USB · Chờ gói E01', true);
           showToast('📡 Đã kết nối ESP32 E01-2G4M27SX qua Web Serial (115200 bps)!', 'success');
 
           const decoder = new TextDecoderStream();
@@ -2519,6 +2601,7 @@
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
         _esp32Rf.connected = true;
+        resetParkingRadio();
         _esp32Rf.mode = 'server_com';
         _updateEsp32RfUiBadge(`RF COM:${entered.trim()}`, true);
         showToast(`📡 Server đã mở cổng ${entered.trim()} đọc ESP32 E01-2G4M27SX!`, 'success');
@@ -2530,7 +2613,13 @@
             });
             if (!stR.ok) return;
             const stData = await stR.json();
-            if (stData.rf && stData.rf.last_packet) {
+            if(stData.rf?.fc_ts>parkingFc.lastServer && stData.rf.fc_age_sec<5){
+              parkingFc.lastServer=stData.rf.fc_ts;
+              readParkingFc(stData.rf.fc_monitor,'rf',stData.rf.fc_age_sec);
+            }
+            if (stData.rf && stData.rf.last_packet && stData.rf.last_rx_ts>parkingLinks.lastServerStamp &&
+                stData.rf.rx_age_sec != null && stData.rf.rx_age_sec<5) {
+              parkingLinks.lastServerStamp=stData.rf.last_rx_ts;
               await handleEsp32RfJsonObject(stData.rf.last_packet);
             }
             if (stData.latest_patrol_report) {
@@ -7839,7 +7928,7 @@
         const rtspNote = _k230Ctl.rtspUrl ? ` (${_k230Ctl.rtspUrl})` : '';
         const mode = _k230Ctl.stream && _k230Ctl.telemetry ? `⚡+🧠 Cả 2 kênh đang chạy${rtspNote}`
           : (_k230Ctl.stream ? `⚡ Chỉ Stream RTSP/Video${rtspNote}`
-            : (_k230Ctl.telemetry ? '🧠 Chỉ Dữ liệu số (không gửi video, ~1 KB/gói)' : '⏸ Đã tắt cả 2 kênh (K230 nghỉ)'));
+            : (_k230Ctl.telemetry ? '🧠 Chỉ Dữ liệu số (không gửi video, ~1 KB/gói)' : 'Tắt video và số liệu IP · Kiểm tra E01 tại trạm thu'));
         st.textContent = mode;
       }
     }
@@ -7890,7 +7979,7 @@
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
         const data = await resp.json();
         syncK230ControlFromServer(data.control);
-        showToast('Đã cập nhật K230: ' + document.getElementById('k230ControlStatus').textContent, 'success');
+        showToast(partial.parking_choice ? (partial.stream_enabled?'Đã yêu cầu mở lại video và số liệu IP.':'Đã gửi yêu cầu. Chờ nhãn Chỉ RF trên gói E01 mới.') : 'Đã cập nhật cài đặt K230', 'success');
       } catch (e) {
         showToast('Không đổi được trạng thái K230 (cần Admin + kết nối server): ' + e.message, 'error');
         renderK230ControlUI();
@@ -8198,6 +8287,7 @@
               const rxCnt = Number(data.received_count || 0);
               const tpFid = Number(data.telemetry_packet.frame_id || 0);
               if (rxCnt !== _lastK230RxCount || tpFid !== _lastK230TpFrameId || Boolean(data.event_snapshot_jpeg_base64)) {
+                parkingLinks.ipAt=performance.now()-1000*Number(data.age_sec||0);
                 _lastK230RxCount = rxCnt;
                 _lastK230TpFrameId = tpFid;
                 applyK230EdgeTelemetryPacketToState(data.telemetry_packet, data.event_snapshot_jpeg_base64 || '');
@@ -8307,6 +8397,7 @@
               const rxCnt = Number(data.received_count || 0);
               const tpFid = Number(data.telemetry_packet.frame_id || 0);
               if (rxCnt !== _lastK230RxCount || tpFid !== _lastK230TpFrameId || Boolean(data.event_snapshot_jpeg_base64)) {
+                parkingLinks.ipAt=performance.now()-1000*Number(data.age_sec||0);
                 _lastK230RxCount = rxCnt;
                 _lastK230TpFrameId = tpFid;
                 applyK230EdgeTelemetryPacketToState(data.telemetry_packet, data.event_snapshot_jpeg_base64 || '');
@@ -10118,6 +10209,15 @@
       const tgT = document.getElementById('k230ToggleTelemetry');
       const qbS = document.getElementById('btnQuickToggleK230Stream');
       const qbT = document.getElementById('btnQuickToggleK230Tel');
+      document.getElementById('parkingFcUsb').onclick=toggleEsp32UsbConnection;
+      document.getElementById('btnScanE01').onclick=()=>{
+        if(!_esp32Rf.connected || performance.now()-parkingLinks.rfAt>=5000){
+          showToast('Kết nối ESP32 E01 và kiểm tra gói mới trước khi tắt video.','warning');return;
+        }
+        k230PostControl({stream_enabled:false,telemetry_enabled:false,parking_choice:true});
+      };
+      document.getElementById('btnParkingResume').onclick=()=>k230PostControl({
+        stream_enabled:true,telemetry_enabled:true,parking_choice:true});
       if (tgS) tgS.addEventListener('change', (e) => k230PostControl({ stream_enabled: Boolean(e.target.checked) }));
       if (tgT) tgT.addEventListener('change', (e) => k230PostControl({ telemetry_enabled: Boolean(e.target.checked) }));
       if (qbS) qbS.addEventListener('click', () => {

@@ -111,7 +111,7 @@ NMS_IOU_THRESH = 0.45
 # ==============================================================================
 RF_E01_ENABLED = False               # Doi thanh True khi gan module E01-2G4M27SX len K230 Mini
 RF_E01_TRANSPORT = "e01_spi"         # "e01_spi" (SPI truc tiep nRF24) | "uart" (xuat 18B Binary+CRC16 ra UART)
-RF_E01_CHANNEL = 108                 # 2508 MHz (tranh bang Wi-Fi 2.4GHz, khop ESP32 RX)
+RF_E01_CHANNEL = 76  # Must match the ground station
 RF_E01_PIPE_ADDR = b"DSP01"          # 5-byte dia chi khop voi code ESP32 Ground RX
 RF_E01_PA_LEVEL = 1                  # 0=MIN, 1=LOW (test ban <3m), 2=HIGH, 3=MAX (27dBm/500mW bay ngoai troi)
 RF_E01_LIVE_INTERVAL_SEC = 1.0       # Chu ky phat goi 18-byte LIVE khi dang bay
@@ -150,6 +150,31 @@ if _local is not None:
     OPERATING_MODE = getattr(_local, "OPERATING_MODE", OPERATING_MODE)
     MAVLINK_UART_BAUD = getattr(_local, "MAVLINK_UART_BAUD", MAVLINK_UART_BAUD)
     BOARD_ID = getattr(_local, "BOARD_ID", BOARD_ID)
+    WIFI_PROFILES = getattr(_local, "WIFI_PROFILES", [])
+    RF_E01_ENABLED = OPERATING_MODE in ("parking_dual","parking_rf") and getattr(_local, "RF_E01_ENABLED", False) is True
+
+PARKING_LINK = OPERATING_MODE in ("parking_dual","parking_rf")
+if PARKING_LINK:
+    # Parking traffic never configures any UART or starts a flight bridge.
+    MAVLINK_BRIDGE_ENABLED = False
+    STREAM_WIDTH = STREAM_HEIGHT = 224
+    CAR_CONF_THRESH = 0.36
+    SLOT_CONF_THRESH = 0.42
+    RF_E01_USE_SOFT_SPI = True
+    RF_E01_PA_LEVEL = 0
+    if RF_E01_ENABLED:
+        pins = getattr(_local, "RF_E01_PINS", ())
+        if (not isinstance(pins,(tuple,list)) or len(pins)!=5 or
+                not all(type(i) is int and i in (3,4,41,42,46,47) for i in pins)
+                or len(set(pins))!=5):
+            print("[PARK] E01 OFF: verify CE CSN SCK MOSI MISO in k230_local.py")
+            RF_E01_ENABLED = False
+        else:
+            RF_E01_PIN_CE, RF_E01_PIN_CSN, RF_E01_PIN_SCK, RF_E01_PIN_MOSI, RF_E01_PIN_MISO = pins
+    if not RF_E01_ENABLED:
+        print("[PARK] E01 disabled: no RF data")
+    if OPERATING_MODE == "parking_rf" and not RF_E01_ENABLED:
+        raise ValueError("parking_rf needs verified RF_E01_PINS and RF_E01_ENABLED=True")
 
 
 # ==============================================================================
@@ -177,7 +202,7 @@ def apply_control_from_response(resp):
         if not ctrl:
             return False
         ver = int(ctrl.get("version", 0))
-        if ver > 1 and ver != CONTROL_STATE["version"]:
+        if (ver > 1 and ver != CONTROL_STATE["version"]) or (PARKING_LINK and ver==1 and CONTROL_STATE["version"]==0):
             CONTROL_STATE["stream"] = bool(ctrl.get("stream_enabled", True))
             CONTROL_STATE["telemetry"] = bool(ctrl.get("telemetry_enabled", True))
             CONTROL_STATE["version"] = ver
@@ -1822,8 +1847,8 @@ class K230E01Transmitter:
             seq=self.seq,
         )
 
-    def send_live(self, summary, duration_sec=0.0):
-        pkt = self._pack_from_summary(1, summary, duration_sec=duration_sec)
+    def send_live(self, summary, duration_sec=0.0, scan_only=False):
+        pkt = self._pack_from_summary(3 if scan_only else 1, summary, duration_sec=duration_sec)
         return self.send_packet_bytes(pkt)
 
     def send_lap_complete(self, summary, duration_sec=0.0, repeats=RF_E01_LAP_REPEAT):
@@ -3533,6 +3558,247 @@ def connect_k230_network(wait_forever=False, max_attempts=0):
     return None
 
 
+class ParkingFcRx:
+    """Passive MAVLink reader. No UART TX mapping, outbound frames or command handling."""
+    # message: (CRC extra, minimum untruncated size)
+    spec = {0:(50,9), 1:(124,31), 24:(24,30), 33:(104,28), 242:(104,52)}
+    def __init__(self, sysid=1):
+        self.sysid=sysid
+        self.buf=b""
+        self.uart=None
+        self.samples={}
+
+    def start(self,baud):
+        try:
+            from machine import FPIOA, UART
+            fp=FPIOA()
+            fp.set_function(12,FPIOA.UART2_RXD)
+            self.uart=UART(UART.UART2,baud)
+            print("[FC RX] UART2 IO12 baud=%d SYS=%d" % (baud,self.sysid))
+        except Exception as error:
+            print("[FC RX] UART unavailable",error)
+
+    def poll(self,now):
+        if self.uart is None:
+            return
+        try:
+            for _ in range(6):
+                n=self.uart.any() if hasattr(self.uart,"any") else 512
+                if not n:
+                    break
+                chunk=self.uart.read(min(n,512))
+                if not chunk:
+                    break
+                self.feed(bytes(chunk),now)
+        except Exception as error:
+            self.samples.clear()
+            self.buf=b""
+            print("[FC RX] read error",error)
+            self.close()
+
+    def close(self):
+        if self.uart:
+            try:
+                self.uart.deinit()
+            except Exception:
+                pass
+        self.uart=None
+
+    def feed(self,chunk,now):
+        try:
+            import ustruct as st
+        except ImportError:
+            import struct as st
+        buf=self.buf+chunk
+        i=0
+        while i<len(buf):
+            if buf[i] not in (253,254):
+                i+=1
+                continue
+            v2=buf[i]==253
+            h=10 if v2 else 6
+            if len(buf)-i<h:
+                break
+            n=buf[i+1]
+            if v2 and buf[i+2]&254:
+                i+=1
+                continue
+            mid=(buf[i+7]+256*buf[i+8]+65536*buf[i+9]) if v2 else buf[i+5]
+            base=i+(5 if v2 else 3)
+            if mid not in self.spec or buf[base]!=self.sysid or buf[base+1]!=1:
+                i+=1
+                continue
+            extra,size=self.spec[mid]
+            end=i+h+n
+            after=end+2+(13 if v2 and buf[i+2]&1 else 0)
+            if not n or (not v2 and n!=size):
+                i+=1
+                continue
+            if after>len(buf):
+                break
+            crc=65535
+            for byte in buf[i+1:end]+bytes([extra]):
+                t=(crc^byte)&255
+                t=(t^(t<<4))&255
+                crc=(crc>>8)^(t<<8)^(t<<3)^(t>>4)
+            if crc!=buf[end]+256*buf[end+1]:
+                i+=1
+                continue
+            data=buf[i+h:end]+b"\x00"*max(0,size-n)
+            i=after
+            if mid==0:
+                if data[5]!=3 or data[8]!=3:
+                    continue
+                value=(bool(data[6]&128),st.unpack("<I",data[:4])[0])
+            elif mid==1:
+                value=st.unpack("<H",data[14:16])[0]
+            elif mid==24:
+                value=(data[28],)+st.unpack("<ii",data[8:16])
+            elif mid==33:
+                lat,lon,msl,rel=st.unpack("<iiii",data[4:20])
+                value=(lat,lon,rel)
+            else:
+                value=st.unpack("<ii",data[:8])
+            self.samples[mid]=(now,value)
+        self.buf=buf[i:]
+
+    def get(self,mid,now,ttl):
+        entry=self.samples.get(mid)
+        return entry[1] if entry and 0<=now-entry[0]<ttl else None
+
+    def snapshot(self,now):
+        hb=self.get(0,now,4)
+        if not hb:
+            self.samples.pop(242,None)
+        gps=self.get(24,now,3) if hb else None
+        pos=self.get(33,now,3) if hb else None
+        home=self.get(242,now,120) if hb else None
+        mv=self.get(1,now,5) if hb else None
+        def valid(point):
+            return point and (point[0] or point[1]) and abs(point[0])<=900000000 and abs(point[1])<=1800000000
+        fix=gps and 3<=gps[0]<=8
+        xy=pos if valid(pos) else (gps[1:] if gps else None)
+        coords=bool(fix and valid(xy))
+        rel=round(pos[2]/100) if coords and valid(pos) and valid(home) else None
+        return dict(type="fc",heartbeat=bool(hb),armed=hb[0] if hb else None,
+                    mode=hb[1] if hb and hb[1]<255 else None,
+                    lat_e7=xy[0] if coords else None,lon_e7=xy[1] if coords else None,
+                    rel_dm=int(rel) if rel is not None and -32767<=rel<=32767 else None,
+                    batt_dv=int((mv+50)//100) if mv and 1000<=mv<25450 else None)
+
+    @staticmethod
+    def pack(d):
+        try:
+            import ustruct as st
+        except ImportError:
+            import struct as st
+        flags=int(d["heartbeat"]) | (2 if d["armed"] else 0) | (4 if d["lat_e7"] is not None else 0)
+        body=st.pack("<BBBBiihBB",170,85,4,flags,d["lat_e7"] or 0,d["lon_e7"] or 0,
+                     -32768 if d["rel_dm"] is None else d["rel_dm"],d["batt_dv"] or 255,
+                     255 if d["mode"] is None else d["mode"])
+        return body+st.pack("<H",e01_crc16_ccitt(body))
+
+
+class ParkingUplink:
+    """Camera thread owns RF. The network thread takes only the latest snapshots."""
+    def __init__(self, url, key):
+        self.url, self.key = url, key
+        self.live = True
+        self.online = False
+        self.jpeg = self.stats = None
+        self.fc = None
+        self.next_rf = 0
+        self.next_log = 0
+        self.failed = 0
+
+    def publish(self, packet, now, radio):
+        if self.fc:
+            packet["fc_monitor"]=self.fc.snapshot(now)
+        if radio and radio.ready and now >= self.next_rf:
+            self.next_rf = now + RF_E01_LIVE_INTERVAL_SEC
+            scanning = OPERATING_MODE=="parking_rf" or not (CONTROL_STATE["stream"] or CONTROL_STATE["telemetry"])
+            ok = radio.send_live(packet["patrol_lap"], duration_sec=now, scan_only=scanning)
+            if self.fc:
+                fc_ok=radio.send_packet_bytes(self.fc.pack(packet["fc_monitor"]))
+                if now>=self.next_log:
+                    print("[FC RX] heartbeat=%s E01 ACK=%s" % (packet["fc_monitor"]["heartbeat"],fc_ok))
+            if not ok:
+                self.failed += 1
+            if now >= self.next_log:
+                self.next_log = now + 5
+                print("[PARK] E01 ACK=%s failed=%d IP=%s" % (ok,self.failed,self.online))
+        if self.online and CONTROL_STATE["telemetry"]:
+            self.stats = packet
+
+    def offline(self):
+        self.online = False
+        self.stats = self.jpeg = None
+
+    def work(self):
+        raw = _KeepAliveRawStreamClient(self.url, self.key)
+        last_control = last_link = time.ticks_ms()
+        try:
+            while self.live:
+                try:
+                    if not self.online:
+                        if not connect_k230_network(wait_forever=False,max_attempts=1):
+                            time.sleep_ms(2000)
+                            continue
+                        if not self.live:
+                            break
+                        # Read the server selection BEFORE queueing any video on (re)connect.
+                        initial=fetch_control_from_web_server(self.url)
+                        if not initial or not initial.get("control"):
+                            raise OSError("cannot read parking mode")
+                        apply_control_from_response(initial)
+                        self.online = True
+                        last_link = time.ticks_ms()
+                        print("[PARK] IP online")
+                    now = time.ticks_ms()
+                    if time.ticks_diff(now,last_link) >= 1500:
+                        last_link = now
+                        if not _k230_wifi_still_up():
+                            raise OSError("network disconnected")
+                    packet = self.stats
+                    if packet is not None and CONTROL_STATE["telemetry"]:
+                        post_json_to_web_server(self.url,"/api/k230/telemetry",packet,self.key)
+                        if self.stats is packet:
+                            self.stats = None
+                        last_control = time.ticks_ms()
+                    frame = self.jpeg
+                    if frame is not None and CONTROL_STATE["stream"] and self.live:
+                        raw.push_jpeg(frame)
+                        if self.jpeg is frame:
+                            self.jpeg = None
+                    if time.ticks_diff(time.ticks_ms(),last_control) >= 2500:
+                        last_control = time.ticks_ms()
+                        fetch_control_from_web_server(self.url)
+                    if not CONTROL_STATE["stream"]:
+                        self.jpeg = None
+                        raw.close()
+                    if not CONTROL_STATE["telemetry"]:
+                        self.stats = None
+                    time.sleep_ms(20)
+                except Exception as err:
+                    self.offline()
+                    raw.close()
+                    print("[PARK] IP retry, E01 independent",type(err).__name__)
+                    time.sleep_ms(2000)
+        finally:
+            self.offline()
+            raw.close()
+
+    def start(self):
+        if OPERATING_MODE == "parking_rf" or not self.url or not self.key:
+            print("[PARK] RF only")
+            return
+        try:
+            import _thread
+            _thread.start_new_thread(self.work, ())
+        except Exception as err:
+            print("[PARK] No network thread, RF only:",err)
+
+
 def run_mavlink_only():
     """Use UART and Wi-Fi without starting the camera, KPU, or background threads."""
     if not WEB_SERVER_URL or not DEVICE_KEY:
@@ -3579,7 +3845,7 @@ def run_k230_mini_onboard():
         else:
             time.sleep(STANDALONE_BOOT_DELAY_MS / 1000.0)
 
-    board_ip = connect_k230_network(
+    board_ip = None if PARKING_LINK else connect_k230_network(
         wait_forever=(STANDALONE_RETRY_WIFI and not RF_E01_ENABLED),
         max_attempts=(3 if RF_E01_ENABLED else 0),
     )
@@ -3835,7 +4101,7 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
         shared_k230_http = {"jpg": b"", "json": b"{}"}
         mjpeg_srv = None
         mjpeg_clients = []
-        if (not rtsp_active) and OPERATING_MODE != "hybrid_event" and OPERATING_MODE != "telemetry_only":
+        if not PARKING_LINK and (not rtsp_active) and OPERATING_MODE != "hybrid_event" and OPERATING_MODE != "telemetry_only":
             try:
                 mjpeg_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 mjpeg_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -3850,7 +4116,7 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
         is_cloud_target = _is_cloud_url(WEB_SERVER_URL)
         udp_disc = _K230UdpServerDiscoverer(AUTO_DISCOVER_UDP_PORT)
         active_srv_url = WEB_SERVER_URL
-        if not is_cloud_target and not DEVICE_KEY:
+        if not PARKING_LINK and not is_cloud_target and not DEVICE_KEY:
             auto_found = udp_disc.wait_once(1600)
             if auto_found and auto_found != active_srv_url:
                 print("[K230-AUTO] Tu dong tim thay Web Server trong LAN:", auto_found)
@@ -3861,8 +4127,15 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
             rtsp_streamer.cloud_pusher = _K230CloudH264WsPusher(active_srv_url, DEVICE_KEY)
             _k230_boot_log("[K230-CLOUD] Bat che do day H.264 ra Server Cloud (WS) -> %s" % active_srv_url)
 
-        raw_stream_cli = _KeepAliveRawStreamClient(active_srv_url, DEVICE_KEY)
+        raw_stream_cli = None if PARKING_LINK else _KeepAliveRawStreamClient(active_srv_url, DEVICE_KEY)
         rf_tx = K230E01Transmitter() if RF_E01_ENABLED else None
+        parking = ParkingUplink(WEB_SERVER_URL,DEVICE_KEY) if PARKING_LINK else None
+        if parking and not (car_runner.ready and slot_runner.ready):
+            raise RuntimeError("Missing parking KPU models; refusing to transmit zero counts")
+        if parking and not (rf_tx and rf_tx.ready):
+            print("[PARK] E01 unavailable, verify SPI pins and power")
+            if OPERATING_MODE=="parking_rf":
+                raise RuntimeError("RF only: no E01 detected")
         has_wifi = bool(board_ip)
         mav_bridge = _K230MavlinkWsBridge(WEB_SERVER_URL, DEVICE_KEY, BOARD_ID) if (MAVLINK_BRIDGE_ENABLED and has_wifi and WEB_SERVER_URL and DEVICE_KEY) else None
         started_mav_thr = False
@@ -3911,7 +4184,9 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
         video_fps_t0 = 0.0
         CONTROL_STATE["stream"], CONTROL_STATE["telemetry"] = mode_to_flags(OPERATING_MODE)
 
-        if rtsp_active:
+        if parking:
+            print("[PARK] Mode=%s | AI local | SPI ready=%s" % (OPERATING_MODE,bool(rf_tx and rf_tx.ready)))
+        elif rtsp_active:
             if not (want_cloud_push and is_cloud_target):
                 if _announce_k230_rtsp_to_server(rtsp_streamer, board_ip, active_srv_url):
                     last_rtsp_reg_sec = 0.0
@@ -3921,6 +4196,12 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
         else:
             print("[CanMV K230 Mini] Edge AI (%s) dang stream video + day du lieu so ve %s" % (OPERATING_MODE, active_srv_url))
 
+        if parking:
+            CONTROL_STATE.update(stream=False,telemetry=False,version=0)
+            if getattr(_local,"FC_RX_ENABLED",False):
+                parking.fc=ParkingFcRx(int(getattr(_local,"FC_SYSID",1)))
+                parking.fc.start(int(getattr(_local,"FC_BAUD",57600)))
+            parking.start()
         try:
             while True:
                 if mav_bridge and mav_bridge.uart_ok and not started_mav_thr:
@@ -3929,8 +4210,10 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
                 now_ms = float(time.ticks_diff(time.ticks_ms(), t_boot)) if hasattr(time, "ticks_ms") else float(frame_idx * (1000.0 / CAR_TARGET_FPS))
                 now_sec = now_ms / 1000.0
 
+                if parking and parking.fc:
+                    parking.fc.poll(now_sec)
                 # Liên tục bắt UDP beacon chỉ khi đang dùng server LAN (tránh server LAN ghi đè URL Cloud!)
-                new_srv = None if is_cloud_target or DEVICE_KEY else udp_disc.poll()
+                new_srv = None if parking or is_cloud_target or DEVICE_KEY else udp_disc.poll()
                 if new_srv and new_srv != active_srv_url:
                     print("[K230-AUTO] Chuyen Web Server tu dong sang:", new_srv)
                     active_srv_url = new_srv
@@ -3969,7 +4252,7 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
                     print("[K230-NET] Mat ket noi Wi-Fi! Tu dong khoi dong lai mang...")
                     return
 
-                if (not has_wifi) and RF_E01_ENABLED and K230_HARDWARE and (now_sec - last_wifi_retry_sec >= 20.0):
+                if not parking and (not has_wifi) and RF_E01_ENABLED and K230_HARDWARE and (now_sec - last_wifi_retry_sec >= 20.0):
                     last_wifi_retry_sec = now_sec
                     try:
                         new_ip = connect_k230_network(wait_forever=False, max_attempts=1)
@@ -3979,6 +4262,9 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
                     except Exception:
                         pass
 
+                if parking:
+                    stream_on = parking.online and stream_on
+                    tele_on = True  # local inference continues independently of web controls
                 if not stream_on and not tele_on:
                     raw_stream_cli.close()
                     if hasattr(time, "sleep_ms"):
@@ -3989,7 +4275,17 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
 
                 # Khi RTSP phần cứng đang chạy, VENC tự động đẩy H.264 trên _thread riêng -> vòng lặp Python không cần chụp RGB565!
                 img_rgb565 = None
-                if not rtsp_active:
+                if parking:
+                    if stream_on and now_sec-last_push_frame_sec >= 1.0/min(STREAM_MAX_FPS,10):
+                        last_push_frame_sec=now_sec
+                        try:
+                            frame=sensor.snapshot(chn=CAM_CHN_ID_0)
+                            jpeg=frame.to_jpeg(quality=JPEG_QUALITY)
+                            parking.jpeg=bytes(jpeg.bytearray())
+                            video_fps_cnt+=1
+                        except Exception as exc:
+                            print("[PARK] JPEG skipped",exc)
+                elif not rtsp_active:
                     img_rgb565 = sensor.snapshot(chn=CAM_CHN_ID_0) if (stream_on or OPERATING_MODE == "hybrid_event") else None
 
                 if (not rtsp_active) and stream_on and img_rgb565 is not None:
@@ -4049,11 +4345,11 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
                         except Exception as exc_pf:
                             print("[K230-ERR] push_raw:", exc_pf)
                             net_backoff_until = now_sec + 1.5
-                elif not rtsp_active:
+                elif not parking and not rtsp_active:
                     raw_stream_cli.close()
 
                 # Chạy AI trên CAM_CHN_ID_2 (640x360 RGBP888)
-                run_ai_now = tele_on and ((not stream_on) or (now_sec - last_car_ai_sec) >= CAR_AI_INTERVAL_SEC)
+                run_ai_now = tele_on and ((not parking and not stream_on) or (now_sec - last_car_ai_sec) >= CAR_AI_INTERVAL_SEC)
                 if run_ai_now:
                     last_car_ai_sec = now_sec
                     rgb888p_np = sensor.snapshot(chn=CAM_CHN_ID_2).to_numpy_ref()
@@ -4097,14 +4393,15 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
                         frame_id=frame_idx,
                         timestamp_ms=now_ms,
                         kpu_exec_ms=last_kpu_ms,
-                        mode=OPERATING_MODE,
+                        mode="stream_and_telemetry" if parking else OPERATING_MODE,
                     )
                     pkt["scene_guard"] = scene_guard
                     if rtsp_active:
                         pkt["rtsp_url"] = rtsp_streamer.rtsp_url
                         pkt["board_ip"] = board_ip or ""
                         pkt["stream_transport"] = "rtsp_h264"
-                    shared_k230_http["json"] = json.dumps(pkt).encode("utf-8")
+                    if not parking:
+                        shared_k230_http["json"] = json.dumps(pkt).encode("utf-8")
 
                     if OPERATING_MODE == "hybrid_event" and (not stream_on) and img_rgb565 is not None and (pkt["state_changed"] or (now_sec - last_snap_sec >= SNAPSHOT_HEARTBEAT_SEC)):
                         jpg = img_rgb565.to_jpeg(quality=JPEG_QUALITY)
@@ -4112,7 +4409,9 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
                         pkt["snapshot_attached"] = True
                         last_snap_sec = now_sec
 
-                    if rf_tx is not None and rf_tx.ready and (pkt["state_changed"] or (now_sec - last_rf_live_sec) >= RF_E01_LIVE_INTERVAL_SEC):
+                    if parking:
+                        parking.publish(pkt,now_sec,rf_tx)
+                    elif rf_tx is not None and rf_tx.ready and (pkt["state_changed"] or (now_sec - last_rf_live_sec) >= RF_E01_LIVE_INTERVAL_SEC):
                         last_rf_live_sec = now_sec
                         rf_tx.send_live(pkt.get("patrol_lap") or {}, duration_sec=now_sec)
 
@@ -4127,6 +4426,8 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
                             print("[K230-ERR] telemetry:", exc_tl)
                             net_backoff_until = now_sec + 1.5
                             consec_net_err += 1
+                elif parking:
+                    time.sleep_ms(10)
                 elif rtsp_active:
                     # Nhường CPU cho _thread VENC RTSP bơm H.264 mượt mà ở 30 FPS!
                     if hasattr(time, "sleep_ms"):
@@ -4134,7 +4435,7 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
                     else:
                         time.sleep(0.012)
 
-                if now_sec - video_fps_t0 >= 2.0:
+                if not parking and now_sec - video_fps_t0 >= 2.0:
                     dt_fps = max(0.1, now_sec - video_fps_t0)
                     if rtsp_active:
                         real_fps = rtsp_streamer.pop_frame_count() / dt_fps
@@ -4162,7 +4463,12 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
             mav_stop[0] = True
             if mav_bridge is not None:
                 mav_bridge.close()
-            raw_stream_cli.close()
+            if parking:
+                parking.live=False
+                if parking.fc:
+                    parking.fc.close()
+            if raw_stream_cli:
+                raw_stream_cli.close()
             udp_disc.close()
 
 

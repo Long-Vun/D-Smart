@@ -1191,6 +1191,7 @@
                   class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200 font-mono-code text-[10px] font-semibold">
                   RF: OFF
                 </span>
+                <span id="parkingLinks" class="text-xs font-semibold" role="status">Chờ số liệu mạng hoặc E01</span>
                 <button id="btnPatrolStartLap" type="button"
                   class="px-2.5 py-1 rounded-xl bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 text-[11px] font-bold transition cursor-pointer">
                   🛫 Bắt đầu vòng mới
@@ -1246,6 +1247,10 @@
                   LIVE</span>
               </div>
               <div class="flex flex-wrap items-center gap-1.5">
+                <button id="btnScanE01" type="button" title="Dùng với parking_dual. AI vẫn chạy trên K230, tắt video và số liệu IP."
+                  class="px-3 py-1.5 rounded-full bg-indigo-600 text-white text-xs font-bold">Quét bãi · Chỉ E01</button>
+                <button id="btnParkingResume" type="button"
+                  class="px-3 py-1.5 rounded-full bg-sky-600 text-white text-xs font-bold">Video + số liệu</button>
                 <button id="btnQuickToggleK230Stream" type="button"
                   title="Bật/Tắt luồng truyền hình ảnh MJPEG từ CanMV K230 Mini"
                   class="px-3 py-1.5 rounded-full bg-sky-600 text-white text-xs font-bold shadow-sm border border-sky-400/60 transition cursor-pointer">
@@ -2096,6 +2101,21 @@
               </div>
             </div>
 
+            <section style="padding:14px;background:#f0fdfa;border:1px solid #99d7cb;border-radius:16px;color:#134e4a;font-size:13px">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <b>FC qua K230 · Chỉ giám sát</b>
+                <strong id="parkingFcLink" role="status">Chưa có gói mới</strong>
+                <button type="button" id="parkingFcUsb" style="background:#0f766e;color:white;border-radius:10px;padding:8px 12px;font-weight:700">Mở ESP32 E01 (USB)</button>
+              </div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:10px;margin:12px 0">
+                <div>Trạng thái FC<br><b id="parkingFcMode">—</b></div>
+                <div>Vĩ độ, kinh độ<br><b id="parkingFcGps">—</b></div>
+                <div>Độ cao REL<br><b id="parkingFcRel">—</b></div>
+                <div>Pin UAV<br><b id="parkingFcBatt">—</b></div>
+              </div>
+              <div id="parkingFcLot">Chưa có gói bãi xe mới</div>
+              <p style="font-size:12px;margin-top:6px">Dữ liệu tham khảo. Trạng thái DISCONNECTED bên dưới thuộc đường điều khiển MAVLink riêng. E01 không gửi lệnh bay.</p>
+            </section>
             <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-200 bg-sky-50 px-3 py-2">
               <div class="text-xs text-slate-800">
                 <b>SpeedyBee F405 Mini · ArduCopter → K230 Mini → Wi-Fi</b>
@@ -2454,7 +2474,7 @@
 
   <script src="/assets/dsmart_samples.js?v=20261214f"></script>
   <script src="/assets/dsmart_fpv_engine.js?v=20261216a"></script>
-  <script src="/assets/dsmart_app.js?v=20261216a.4-alt1"></script>
+  <script src="/assets/dsmart_app.js?v=20261216a.6-fcrx"></script>
   <script src="/assets/dsmart_ardupilot.js?v=alt1"></script>
   <script src="/assets/flood.js?v=rain-v4"></script>
 </body>

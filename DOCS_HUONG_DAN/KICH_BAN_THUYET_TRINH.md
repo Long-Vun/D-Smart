@@ -19,7 +19,7 @@ Tài liệu này đi kèm bộ slide tương tác [THUYET_TRINH_D_SMART_PARK.htm
 > - **Tầng Web Cloud FastAPI** đóng vai trò điều phối, đối khớp vòng tuần tra, lưu trữ lịch sử SQLite và phân quyền Admin/Viewer."
 
 ### Slide 4 — Phần cứng UAV & Trạm Mặt Đất *(~50 giây)*
-> "Về phần cứng, CanMV K230 Mini thu cảm biến CSI 1280×720@30fps và tách thành 2 luồng phần cứng song song: luồng mã hóa VENC H.264 và luồng AI 640×360 nạp vào nhân KPU. Module RF E01-2G4M27SX chạy ở tần số 2508 MHz (kênh 108) để tránh nhiễu Wi-Fi 2.4 GHz, được cấp nguồn 3.3V độc lập từ 1.5A kèm tụ 100µF để tránh sụt áp khi phát công suất 27 dBm."
+> "Về phần cứng, CanMV K230 Mini thu cảm biến CSI 1280×720@30fps và tách thành 2 luồng phần cứng song song: luồng mã hóa VENC H.264 và luồng AI 640×360 nạp vào nhân KPU. Module RF E01-2G4M27SX chạy ở tần số 2476 MHz (kênh 76, cần kiểm tra nhiễu thực tế), được cấp nguồn 3.3V độc lập từ 1.5A kèm tụ 100µF để tránh sụt áp khi phát công suất 27 dBm."
 
 ### Slide 5 — Thị giác Máy tính Dual YOLO26n & KPU *(~1 phút)*
 > "Thay vì gộp chung một model dễ mất ổn định khi thay đổi độ cao bay, hệ thống dùng kiến trúc **Dual YOLO26n**: một model chuyên bắt **ô tô**, và một model bắt **3 thành phần vạch sơn** (`corner`, `horizontal_line`, `vertical_line`) để dựng lại đa giác 4 đỉnh của từng ô đỗ. Trên bo K230, hai model được lập lịch chạy xen kẽ trên KPU để nhường tài nguyên cho video 30 FPS. Hệ thống tích hợp thêm **Auto-AI Scene Guard** và kiểm định hình học để chặn nhận nhầm gạch sàn nhà hoặc xe máy."

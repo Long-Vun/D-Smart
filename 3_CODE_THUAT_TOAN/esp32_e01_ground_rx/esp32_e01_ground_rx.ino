@@ -19,10 +19,11 @@
  *   8. IRQ  ---> De trong (khong can noi)
  *
  * Luu y test ban:
- *   - Khi dat 2 mach cach nhau < 2m, giu RF24_PA_LOW. Khi bay ngoai troi xa, doi thanh RF24_PA_MAX.
+ *   - Test on bench with antennas installed, propellers removed.
  *   - Go TEST_LIVE hoac TEST_LAP vao Serial Monitor (115200) de gia lap gui JSON ve Web kiem tra ngay!
  */
 
+#include <string.h>
 #include <SPI.h>
 #include <RF24.h>
 
@@ -34,7 +35,7 @@ static const uint8_t E01_SYNC_1 = 0x55;
 static const uint8_t E01_PACKET_SIZE = 18;
 static const uint8_t E01_MSG_LIVE = 1;
 static const uint8_t E01_MSG_LAP_COMPLETE = 2;
-static const uint8_t E01_RF_CHANNEL = 108; // 2508 MHz (tranh bang Wi-Fi 2.4GHz)
+static const uint8_t E01_RF_CHANNEL = 76; // Match K230
 static const uint8_t E01_PIPE_ADDR[6] = "DSP01";
 
 RF24 radio(PIN_CE, PIN_CSN);
@@ -99,7 +100,36 @@ void emitJsonPacket(
   Serial.print(durSec, 1);
   Serial.print(",\"seq\":");
   Serial.print(seq);
+  Serial.print(",\"scan_only\":");
+  Serial.print(msgType == 3 ? "true" : "false");
   Serial.println(",\"crc_ok\":true}");
+}
+
+void printFcNumber(const char* name, bool valid, int32_t value) {
+  Serial.print(",\"");
+  Serial.print(name);
+  Serial.print("\":");
+  if (valid) Serial.print(value);
+  else Serial.print("null");
+}
+
+void emitFcMonitor(const uint8_t* b) {
+  bool hb = (b[3] & 1) != 0;
+  bool gps = hb && (b[3] & 4);
+  int32_t lat, lon;
+  memcpy(&lat, b+4, 4);
+  memcpy(&lon, b+8, 4);
+  int16_t rel = (int16_t)read_u16_le(b+12);
+  Serial.print("{\"type\":\"fc\",\"crc_ok\":true,\"heartbeat\":");
+  Serial.print(hb ? "true" : "false");
+  Serial.print(",\"armed\":");
+  Serial.print(!hb ? "null" : ((b[3]&2) ? "true" : "false"));
+  printFcNumber("mode",hb && b[15]!=255,b[15]);
+  printFcNumber("lat_e7",gps,lat);
+  printFcNumber("lon_e7",gps,lon);
+  printFcNumber("rel_dm",gps && rel!=-32768,rel);
+  printFcNumber("batt_dv",hb && b[14]!=255,b[14]);
+  Serial.println("}");
 }
 
 void processBinaryFrame(const uint8_t* buf) {
@@ -119,6 +149,8 @@ void processBinaryFrame(const uint8_t* buf) {
     Serial.println("}");
     return;
   }
+  if (buf[2] == 4) { emitFcMonitor(buf); return; }
+  if (buf[2] < 1 || buf[2] > 3) return;
   rxOkCount++;
   emitJsonPacket(
     buf[2],
@@ -148,7 +180,7 @@ void setup() {
 
   radio.setChannel(E01_RF_CHANNEL);
   radio.setDataRate(RF24_250KBPS);
-  radio.setPALevel(RF24_PA_LOW); // Doi thanh RF24_PA_MAX khi bay ngoai troi xa
+  radio.setPALevel(RF24_PA_MIN);
   radio.setPayloadSize(E01_PACKET_SIZE);
   radio.setCRCLength(RF24_CRC_16);
   radio.setAutoAck(true);
@@ -156,7 +188,7 @@ void setup() {
   radio.openReadingPipe(1, E01_PIPE_ADDR);
   radio.startListening();
 
-  Serial.println("{\"schema\":\"dsmart.rf.e01.v1\",\"type\":\"status\",\"radio_ready\":true,\"channel\":108,\"rate\":\"250kbps\",\"msg\":\"ESP32 E01-2G4M27SX RX san sang\"}");
+  Serial.println("{\"schema\":\"dsmart.rf.e01.v1\",\"type\":\"status\",\"radio_ready\":true,\"channel\":76,\"rate\":\"250kbps\",\"msg\":\"ESP32 E01-2G4M27SX RX san sang\"}");
 }
 
 void loop() {

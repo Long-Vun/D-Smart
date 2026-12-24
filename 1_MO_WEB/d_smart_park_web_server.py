@@ -2913,7 +2913,7 @@ def create_web_app(
             check_permission(sess_user, "control_stream")
         except PermissionError as e:
             raise HTTPException(status_code=403, detail=str(e))
-        changed = False
+        changed = payload.get("parking_choice") is True
         for key in ("stream_enabled", "telemetry_enabled"):
             if key in payload:
                 val = bool(payload.get(key))
@@ -3072,6 +3072,7 @@ def create_web_app(
         scene_guard = payload.get("scene_guard") if isinstance(payload.get("scene_guard"), dict) else None
         raw_json_size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         telemetry_pkt = {
+            "fc_monitor": payload.get("fc_monitor") if isinstance(payload.get("fc_monitor"),dict) else None,
             "schema": "dsmart.k230.edge.telemetry.v1",
             "board_id": str(payload.get("board_id") or "canmv-k230-mini-01"),
             "mode": mode,

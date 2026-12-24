@@ -40,7 +40,7 @@ E01_SYNC_1 = 0x55
 E01_PACKET_SIZE = 18
 E01_MSG_LIVE = 1
 E01_MSG_LAP_COMPLETE = 2
-E01_RF_CHANNEL = 108
+E01_RF_CHANNEL = 76
 E01_PIPE_ADDR = b"DSP01"
 
 _VALID_COM_PORT_RE = re.compile(
@@ -137,11 +137,21 @@ def unpack_e01_rf_packet(raw: bytes) -> Optional[Dict[str, Any]]:
         dur_ds,
         seq,
     ) = struct.unpack("<BBBBHBBBBBBHH", raw_b[:16])
+    if msg_type == 4:
+        flags,lat,lon,rel,battery,mode = struct.unpack("<BiihBB",raw_b[3:16])
+        hb=bool(flags&1)
+        gps=hb and bool(flags&4)
+        return dict(type="fc",crc_ok=True,heartbeat=hb,armed=bool(flags&2) if hb else None,
+                    mode=mode if hb and mode!=255 else None,
+                    lat_e7=lat if gps else None,lon_e7=lon if gps else None,
+                    rel_dm=rel if gps and rel!=-32768 else None,
+                    batt_dv=battery if hb and battery!=255 else None)
     type_str = "lap" if int(msg_type) == E01_MSG_LAP_COMPLETE else "live"
     return {
         "schema": "dsmart.rf.e01.v1",
         "type": type_str,
         "msg_type": int(msg_type),
+        "scan_only": int(msg_type)==3,
         "lap_number": int(lap_num),
         "frames_scanned": int(frames_scanned),
         "total_vehicles": int(tot_veh),
@@ -182,6 +192,7 @@ def normalize_esp32_json_payload(obj: Dict[str, Any]) -> Optional[Dict[str, Any]
     return {
         "schema": str(obj.get("schema") or "dsmart.rf.e01.v1"),
         "type": norm_type,
+        "scan_only": obj.get("scan_only") is True,
         "lap_number": max(1, int(obj.get("lap_number") or 1)),
         "frames_scanned": max(0, int(obj.get("frames_scanned") or 0)),
         "total_vehicles": tot_veh,
@@ -233,6 +244,9 @@ class Esp32RfSerialService:
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
             out = dict(self._state)
+            if out.get("fc_ts"):
+                out["fc_age_sec"]=max(0,time.time()-out["fc_ts"])
+            out["rx_age_sec"] = max(0,time.time()-out["last_rx_ts"]) if out["last_rx_ts"] else None
             if isinstance(out.get("last_packet"), dict):
                 out["last_packet"] = dict(out["last_packet"])
             return out
@@ -310,6 +324,14 @@ class Esp32RfSerialService:
                 self._state["crc_errors"] = int(self._state.get("crc_errors", 0)) + 1
             raise ValueError("Gói RF từ ESP32 báo lỗi CRC16 (crc_ok=false).")
 
+        if isinstance(obj,dict) and obj.get("type")=="fc":
+            if obj.get("crc_ok") is not True or type(obj.get("heartbeat")) is not bool:
+                raise ValueError("Invalid FC packet")
+            pkt={key:obj.get(key) for key in ("type","crc_ok","heartbeat","armed","mode","lat_e7","lon_e7","rel_dm","batt_dv")}
+            with self._lock:
+                self._state["fc_monitor"]=pkt
+                self._state["fc_ts"]=time.time()
+            return {"packet":pkt,"duplicate_ignored":False}
         pkt = normalize_esp32_json_payload(obj)
         if pkt is None:
             raise ValueError("Payload JSON từ ESP32 RF không đúng định dạng dsmart.rf.e01.v1.")
