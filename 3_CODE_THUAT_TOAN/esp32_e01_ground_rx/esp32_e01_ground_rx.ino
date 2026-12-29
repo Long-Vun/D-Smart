@@ -35,14 +35,15 @@ static const uint8_t E01_SYNC_1 = 0x55;
 static const uint8_t E01_PACKET_SIZE = 18;
 static const uint8_t E01_MSG_LIVE = 1;
 static const uint8_t E01_MSG_LAP_COMPLETE = 2;
-static const uint8_t E01_RF_CHANNEL = 76; // Match K230
+static const uint8_t E01_RF_CHANNEL = 108; // Match K230 (2508 MHz, tranh nhieu Wi-Fi 2.4GHz)
 static const uint8_t E01_PIPE_ADDR[6] = "DSP01";
 
-RF24 radio(PIN_CE, PIN_CSN);
+RF24 radio(PIN_CE, PIN_CSN, 2000000);
 
 static uint32_t crcErrCount = 0;
 static uint32_t rxOkCount = 0;
 static bool radioReady = false;
+static uint32_t lastInitRetryMs = 0;
 
 uint16_t crc16_ccitt_false(const uint8_t* data, size_t len) {
   uint16_t crc = 0xFFFF;
@@ -167,31 +168,202 @@ void processBinaryFrame(const uint8_t* buf) {
   );
 }
 
-void setup() {
-  Serial.begin(115200);
-  delay(200);
-  SPI.begin(18, 19, 23, PIN_CSN);
+static char prettyBuf[1024];
 
-  radioReady = radio.begin();
-  if (!radioReady) {
-    Serial.println("{\"schema\":\"dsmart.rf.e01.v1\",\"type\":\"status\",\"radio_ready\":false,\"msg\":\"Khong tim thay module E01-2G4M27SX tren SPI! Kiem tra day SPI va nguon 3.3V >=1.5A.\"}");
-    return;
+void emitDebugInfo() {
+  bool conn = radio.isChipConnected();
+  bool pvar = radio.isPVariant();
+  uint8_t ch = radio.getChannel();
+  int rate = (int)radio.getDataRate();
+  uint8_t pa = radio.getPALevel();
+  int crc = (int)radio.getCRCLength();
+  uint8_t pw = radio.getPayloadSize();
+  bool rpd = radio.testRPD();
+  bool car = radio.testCarrier();
+
+  Serial.print("{\"type\":\"debug\",\"cmd\":\"info\",\"radio_ready\":");
+  Serial.print(radioReady ? "true" : "false");
+  Serial.print(",\"connected\":");
+  Serial.print(conn ? "true" : "false");
+  Serial.print(",\"p_variant\":");
+  Serial.print(pvar ? "true" : "false");
+  Serial.print(",\"ce_pin\":");
+  Serial.print(PIN_CE);
+  Serial.print(",\"csn_pin\":");
+  Serial.print(PIN_CSN);
+  Serial.print(",\"ch\":");
+  Serial.print(ch);
+  Serial.print(",\"rate\":");
+  Serial.print(rate);
+  Serial.print(",\"pa\":");
+  Serial.print(pa);
+  Serial.print(",\"crc\":");
+  Serial.print(crc);
+  Serial.print(",\"pw\":");
+  Serial.print(pw);
+  Serial.print(",\"rpd\":");
+  Serial.print(rpd ? "true" : "false");
+  Serial.print(",\"carrier\":");
+  Serial.print(car ? "true" : "false");
+  Serial.print(",\"rx_ok\":");
+  Serial.print(rxOkCount);
+  Serial.print(",\"crc_err\":");
+  Serial.print(crcErrCount);
+  Serial.println("}");
+
+  prettyBuf[0] = '\0';
+  radio.sprintfPrettyDetails(prettyBuf);
+  prettyBuf[sizeof(prettyBuf) - 1] = '\0';
+  Serial.println("--- RF24 DETAILS ---");
+  Serial.println(prettyBuf);
+  Serial.println("--- END DETAILS ---");
+}
+
+void runScanRpd() {
+  uint16_t rpdHits = 0;
+  uint16_t carHits = 0;
+  const uint16_t samples = 200;
+  for (uint16_t i = 0; i < samples; i++) {
+    if (radio.testRPD()) rpdHits++;
+    if (radio.testCarrier()) carHits++;
+    delay(3);
+  }
+  Serial.print("{\"type\":\"debug\",\"cmd\":\"scan_rpd\",\"ch\":");
+  Serial.print(radio.getChannel());
+  Serial.print(",\"rpd_hits\":");
+  Serial.print(rpdHits);
+  Serial.print(",\"carrier_hits\":");
+  Serial.print(carHits);
+  Serial.print(",\"samples\":");
+  Serial.print(samples);
+  Serial.println("}");
+}
+
+void runScanCe() {
+  const uint8_t candidates[] = {22, 4, 2, 15, 25, 26, 27, 32, 33};
+  // Keep PRIM_RX=1 while toggling each candidate pin as CE
+  radio.startListening();
+  pinMode(PIN_CE, OUTPUT);
+  digitalWrite(PIN_CE, LOW);
+  delay(2);
+
+  for (size_t i = 0; i < sizeof(candidates); i++) {
+    uint8_t p = candidates[i];
+    pinMode(p, OUTPUT);
+    digitalWrite(p, HIGH);
+    delay(2);
+
+    uint16_t availHits = 0;
+    uint16_t rpdHits = 0;
+    for (uint8_t s = 0; s < 40; s++) {
+      if (radio.available()) availHits++;
+      if (radio.testRPD()) rpdHits++;
+      delay(10);
+    }
+
+    digitalWrite(p, LOW);
+    if (p != PIN_CE) {
+      pinMode(p, INPUT);
+    }
+
+    if (p == PIN_CE || availHits > 0 || rpdHits > 0) {
+      Serial.print("{\"type\":\"debug\",\"cmd\":\"scan_ce_pin\",\"pin\":");
+      Serial.print(p);
+      Serial.print(",\"avail_hits\":");
+      Serial.print(availHits);
+      Serial.print(",\"rpd_hits\":");
+      Serial.print(rpdHits);
+      Serial.println("}");
+    }
   }
 
+  pinMode(PIN_CE, OUTPUT);
+  digitalWrite(PIN_CE, LOW);
+  radio.startListening();
+  Serial.print("{\"type\":\"debug\",\"cmd\":\"scan_ce_done\",\"default_ce\":");
+  Serial.print(PIN_CE);
+  Serial.println("}");
+}
+
+void runTxTest() {
+  uint8_t pkt[E01_PACKET_SIZE] = {
+    E01_SYNC_0, E01_SYNC_1, E01_MSG_LIVE, 1,
+    99, 0, 5, 10, 5, 5, 5, 5,
+    123, 0, 77, 0, 0, 0
+  };
+  uint16_t crc = crc16_ccitt_false(pkt, 16);
+  pkt[16] = (uint8_t)(crc & 0xFF);
+  pkt[17] = (uint8_t)((crc >> 8) & 0xFF);
+
+  radio.stopListening();
+  radio.openWritingPipe(E01_PIPE_ADDR);
+  bool ok = radio.write(pkt, E01_PACKET_SIZE);
+  radio.openReadingPipe(1, E01_PIPE_ADDR);
+  radio.startListening();
+
+  Serial.print("{\"type\":\"debug\",\"cmd\":\"tx_test\",\"ch\":");
+  Serial.print(radio.getChannel());
+  Serial.print(",\"ack\":");
+  Serial.print(ok ? "true" : "false");
+  Serial.println("}");
+}
+
+bool initRadio() {
+  if (!radio.begin()) {
+    radioReady = false;
+    return false;
+  }
   radio.setChannel(E01_RF_CHANNEL);
   radio.setDataRate(RF24_250KBPS);
-  radio.setPALevel(RF24_PA_MIN);
+  radio.setPALevel(RF24_PA_HIGH);
   radio.setPayloadSize(E01_PACKET_SIZE);
   radio.setCRCLength(RF24_CRC_16);
   radio.setAutoAck(true);
   radio.setRetries(5, 15);
   radio.openReadingPipe(1, E01_PIPE_ADDR);
   radio.startListening();
+  radioReady = radio.isChipConnected() && (radio.getChannel() == E01_RF_CHANNEL);
+  return radioReady;
+}
 
-  Serial.println("{\"schema\":\"dsmart.rf.e01.v1\",\"type\":\"status\",\"radio_ready\":true,\"channel\":76,\"rate\":\"250kbps\",\"msg\":\"ESP32 E01-2G4M27SX RX san sang\"}");
+void emitStatusJson(bool ok, const char* msg) {
+  uint8_t ch = ok ? radio.getChannel() : E01_RF_CHANNEL;
+  Serial.print("{\"schema\":\"dsmart.rf.e01.v1\",\"type\":\"status\",\"radio_ready\":");
+  Serial.print(ok ? "true" : "false");
+  Serial.print(",\"channel\":");
+  Serial.print(ch);
+  Serial.print(",\"rate\":\"250kbps\",\"pa\":\"HIGH\",\"msg\":\"");
+  Serial.print(msg);
+  Serial.println("\"}");
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(250);
+  SPI.begin(18, 19, 23, PIN_CSN);
+
+  for (int attempt = 1; attempt <= 5; attempt++) {
+    if (initRadio()) break;
+    delay(200);
+  }
+  lastInitRetryMs = millis();
+
+  if (!radioReady) {
+    emitStatusJson(false, "Khong tim thay module E01-2G4M27SX tren SPI! Tu dong thu lai moi 2s...");
+    return;
+  }
+
+  emitStatusJson(true, "ESP32 E01-2G4M27SX RX san sang");
 }
 
 void loop() {
+  if (!radioReady && (uint32_t)(millis() - lastInitRetryMs) >= 2000UL) {
+    lastInitRetryMs = millis();
+    if (initRadio()) {
+      emitStatusJson(true, "ESP32 E01-2G4M27SX RX da ket noi lai");
+    }
+  }
+
   if (radioReady && radio.available()) {
     uint8_t buf[E01_PACKET_SIZE];
     while (radio.available()) {
@@ -207,6 +379,28 @@ void loop() {
       emitJsonPacket(E01_MSG_LIVE, 1, 150, 7, 10, 7, 3, 4, 2, 185, 901);
     } else if (cmd == "TEST_LAP") {
       emitJsonPacket(E01_MSG_LAP_COMPLETE, 1, 360, 12, 16, 12, 4, 0, 0, 425, 902);
+    } else if (cmd == "INFO") {
+      emitDebugInfo();
+    } else if (cmd == "SCAN_RPD") {
+      runScanRpd();
+    } else if (cmd == "SCAN_CE") {
+      runScanCe();
+    } else if (cmd.startsWith("CH ")) {
+      int ch = cmd.substring(3).toInt();
+      if (ch >= 0 && ch <= 125) {
+        radio.stopListening();
+        radio.setChannel((uint8_t)ch);
+        radio.startListening();
+        Serial.print("{\"type\":\"debug\",\"cmd\":\"ch\",\"ch\":");
+        Serial.print(radio.getChannel());
+        Serial.println("}");
+      }
+    } else if (cmd == "TX_TEST") {
+      runTxTest();
+    } else if (cmd == "REINIT") {
+      bool ok = initRadio();
+      lastInitRetryMs = millis();
+      emitStatusJson(ok, ok ? "ESP32 E01-2G4M27SX RX da khoi tao lai" : "Khoi tao lai E01 that bai");
     }
   }
   delay(2);

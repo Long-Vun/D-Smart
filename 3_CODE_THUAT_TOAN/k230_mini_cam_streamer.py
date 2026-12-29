@@ -111,7 +111,7 @@ NMS_IOU_THRESH = 0.45
 # ==============================================================================
 RF_E01_ENABLED = False               # Doi thanh True khi gan module E01-2G4M27SX len K230 Mini
 RF_E01_TRANSPORT = "e01_spi"         # "e01_spi" (SPI truc tiep nRF24) | "uart" (xuat 18B Binary+CRC16 ra UART)
-RF_E01_CHANNEL = 76  # Must match the ground station
+RF_E01_CHANNEL = 108  # Must match the ground station (2508 MHz, outside Wi-Fi)
 RF_E01_PIPE_ADDR = b"DSP01"          # 5-byte dia chi khop voi code ESP32 Ground RX
 RF_E01_PA_LEVEL = 1                  # 0=MIN, 1=LOW (test ban <3m), 2=HIGH, 3=MAX (27dBm/500mW bay ngoai troi)
 RF_E01_LIVE_INTERVAL_SEC = 1.0       # Chu ky phat goi 18-byte LIVE khi dang bay
@@ -151,6 +151,7 @@ if _local is not None:
     MAVLINK_UART_BAUD = getattr(_local, "MAVLINK_UART_BAUD", MAVLINK_UART_BAUD)
     BOARD_ID = getattr(_local, "BOARD_ID", BOARD_ID)
     WIFI_PROFILES = getattr(_local, "WIFI_PROFILES", [])
+    RF_E01_CHANNEL = int(getattr(_local, "RF_E01_CHANNEL", RF_E01_CHANNEL))
     RF_E01_ENABLED = OPERATING_MODE in ("parking_dual","parking_rf") and getattr(_local, "RF_E01_ENABLED", False) is True
 
 PARKING_LINK = OPERATING_MODE in ("parking_dual","parking_rf")
@@ -161,7 +162,7 @@ if PARKING_LINK:
     CAR_CONF_THRESH = 0.36
     SLOT_CONF_THRESH = 0.42
     RF_E01_USE_SOFT_SPI = True
-    RF_E01_PA_LEVEL = 0
+    RF_E01_PA_LEVEL = max(0, min(3, int(getattr(_local, "RF_E01_PA_LEVEL", 2)))) if _local is not None else 2
     if RF_E01_ENABLED:
         pins = getattr(_local, "RF_E01_PINS", ())
         if (not isinstance(pins,(tuple,list)) or len(pins)!=5 or
@@ -1772,13 +1773,13 @@ class K230E01Transmitter:
 
             self._reg_write(0x00, 0x0E)  # CONFIG: PWR_UP=1, EN_CRC=1, CRCO=1 (16-bit), PTX
             self._sleep_us(5000)
-            self._reg_write(0x01, 0x01)  # EN_AA: Auto-ACK pipe 0
+            self._reg_write(0x01, 0x3F)  # EN_AA: Auto-ACK all pipes (match RF24)
             self._reg_write(0x02, 0x01)  # EN_RXADDR: Pipe 0 enabled
             self._reg_write(0x03, 0x03)  # SETUP_AW: 5-byte addr
             self._reg_write(0x04, 0x5F)  # SETUP_RETR: 1500us delay, 15 retries
             self._reg_write(0x05, int(RF_E01_CHANNEL) & 0x7F)
             pa_bits = (int(RF_E01_PA_LEVEL) & 0x03) << 1
-            self._reg_write(0x06, 0x20 | pa_bits)  # 250kbps + PA level
+            self._reg_write(0x06, 0x21 | pa_bits)  # 250kbps + PA level + LNA_HCURR=1
             self._reg_write(0x10, RF_E01_PIPE_ADDR[:5])  # TX_ADDR
             self._reg_write(0x0A, RF_E01_PIPE_ADDR[:5])  # RX_ADDR_P0
             self._reg_write(0x11, 18)    # RX_PW_P0 = 18 bytes
@@ -1788,7 +1789,7 @@ class K230E01Transmitter:
             self._cmd(0xE1)              # FLUSH_TX
             chk_ch = self._reg_read(0x05)
             self.ready = (chk_ch == (int(RF_E01_CHANNEL) & 0x7F))
-            _k230_boot_log("[K230-E01] SPI E01-2G4M27SX %s (CH=%d, SoftSPI=%s)" % ("READY" if self.ready else "ERR", chk_ch, self.soft_spi))
+            _k230_boot_log("[K230-E01] SPI E01-2G4M27SX %s (CH=%d, PA=%d, SoftSPI=%s)" % ("READY" if self.ready else "ERR", chk_ch, int(RF_E01_PA_LEVEL) & 0x03, self.soft_spi))
         except Exception as exc_rf:
             _k230_boot_log("[K230-E01] Chua khoi tao duoc E01: %s" % exc_rf)
             self.ready = False
@@ -1808,10 +1809,10 @@ class K230E01Transmitter:
             self._cmd(0xE1)
             self._cmd(0xA0, pkt_bytes[:18])  # W_TX_PAYLOAD
             self.ce.value(1)
-            self._sleep_us(20)
+            self._sleep_us(30)
             self.ce.value(0)
             ok = False
-            for _ in range(30):
+            for _ in range(60):
                 st = self._reg_read(0x07)
                 if st & 0x20:  # TX_DS
                     ok = True
