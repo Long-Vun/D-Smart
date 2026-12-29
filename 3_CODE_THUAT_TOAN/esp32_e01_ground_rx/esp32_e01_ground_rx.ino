@@ -35,7 +35,7 @@ static const uint8_t E01_SYNC_1 = 0x55;
 static const uint8_t E01_PACKET_SIZE = 18;
 static const uint8_t E01_MSG_LIVE = 1;
 static const uint8_t E01_MSG_LAP_COMPLETE = 2;
-static const uint8_t E01_RF_CHANNEL = 108; // Match K230 (2508 MHz, tranh nhieu Wi-Fi 2.4GHz)
+static const uint8_t E01_RF_CHANNEL = 118; // Match K230 (2518 MHz, kenh sach nhieu nhat)
 static const uint8_t E01_PIPE_ADDR[6] = "DSP01";
 
 RF24 radio(PIN_CE, PIN_CSN, 2000000);
@@ -315,7 +315,7 @@ bool initRadio() {
   }
   radio.setChannel(E01_RF_CHANNEL);
   radio.setDataRate(RF24_250KBPS);
-  radio.setPALevel(RF24_PA_HIGH);
+  radio.setPALevel(RF24_PA_MIN);
   radio.setPayloadSize(E01_PACKET_SIZE);
   radio.setCRCLength(RF24_CRC_16);
   radio.setAutoAck(true);
@@ -332,7 +332,7 @@ void emitStatusJson(bool ok, const char* msg) {
   Serial.print(ok ? "true" : "false");
   Serial.print(",\"channel\":");
   Serial.print(ch);
-  Serial.print(",\"rate\":\"250kbps\",\"pa\":\"HIGH\",\"msg\":\"");
+  Serial.print(",\"rate\":\"250kbps\",\"pa\":\"MIN\",\"msg\":\"");
   Serial.print(msg);
   Serial.println("\"}");
 }

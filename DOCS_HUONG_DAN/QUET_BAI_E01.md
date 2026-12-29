@@ -16,7 +16,7 @@
 2. Công cụ chỉ lấy các giá trị cấu hình dạng hằng, không chạy file cũ và không ghi đè. Có thể tự sao chép parking_local.example.py thành k230_local.py rồi điền thủ công. Kiểm tra WEB_SERVER_URL theo đúng nơi mở web, ví dụ https://d-smart-1.onrender.com nếu dùng Render. DEVICE_KEY phải khớp K230_DEVICE_KEY trên máy chủ. Giữ kín khóa, mật khẩu và file k230_local.py. Nếu đã công khai, hãy đổi khóa và mật khẩu.
 3. Ngắt mọi nguồn. Dò dây theo nhãn chân của module E01 hoặc đo thông mạch. Ghi lại đúng thứ tự CE, CSN, SCK, MOSI, MISO vào RF_E01_PINS, dạng bộ 5 số GPIO khác nhau trong nhóm 3, 4, 41, 42, 43, 46, 47 của header 10 chân. Không dùng số thứ tự của giắc hoặc dựa vào màu dây. Kiểm tra chân khác đang sử dụng, nguồn phù hợp và anten. Chỉ đặt RF_E01_ENABLED = True sau khi xác minh. Bản mẫu để False. Nếu thiếu cấu hình, parking_dual chỉ chạy IP và parking_rf từ chối chạy.
 4. Chép main.py và k230_local.py vào gốc /sdcard, chép thư mục k230_models cùng hai file kmodel vào /sdcard/k230_models. Gói đầy đủ dùng 3_CODE_THUAT_TOAN/k230_mini_cam_streamer.py làm main.py và hai model từ 2_MODELS/exported_k230_models. Không dùng k230_local.example.py của đường MAVLink cho chế độ này.
-5. Kiểm tra CanMV IDE có E01 READY và ACK=True. READY chỉ xác nhận truy cập SPI. ACK xác nhận radio đầu nhận đã phản hồi. Máy thu và web cần kiểm tra tiếp. Nếu không có ACK, kiểm tra anten, nguồn, dây, cùng kênh 108, tốc độ 250 kbps và địa chỉ DSP01 ở hai đầu.
+5. Kiểm tra CanMV IDE có E01 READY và ACK=True. READY chỉ xác nhận truy cập SPI. ACK xác nhận radio đầu nhận đã phản hồi. Máy thu và web cần kiểm tra tiếp. Nếu không có ACK, kiểm tra anten, nguồn, dây, cùng kênh 118, tốc độ 250 kbps và địa chỉ DSP01 ở hai đầu.
 
 ## ESP32-WROOM và trình duyệt
 

@@ -111,7 +111,7 @@ NMS_IOU_THRESH = 0.45
 # ==============================================================================
 RF_E01_ENABLED = False               # Doi thanh True khi gan module E01-2G4M27SX len K230 Mini
 RF_E01_TRANSPORT = "e01_spi"         # "e01_spi" (SPI truc tiep nRF24) | "uart" (xuat 18B Binary+CRC16 ra UART)
-RF_E01_CHANNEL = 108  # Must match the ground station (2508 MHz, outside Wi-Fi)
+RF_E01_CHANNEL = 118  # Must match the ground station (2518 MHz, clean channel)
 RF_E01_PIPE_ADDR = b"DSP01"          # 5-byte dia chi khop voi code ESP32 Ground RX
 RF_E01_PA_LEVEL = 1                  # 0=MIN, 1=LOW (test ban <3m), 2=HIGH, 3=MAX (27dBm/500mW bay ngoai troi)
 RF_E01_LIVE_INTERVAL_SEC = 1.0       # Chu ky phat goi 18-byte LIVE khi dang bay
@@ -162,7 +162,7 @@ if PARKING_LINK:
     CAR_CONF_THRESH = 0.36
     SLOT_CONF_THRESH = 0.42
     RF_E01_USE_SOFT_SPI = True
-    RF_E01_PA_LEVEL = max(0, min(3, int(getattr(_local, "RF_E01_PA_LEVEL", 2)))) if _local is not None else 2
+    RF_E01_PA_LEVEL = max(0, min(3, int(getattr(_local, "RF_E01_PA_LEVEL", 0)))) if _local is not None else 0
     if RF_E01_ENABLED:
         pins = getattr(_local, "RF_E01_PINS", ())
         if (not isinstance(pins,(tuple,list)) or len(pins)!=5 or
