@@ -16,83 +16,36 @@
   // The demo uses a separate threshold and never writes to the live form or log.
   const trieuKhuc = [20.98059,105.80228];
   const catalog=[{"name": "Hoàn Kiếm", "lat": 21.03, "lon": 105.85}, {"name": "Ba Đình", "lat": 21.04, "lon": 105.82}, {"name": "Tây Hồ", "lat": 21.07, "lon": 105.82}, {"name": "Cầu Giấy", "lat": 21.03, "lon": 105.79}, {"name": "Đống Đa", "lat": 21.01, "lon": 105.83}, {"name": "Hai Bà Trưng", "lat": 21.0, "lon": 105.86}, {"name": "Thanh Xuân", "lat": 20.99, "lon": 105.81}, {"name": "Hoàng Mai", "lat": 20.97, "lon": 105.86}, {"name": "Long Biên", "lat": 21.04, "lon": 105.91}, {"name": "Hà Đông", "lat": 20.97, "lon": 105.78}, {"name": "Bắc Từ Liêm", "lat": 21.07, "lon": 105.76}, {"name": "Nam Từ Liêm", "lat": 21.01, "lon": 105.76}, {"name": "Triều Khúc", "lat": 20.98, "lon": 105.8}, {"name": "Văn Điển", "lat": 20.95, "lon": 105.85}, {"name": "Trâu Quỳ", "lat": 21.02, "lon": 105.94}, {"name": "Đông Anh", "lat": 21.14, "lon": 105.85}, {"name": "Sóc Sơn", "lat": 21.26, "lon": 105.85}, {"name": "Mê Linh", "lat": 21.18, "lon": 105.72}, {"name": "Đan Phượng", "lat": 21.09, "lon": 105.67}, {"name": "Hoài Đức", "lat": 21.07, "lon": 105.7}, {"name": "Phúc Thọ", "lat": 21.11, "lon": 105.54}, {"name": "Sơn Tây", "lat": 21.14, "lon": 105.5}, {"name": "Tây Đằng", "lat": 21.2, "lon": 105.42}, {"name": "Thạch Thất", "lat": 21.05, "lon": 105.58}, {"name": "Quốc Oai", "lat": 20.99, "lon": 105.64}, {"name": "Chúc Sơn", "lat": 20.92, "lon": 105.71}, {"name": "Kim Bài", "lat": 20.86, "lon": 105.77}, {"name": "Thường Tín", "lat": 20.87, "lon": 105.86}, {"name": "Phú Xuyên", "lat": 20.74, "lon": 105.91}, {"name": "Vân Đình", "lat": 20.73, "lon": 105.77}, {"name": "Đại Nghĩa", "lat": 20.68, "lon": 105.75}];
-  catalog.forEach((p,i)=>el('District').add(new Option(p.name,i)));
-  el('District').value='12';
-  const scenarios=[
-    {name:'Mưa nhẹ',rain:[1,2,3]},
-    {name:'Mưa tăng dần',rain:[8,15,28]},
-    {name:'Mưa dồn dập',rain:[45,65,25]},
-    {name:'Mưa rồi tạnh',rain:[48,0,0]}
-  ];
-  let demo=false,stage=0,playback=null,previousView;
-  const locationDemo=()=>catalog[Number(el('District').value)]||catalog[12];
-  function pauseDemo(){
-    clearInterval(playback);playback=null;text('Play','▶ Phát diễn biến');
+  const demo=false;
+  const lot=createLot(),sky=setupSky(),by=id=>document.getElementById('lot'+id);
+  by('Place').add(new Option('Chọn khu vực Hà Nội',''));by('Place').firstChild.disabled=true;
+  catalog.forEach((p,i)=>by('Place').add(new Option(p.name,i)));
+  by('Place').add(new Option('Tọa độ đã chọn','custom'));by('Place').lastChild.disabled=true;
+  const indexHere=()=>catalog.findIndex(p=>p.lat===coords()[0]&&p.lon===coords()[1]);
+  function syncInputs(){
+    const [x,y]=coords();by('Lat').value=Number.isFinite(x)?x:'';by('Lon').value=Number.isFinite(y)?y:'';
+    by('Place').value=![x,y].every(Number.isFinite)?'':indexHere()<0?'custom':String(indexHere());
   }
-  function displayCase(index,announce=true){
-    if(!demo||!active())return;
-    stage=index;
-    const step=scenarios[index],place=locationDemo();
-    text('MapLabel',place.name+' · Mô phỏng');
-    [...el('Cases').children].forEach((b,i)=>b.setAttribute('aria-pressed',String(i===stage)));
-    if(!el('TestLimit').checkValidity()){
-      pauseDemo();clear('MÔ PHỎNG · Nhập ngưỡng từ 0,1 đến 999 mm.');return;
-    }
-    const flow=Number(el('Drain').value),minute=Number(el('Minute').value);
-    text('Flow',flow+' mm/giờ');
-    let depth=0,peak=0,peakTime=0,acc=0,current=0,trend=0;
-    const samples=[0];
-    for(let i=1;i<=180;i++){
-      const r=step.rain[Math.floor((i-1)/60)]/60;
-      const prev=depth;
-      depth=Math.max(0,depth+(0.8*r-flow/60)*5/10);
-      if(depth>peak){peak=depth;peakTime=i;}
-      if(i<=minute){acc+=r;current=depth;trend=depth-prev;}
-      if(i%15===0)samples.push(depth);
-    }
-    const state=current<0.05?'Chưa đọng nước':trend>0?'Nước đang dâng':trend<0?'Nước đang rút':'Mực nước ổn định';
-    text('Step','Phút '+minute+' / 180 · '+state);
-    text('Depth',current.toFixed(1)+' cm');
-    text('Balance','Mưa tích lũy '+mm(acc)+' · Đỉnh giả lập '+peak.toFixed(1)+' cm'+(peak?' ở phút '+peakTime:''));
-    el('Curve').replaceChildren();
-    samples.forEach((d,i)=>{
-      const bar=node('button');bar.type='button';bar.style.height=(8+d/Math.max(peak,1)*70)+'px';
-      bar.title='Phút '+i*15+' · '+d.toFixed(1)+' cm';bar.setAttribute('aria-label',bar.title);
-      bar.setAttribute('aria-pressed',String(i*15===minute));
-      bar.onclick=()=>{pauseDemo();el('Minute').value=i*15;displayCase(stage,false);};
-      el('Curve').append(bar);
-    });
-    const now=Math.floor(Date.now()/1000);
-    const hours=Array.from({length:24},(_,i)=>({end:(Math.floor(now/3600)+i+1)*3600,mm:step.rain[i]??0,chance:null}));
-    render({hours,fetched:now},el('TestLimit').valueAsNumber,{...step,depth:Number(current.toFixed(1))},announce);
-    const reached=acc+1e-8>=el('TestLimit').valueAsNumber;
-    const color=current>=0.05?'#b91c40':reached?'#c05411':'#087e93';
-    pin(color,false);
-    el('Alert').style.setProperty('--ink',color);
-    el('Alert').style.setProperty('--tint',current>=0.05?'#ffe4ea':reached?'#fff1df':'#e5f5f7');
-    text('Alert','MÔ PHỎNG · '+state+' · '+(reached?'Đã đạt':'Chưa đạt')+' ngưỡng mưa tích lũy');
+  function monitor(){
+    if(!enabled||!el('Form').checkValidity()||demo)return;
+    const pair=coords();lot.track(pair,catalog[indexHere()]?.name||pair.join(', '));
   }
-  scenarios.forEach((step,i)=>{
-    const b=node('button');b.type='button';
-    b.append(node('strong',step.name),node('span',step.rain.join(' / ')+' mm'));
-    b.onclick=()=>{pauseDemo();el('Minute').value=60;displayCase(i);};
-    el('Cases').append(b);
-  });
-  for(const id of ['TestLimit','Minute','Drain','District'])el(id).oninput=()=>{
-    pauseDemo();displayCase(stage,false);
+  by('Coords').oninput=()=>{
+    if(demo)return;
+    version++;enabled=false;waitingArea='';clearTimeout(timer);
+    by('Place').value='';lot.track(null);el('Submit').disabled=false;
+    el('Lat').value=by('Lat').value;el('Lon').value=by('Lon').value;text('MapLabel','Chưa chọn bãi');dot?.remove();dot=null;
+    clear('Bấm Theo dõi điểm này để cập nhật vị trí.',false);dot?.remove();dot=null;text('Point','Đang nhập tọa độ');
   };
-  el('Play').onclick=()=>{
-    if(playback){pauseDemo();return;}
-    if(!el('TestLimit').reportValidity())return;
-    if(+el('Minute').value>=180)el('Minute').value=0;
-    text('Play','Ⅱ Tạm dừng');
-    playback=setInterval(()=>{
-      if(!demo||!active()){pauseDemo();return;}
-      el('Minute').value=Number(el('Minute').value)+15;
-      displayCase(stage,false);
-      if(+el('Minute').value>=180)pauseDemo();
-    },1400);
-    displayCase(stage,false);
+  by('Coords').onsubmit=e=>{
+    e.preventDefault();if(demo)return;
+    select(by('Lat').valueAsNumber,by('Lon').valueAsNumber);
+    if(!el('Form').reportValidity())return;
+    enabled=true;refresh();
+  };
+  by('Place').onchange=()=>{
+    const p=catalog[+by('Place').value];if(!p||demo)return;
+    select(p.lat,p.lon);enabled=true;refresh();
   };
   // City data uses public reference points only. Individual GPS coordinates stay in the point form.
   let cityMap, pins, cityTimer, cityVersion=0, cityRows=[], cityUntil=0, citySource='';
@@ -117,20 +70,20 @@
     if(!active() || demo) return;
     if(cityLimit()===null){el('Limit').reportValidity();return;}
     select(row.lat,row.lon);
-    if(map) map.setView([row.lat,row.lon],13,{animate:false});
+    if(map) map.setView([row.lat,row.lon],18,{animate:false});
     if(row.hours && Date.now()<cityUntil) {
-      enabled=true;
+      enabled=true;monitor();
       render(row,cityLimit());
       stampArea(row);
     } else if(cityNotice.includes('đang tải')||cityNotice.startsWith('Đang cập nhật')){
-      waitingArea=row.name;clear('Đang chờ dự báo '+row.name+' từ MET Norway…');
+      enabled=true;monitor();waitingArea=row.name;clear('Đang chờ dự báo '+row.name+' từ MET Norway…');
     } else {
       enabled=true;
       refresh();
     }
     text('MapLabel',row.name);
     drawCity();
-    el('Form').scrollIntoView({block:'start',behavior:'smooth'});
+    document.getElementById('lot').scrollIntoView({block:'start',behavior:'smooth'});
   }
   function drawCity(){
     pins?.clearLayers();
@@ -219,8 +172,8 @@
     text('CityTime',source+updated+' · Tính từ '+clock(first.hours[0].end-3600)+' giờ Việt Nam');
     drawCity();
     const match=cityRows.find(r=>r.name===waitingArea && r.hours);
-    if(match && coords()[0]===match.lat && coords()[1]===match.lon){
-      waitingArea='';enabled=true;render(match,cityLimit());stampArea(match);
+    if(match && cityLimit()!==null && coords()[0]===match.lat && coords()[1]===match.lon){
+      waitingArea='';enabled=true;monitor();render(match,cityLimit());stampArea(match);
     }
     return true;
   }
@@ -238,7 +191,7 @@
       const timer=setTimeout(()=>control.abort(),4500);
       let data;
       try{
-        const first=cityRows.find(r=>fold(r.name)===fold(el('Find').value.trim()))?.name || 'Thanh Xuân';
+        const first=waitingArea||cityRows.find(r=>fold(r.name)===fold(el('Find').value.trim()))?.name || catalog[indexHere()]?.name || 'Thanh Xuân';
         const result=await _k230AuthedFetch('/api/flood/backup?first='+encodeURIComponent(first),{signal:control.signal,cache:'no-store'});
         if(!result.ok)break;
         data=await result.json();
@@ -253,12 +206,13 @@
     }
     if(!valid())return;
     if(waitingArea){
+      clearTimeout(timer);timer=setTimeout(refresh,300000);
       clear('Chưa nhận được dự báo cho '+waitingArea+'. Hãy thử Xem dự báo riêng cho điểm này.');
       waitingArea='';
     }
     cityNotice=have?'Nguồn dự phòng MET Norway · ':'Chưa lấy được dữ liệu từ cả hai nguồn · ';
     drawCity();
-    if(!have && Date.now()>=cityUntil)text('CityTime','Có thể thử lấy trực tiếp bên dưới hoặc mở mô phỏng.');
+    if(!have && Date.now()>=cityUntil)text('CityTime','Chưa có bản tin dự báo mới. Vẫn có thể theo dõi tín hiệu UAV.');
     cityTimer=setTimeout(loadCity,have?Math.max(1000,cityUntil-Date.now()+600):300000);
   }
   async function loadCity(){
@@ -321,7 +275,7 @@
         backupUntil=Date.now()+300000;
         await backup(seq);
       }else{
-        if(waitingArea){waitingArea='';clear('Không tải được điểm đã chọn. Hãy thử lại sau.');}
+        if(waitingArea){waitingArea='';cityNotice='';enabled=true;refresh();}
         cityNotice=(err.name==='Error'?err.message:'Không tải được dự báo')+' · ';
         drawCity();cityTimer=setTimeout(loadCity,900000);
       }
@@ -338,46 +292,10 @@
   el('Sort').onchange=drawCity;
   el('CityRefresh').onclick=loadCity;
   el('Direct').onchange=loadCity;
-  function setDemo(on, resume=true) {
-    ++version;
-    clearTimeout(timer);clearTimeout(expires);pauseDemo();
-    demo=on;waitingArea='';
-    if(on){
-      stopRadar();radarClock=null;
-      const term=fold(el('Find').value.trim());
-      const idx=catalog.findIndex(r=>term?fold(r.name)===term:r.lat===coords()[0]&&r.lon===coords()[1]);
-      if(idx>=0 && (term||enabled))el('District').value=idx;
-      el('Minute').value=0;
-    }
-    stopCity();
-    el('').classList.toggle('testing',on);
-    el('Scenarios').hidden=!on;
-    el('Toggle').setAttribute('aria-expanded',String(on));
-    text('Toggle',on?'Thoát mô phỏng':'Mô phỏng mưa ngập');
-    text('Tag',on?'MÔ PHỎNG · DỮ LIỆU GIẢ LẬP':'THỬ CẢNH BÁO');
-    text('ChartTitle',on?'Mưa mô phỏng · 24 giờ':'Lượng mưa theo giờ · 24 giờ');
-    text('Legend',on?'Ba cột đầu là lượng mưa đặt sẵn. Các giờ còn lại giả định không mưa.':'Mỗi cột đại diện cho một giờ, bắt đầu từ giờ hiện tại.');
-    text('MapLabel',on?'Triều Khúc · Mô phỏng':'Điểm theo dõi');
-    if(on){
-      if(map) {
-        previousView=[map.getCenter(),map.getZoom()];
-        map.setView(trieuKhuc,15,{animate:false});
-      }
-      el('TestLimit').value=el('Limit').checkValidity()?el('Limit').value:'30';
-      displayCase(0);
-    } else {
-      if(map && previousView) map.setView(...previousView,{animate:false});
-      el('Submit').disabled=false;
-      clear('Chưa đánh giá · Bấm Xem dự báo');
-      if (resume) loadCity();
-      if (resume && enabled) refresh();
-    }
-  }
-  el('Toggle').onclick=()=>setDemo(!demo);
   function pin(color, center) {
-    const pair = demo ? [locationDemo().lat,locationDemo().lon] : coords();
+    const pair=coords();
     if (!pair.every(Number.isFinite) || Math.abs(pair[0]) > 90 || Math.abs(pair[1]) > 180) {
-      text('Point', 'Tọa độ chưa hợp lệ');
+      text('Point',pair.every(Number.isNaN)?'Chạm để chọn bãi':'Tọa độ chưa hợp lệ');
       dot?.remove(); dot = null;
       return;
     }
@@ -389,6 +307,7 @@
   }
   function clear(message, center=false) {
     clearTimeout(expires);
+    lot.clear(message);
     text('Alert', message);
     text('Pending', message.startsWith('Chưa đánh giá')
       ? 'Chọn điểm theo dõi rồi bấm Xem dự báo để hiển thị 24 cột lượng mưa.'
@@ -401,7 +320,8 @@
   }
   function changed() {
     version++;waitingArea='';
-    enabled = false;
+    syncInputs();
+    lot.track(null);enabled = false;
     text('MapLabel',cityRows.find(r=>r.lat===coords()[0] && r.lon===coords()[1])?.name || 'Điểm theo dõi');
     if(!demo)drawCity();
     el('Submit').disabled = false;
@@ -420,9 +340,9 @@
     }
     text('Map','');
     map = L.map('rainMap',{scrollWheelZoom:false}).setView([21.03,105.85],12);
-    const tiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{
+    const tiles = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{
       maxZoom:19, referrerPolicy:'strict-origin',
-      attribution:'© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>'
+      attribution:'<a href="https://www.arcgis.com/home/item.html?id=10df2279f9684e4a9f6a7f08febac2a9" target="_blank" rel="noopener">Esri World Imagery</a> · Maxar, Earthstar Geographics, GIS Community'
     });
     const note = el('MapNote').textContent;
     const retry = el('Retry');
@@ -438,8 +358,11 @@
       }
     });
     retry.onclick=()=>{retry.hidden=true; text('MapNote','Đang tải lại…'); tiles.redraw();};
+    const streets=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,referrerPolicy:'strict-origin',attribution:'© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>'});
     tiles.addTo(map);
-    map.on('click',e=>{if(!demo) select(e.latlng.lat,e.latlng.lng);});
+    L.control.layers({'Ảnh vệ tinh':tiles,'Đường phố':streets},null,{collapsed:false,position:'topright'}).addTo(map);
+    lot.putMap(map);
+    map.on('click',e=>{select(e.latlng.lat,e.latlng.lng);enabled=true;refresh()});
   }
   function renderLog() {
     el('Log').replaceChildren();
@@ -463,7 +386,7 @@
     }
     renderLog();
   }
-  function render(data, limit, sample=null, announce=true) {
+  function render(data, limit) {
     const hours = data.hours;
     const validUntil = Math.min(data.fetched+900,hours[0].end)*1000;
     if (hours.length!==24 || validUntil<=Date.now()) throw Error('Dự báo đã hết hạn. Kiểm tra đồng hồ và tải lại.');
@@ -471,11 +394,10 @@
     const sum = total(3), high = sum>=limit;
     const peak = hours.reduce((a,h)=>a.mm>=h.mm?a:h);
     const label = high ? 'Đạt ngưỡng mưa' : 'Dưới ngưỡng mưa';
-    const water = sample && sample.depth>0;
+    const water=false;
     const color = water ? '#b91c40' : high ? '#c05411' : '#087e93';
     text('Pending','');
     text('Alert',high ? 'Nguy cơ ngập do mưa · Kiểm tra thực địa' : 'Dự báo dưới ngưỡng mưa đã chọn');
-    if(sample) text('Alert','MÔ PHỎNG · '+(water?'Còn nước trên mặt đường · ':'')+label.toLowerCase());
     el('Alert').style.setProperty('--ink',color);
     el('Alert').style.setProperty('--tint',water?'#ffe4ea':high?'#fff1df':'#e5f5f7');
     pin(color,true);
@@ -483,7 +405,7 @@
     el('Metrics').replaceChildren();
     for (const [name,value] of [
       ['Mưa '+clock(start)+' – '+clock(hours[2].end),mm(sum)],
-      sample ? ['Độ sâu nước giả lập',sample.depth+' cm'] : ['Xác suất mưa giờ hiện tại',hours[0].chance==null?'Chưa rõ':hours[0].chance+'%'],
+      ['Xác suất mưa giờ hiện tại',hours[0].chance==null?'Chưa rõ':hours[0].chance+'%'],
       ['Tổng 24 giờ',mm(total(24))],
       [peak.mm ? 'Cao nhất '+date(peak.end-3600).slice(5) : 'Cao nhất trong 1 giờ',mm(peak.mm)]]) {
       const line = node('div'); line.append(node('span',name),node('strong',value)); el('Metrics').append(line);
@@ -498,7 +420,7 @@
       col.append(node('b',h.mm),bar,node('span',clock(h.end-3600).slice(0,2)+'h'));
       el('Bars').append(col);
     }
-    if(!sample){
+    {
       const sums=hours.slice(0,22).map((_,i)=>Math.round(hours.slice(i,i+3).reduce((a,h)=>a+h.mm,0)*100)/100);
       const best=sums.indexOf(Math.max(...sums));
       const range=date(hours[best].end-3600).slice(5)+' – '+clock(hours[best+2].end);
@@ -509,14 +431,10 @@
         el('Alert').style.setProperty('--ink','#ac4707');el('Alert').style.setProperty('--tint','#fff1df');
       }
     }
-    if(sample) {
-      [...el('Bars').children].forEach((c,i)=>{c.lastChild.textContent='+'+i+'h';c.title='Giờ thứ '+(i+1)+' · '+mm(hours[i].mm);});
-      el('Metrics').children[0].firstChild.textContent='Tổng kịch bản 3 giờ';
-      el('Metrics').children[3].firstChild.textContent='Mưa lớn nhất trong 1 giờ';
-      text('Stamp',locationDemo().name+' · '+sample.name+' · Ngưỡng thử '+mm(limit)+' trong 3 giờ. Không ghi lịch sử thật.');
-
-      return;
-    }
+    const source=data.source||'Open-Meteo';
+    lot.set({name:catalog[indexHere()]?.name||coords().map(v=>v.toFixed(4)).join(', '),
+      label:source+(data.updated?' · Bản tin '+date(data.updated):' · Tải '+date(data.fetched)),
+      start,until:validUntil,rain:hours.slice(0,3).map(h=>h.mm),limit,flow:12});
     remember({t:data.received||data.fetched,lat:data.lat,lon:data.lon,sum,limit,label,source:data.source||'Open-Meteo'});
     if (high) showToast('Mưa dự báo '+mm(sum)+' trong 3 giờ. Cần kiểm tra nguy cơ ngập.','warning');
     clearTimeout(expires);
@@ -539,7 +457,7 @@
   }
   async function refresh() {
     if (demo || !active() || !enabled || !el('Form').checkValidity()) return;
-    clearTimeout(timer);
+    monitor();clearTimeout(timer);
     const request = ++version;
     const [lat,lon] = coords(), limit=el('Limit').valueAsNumber;
     el('Submit').disabled=true;
@@ -552,7 +470,7 @@
       if(hit&&Date.now()<cityUntil&&direct===(citySource==='Open-Meteo trực tiếp')){
         render(hit,limit);stampArea(hit);return;
       }
-      if(!direct && cityNotice && (cityNotice.startsWith('Đang cập nhật')||cityNotice.includes('đang tải'))){
+      if(cityNotice && (cityNotice.startsWith('Đang cập nhật')||cityNotice.includes('đang tải'))){
         const pending=catalog.find(r=>r.lat===lat&&r.lon===lon);
         if(pending){waitingArea=pending.name;clear('Đang cập nhật dự báo '+waitingArea+'…');return;}
       }
@@ -584,12 +502,12 @@
   }
   el('Form').addEventListener('input',changed);
   el('Form').addEventListener('submit',e=>{e.preventDefault();enabled=true;refresh();});
-  el('Local').onclick=()=>select(...trieuKhuc);
+  el('Local').onclick=()=>{select(...trieuKhuc);enabled=true;refresh()};
   el('GPS').onclick=()=>{
     if (!apState.connected || apState.is_mock || !apState.link_alive || !apState.navigation_ready ||
         Date.now()-apLastTelemetry>3000 || !_apIsValidCoord(apState.lat,apState.lon))
       return showToast('Cần GPS 3D và vị trí UAV thật vừa cập nhật. Bạn có thể chọn điểm trên bản đồ.','warning');
-    select(Number(apState.lat),Number(apState.lon));
+    select(Number(apState.lat),Number(apState.lon));enabled=true;refresh();
   };
   el('CSV').onclick=()=>{
     const csv=['Gio VN,Vi do,Kinh do,Mua 3h (mm),Nguong (mm),Danh gia,Nguon',
@@ -606,7 +524,8 @@
   window.dsmartRainTab=tab=>{
     version++;clearTimeout(timer);clearTimeout(expires);
     stopCity();
-    if (demo) setDemo(false,false);
+
+    lot.active(tab==='flood');sky(tab==='flood');
     if (tab!=='flood'){stopRadar();radarClock=null;return;}
     if (owner!==appState.user.username) {
       owner=appState.user.username; key='dsmart.rain.v1.'+owner;
@@ -620,7 +539,10 @@
       } catch {}
     }
     fitRainScreen();
-    initMap();renderLog();loadCity();
+    initMap();renderLog();
+    syncInputs();
+    text('MapLabel',catalog[indexHere()]?.name||'Điểm theo dõi');
+    loadCity();
     if(enabled) refresh();else changed();
   };
   document.addEventListener('visibilitychange',()=>{

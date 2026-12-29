@@ -2385,6 +2385,7 @@
 
     async function handleEsp32RfJsonObject(obj) {
       if (!obj || typeof obj !== 'object') return;
+      if(obj.type==='scan'){window.dsmartScanRx?.(obj);return;}
       if(obj.type==='fc'){readParkingFc(obj,'rf');return;}
       if (obj.type === 'status') {
         if (obj.radio_ready === false) {

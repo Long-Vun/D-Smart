@@ -15,3 +15,11 @@ RF_E01_ENABLED = False
 FC_RX_ENABLED = True
 FC_SYSID = 1
 FC_BAUD = 57600
+
+# Spatial E01 packets, types 5 and 6, require a matching receiver.
+RF_SCAN_ENABLED = True
+# Enable approximate geographic projection only after verifying the camera calibration,
+# downward optical axis and flat ground at home altitude. Otherwise use image coordinates.
+SCAN_FLAT_NADIR = False
+SCAN_HFOV_DEG = 0
+SCAN_TOP_DEG = None

@@ -1,0 +1,69 @@
+#rain #lot{padding:16px}
+#lotStage{position:relative;isolation:isolate;background:radial-gradient(ellipse at 50% 40%,#30526a,#0e2237 80%);min-height:396px;overflow:hidden;border-radius:15px;color:white}
+#lotView,#lotView canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
+.lotTop,.lotTools,#lotTip{position:absolute;display:flex;gap:6px;align-items:center;left:12px;top:12px;font:bold 11px system-ui;pointer-events:none}
+#lotBadge,.lotTop span{background:#0b1d32cd;padding:6px 10px;border-radius:7px;color:#83f4e1}
+.lotTop span{color:white}
+.lotTools{bottom:12px;top:auto;pointer-events:auto}
+#rain .lotTools button{background:#152e46ed;color:#e4f7ff;border:1px solid #46627a;font-size:12px;min-height:32px;padding:6px 10px}
+#rain .lotTools button:hover{background:#026c80}
+#lotTip{left:auto;top:auto;right:14px;bottom:20px;color:#b4cee0}
+.lotGrid,.skyGrid{display:grid;grid-template-columns:minmax(0,1fr) 254px;gap:15px}
+#lotWarning{padding:9px 13px;margin:12px 0;background:#eef4f8;font-weight:650;color:#355067;border-radius:9px}
+#lotWarning[data-state=wet]{background:#ffe4d9;color:#9c3212}
+#lotWarning[data-state=demo]{background:#f0ebff;color:#5840a1}
+#lotStats{padding:16px;background:#f2f7fa;border-radius:14px}
+#lotValue{font:bold 33px system-ui;letter-spacing:-1px;margin:4px 0 13px}
+#lotRows>div{margin:10px 0;font-size:12px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:5px}
+#lotRows i{flex-basis:100%;height:6px;background:#dce5ed;border-radius:6px;overflow:hidden}
+#lotRows em{height:100%;display:block}
+#lotCars{border-top:1px solid #cbdce4;font-size:14px;padding-top:10px;font-weight:700;line-height:1.55}
+#lotTrack{display:flex;align-items:center;gap:14px;margin-top:12px;font-size:13px}
+#lotTrack input{width:auto;flex:1;min-width:45px;accent-color:#007a86;margin:0}
+#rain #lotPlace{border:1px solid #bdcfd9;border-radius:9px;padding:9px;max-width:100%;background:white;margin-left:auto;font-size:14px}
+#rain #lotSource{color:#006881;font-weight:650}
+#sky summary{font-weight:700;cursor:pointer}
+.skyGrid{grid-template-columns:1fr 1fr;margin-top:14px}
+#skyImage{position:relative;aspect-ratio:5/3;background:#12273d;border-radius:10px;overflow:hidden}
+#skyImage span{position:absolute;top:50%;left:50%;transform:translate(-4px,-50%);color:white;text-shadow:1px 1px 3px black;font-size:12px}
+#skyImage span:before{content:'';display:inline-block;background:#ff7735;width:9px;height:9px;border:1px solid white;border-radius:50%;margin-right:4px}
+#skyImage:has(img[hidden]) span,#rain.testing #sky,#rain.testing #lotPlace{display:none}
+#skyPic{width:100%;height:100%;object-fit:fill}
+#skyAgain{margin-top:9px}
+@media(max-width:1030px){.lotGrid,.skyGrid{grid-template-columns:1fr}#lotStage{min-height:365px}#lotStats{padding:12px}}
+@media(max-width:600px){#rain #lot{padding:9px}#lotStage{min-height:300px}#lotTip{display:none}#lotTrack{gap:6px;font-size:11px}#rain #lotPlace{margin:0}#rain .lotTools button{padding:4px 8px}}
+
+#lotCoords{display:flex;flex-wrap:wrap;align-items:end;gap:9px;margin-top:10px}
+#rain #lotCoords label{flex:1 1 140px}
+#lotLive{margin:12px 0 0;padding:10px 12px;border-radius:10px;color:#00605c;background:#e3f7f4;font-weight:700}
+#lotTrack[hidden],#lotLive[hidden],#rain.testing #lotCoords{display:none!important}
+#rain #lotWarning{font-size:13px}
+#rain #lotStage{min-height:425px}
+@media(max-width:600px){#rain #lotStage{min-height:285px}#rain #lotCoords button{flex:auto}#lotTop{font-size:9px}}
+#rain .lotGrid{grid-template-columns:minmax(0,1fr) minmax(0,1fr);margin-top:12px}
+#rain #lotStage{min-height:0;aspect-ratio:1.55;margin-top:10px}
+#rain #lotPanel{padding:14px;border-radius:14px;background:#f0f6fa;min-width:0}
+#rain #lotStatus{padding:14px 0;font-weight:700;line-height:1.5}
+#rain #lotMapBox{min-width:0}
+#rain #rainMap{height:382px}
+#rain #lotStage[hidden],#lotTools[hidden]{display:none!important}
+#lotList{max-height:136px;overflow:auto;font:12px/1.9 monospace;color:#174562}
+#lotList div{border-bottom:1px solid #d0dfe8}
+#rain #lotLive.raining{background:#d7ebff;color:#123c8b}
+#rain #lotWarning:empty{display:none}
+#rain #lotStation{display:flex;flex-wrap:wrap;gap:7px}
+#rain #lot summary{cursor:pointer;color:#006a73;font-weight:600;margin-top:9px}
+#rain #lotMapBox .box{padding:9px}
+#rain #lot .leaflet-control-zoom a{padding:0;font-size:20px}
+#rain .rainGrid{grid-template-columns:1fr}
+#rain #lotView canvas{width:100%;height:100%}
+@media(max-width:1000px){#rain .lotGrid{grid-template-columns:minmax(0,1fr)}#rain #rainMap{height:290px}}
+
+#rain #rainMap .leaflet-control-layers-selector{width:auto;min-height:0;display:inline;margin:0 4px 3px 0}
+#rain #rainMap .leaflet-control-layers label{display:block;font-size:11px}
+#rain #rainMap .leaflet-control-layers{padding:6px 9px}
+#rain #rainMap .leaflet-control-attribution{font:10px/1.4 sans-serif}
+#rain #rainMap .leaflet-control-attribution a{font-size:10px}
+#rain #lot .lotTools button{min-height:28px;padding:4px 6px}
+#rain #lot #lotView canvas{width:100%;height:100%}
+#rain #lotStage[hidden],#rain #lotTools[hidden],#rain label[hidden]{display:none!important}

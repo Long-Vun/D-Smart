@@ -133,6 +133,47 @@ void emitFcMonitor(const uint8_t* b) {
   Serial.println("}");
 }
 
+// Types 5/6: exact-frame GPS and up to 64 image detections. Drop incomplete scans.
+void receiveScan(const uint8_t* b) {
+  static uint8_t head[16], cars[64][5], next;
+  static bool openFrame=false;
+  static uint32_t since=0;
+  if(b[2]==5){
+    openFrame=b[4]<=64;
+    if(!openFrame)return;
+    memcpy(head,b,16);
+    next=0;since=millis();
+  } else {
+    if(!openFrame || millis()-since>1000 || b[3]!=head[3] || b[4]!=next || b[5]!=head[4]){
+      openFrame=false;return;
+    }
+    for(int j=0;j<2 && next<head[4];j++,next++)memcpy(cars[next],b+6+j*5,5);
+  }
+  if(next!=head[4])return;
+  openFrame=false;
+  int32_t lat,lon;
+  memcpy(&lat,head+5,4);memcpy(&lon,head+9,4);
+  Serial.print("{\"type\":\"scan\",\"crc_ok\":true,\"width\":640,\"height\":360,\"frame_id\":");
+  Serial.print(head[3]);Serial.print(",\"fc_monitor\":{\"heartbeat\":true");
+  printFcNumber("lat_e7",true,lat);printFcNumber("lon_e7",true,lon);
+  Serial.print("}");
+  if(read_u16_le(head+14)){
+    Serial.print(",\"scan_geo\":{\"span_m\":");Serial.print(read_u16_le(head+14)/10.0f,1);
+    Serial.print(",\"top_deg\":");Serial.print(head[13]*360.0f/256,2);Serial.print("}");
+  }
+  Serial.print(",\"vehicles\":[");
+  for(uint8_t i=0;i<next;i++){
+    if(i)Serial.print(",");
+    Serial.print("{\"bbox\":[");
+    for(int j=0;j<4;j++){
+      if(j)Serial.print(",");
+      Serial.print((j%2?360:640)*cars[i][j]/255.0f,2);
+    }
+    Serial.print("],\"confidence\":");Serial.print(cars[i][4]/255.0f,3);Serial.print("}");
+  }
+  Serial.println("]}");
+}
+
 void processBinaryFrame(const uint8_t* buf) {
   if (buf[0] != E01_SYNC_0 || buf[1] != E01_SYNC_1) {
     crcErrCount++;
@@ -150,6 +191,7 @@ void processBinaryFrame(const uint8_t* buf) {
     Serial.println("}");
     return;
   }
+  if (buf[2]==5 || buf[2]==6) { receiveScan(buf); return; }
   if (buf[2] == 4) { emitFcMonitor(buf); return; }
   if (buf[2] < 1 || buf[2] > 3) return;
   rxOkCount++;

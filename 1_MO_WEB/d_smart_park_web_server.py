@@ -1440,6 +1440,9 @@ def create_web_app(
         return not _is_cloud_deploy_mode()
 
     def _security_headers_dict(request: Optional[Request] = None) -> Dict[str, str]:
+        import re as _re
+        gauge = os.environ.get("DSMART_RAIN_ORIGIN", "").strip().rstrip("/")
+        allowed_gauge = " "+gauge if _re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?",gauge) else ""
         hdrs: Dict[str, str] = {
             "X-Content-Type-Options": "nosniff",
             "X-Frame-Options": "DENY",
@@ -1453,7 +1456,7 @@ def create_web_app(
                 "font-src 'self' https://fonts.gstatic.com data:; "
                 "img-src 'self' data: blob: https://*.google.com https://*.googleapis.com https://server.arcgisonline.com https://tile.openstreetmap.org https://tilecache.rainviewer.com https://unpkg.com; "
                 "media-src 'self' blob: data:; "
-                "connect-src 'self' blob: data: ws: wss: https://nominatim.openstreetmap.org https://api.open-meteo.com https://api.rainviewer.com; "
+                "connect-src 'self' blob: data: ws: wss: https://nominatim.openstreetmap.org https://api.open-meteo.com https://api.rainviewer.com https://gibs.earthdata.nasa.gov" + allowed_gauge + "; "
                 "worker-src 'self' blob:; "
                 "frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
             ),
@@ -3072,6 +3075,8 @@ def create_web_app(
         scene_guard = payload.get("scene_guard") if isinstance(payload.get("scene_guard"), dict) else None
         raw_json_size = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         telemetry_pkt = {
+            "scan_geo": payload.get("scan_geo") if isinstance(payload.get("scan_geo"),dict) else None,
+            "detector_ok": payload.get("detector_ok"),
             "fc_monitor": payload.get("fc_monitor") if isinstance(payload.get("fc_monitor"),dict) else None,
             "schema": "dsmart.k230.edge.telemetry.v1",
             "board_id": str(payload.get("board_id") or "canmv-k230-mini-01"),

@@ -3564,7 +3564,7 @@ def connect_k230_network(wait_forever=False, max_attempts=0):
 class ParkingFcRx:
     """Passive MAVLink reader. No UART TX mapping, outbound frames or command handling."""
     # message: (CRC extra, minimum untruncated size)
-    spec = {0:(50,9), 1:(124,31), 24:(24,30), 33:(104,28), 242:(104,52)}
+    spec = {0:(50,9), 1:(124,31), 24:(24,30), 30:(39,28), 33:(104,28), 242:(104,52)}
     def __init__(self, sysid=1):
         self.sysid=sysid
         self.buf=b""
@@ -3659,6 +3659,8 @@ class ParkingFcRx:
                 value=st.unpack("<H",data[14:16])[0]
             elif mid==24:
                 value=(data[28],)+st.unpack("<ii",data[8:16])
+            elif mid==30:
+                value=st.unpack("<fff",data[4:16])
             elif mid==33:
                 lat,lon,msl,rel=st.unpack("<iiii",data[4:20])
                 value=(lat,lon,rel)
@@ -3704,6 +3706,58 @@ class ParkingFcRx:
         return body+st.pack("<H",e01_crc16_ccitt(body))
 
 
+def scan_geometry(fc, now, config):
+    # Opt-in only. Nadir camera, flat ground at the home elevation.
+    import math
+    if not getattr(config,"SCAN_FLAT_NADIR",False):
+        return None
+    att=fc.get(30,now,0.6)
+    pos=fc.get(33,now,1.2)
+    snap=fc.snapshot(now)
+    if not att or not pos or not snap["armed"] or snap["rel_dm"] is None:
+        return None
+    roll,pitch,yaw=att
+    hfov=getattr(config,"SCAN_HFOV_DEG",0)
+    offset=getattr(config,"SCAN_TOP_DEG",None)
+    if not (isinstance(hfov,(int,float)) and 10<hfov<145 and isinstance(offset,(int,float)) and -360<=offset<=360):
+        return None
+    if not (abs(roll)<0.05236 and abs(pitch)<0.05236 and abs(yaw)<=3.15 and 30<=snap["rel_dm"]<=1500):
+        return None
+    span=2*(snap["rel_dm"]/10)*math.tan(hfov*math.pi/360)
+    if not 2<span<500:
+        return None
+    return {"span_m":round(span,2),"top_deg":(yaw*180/math.pi+offset+360)%360}
+
+
+def scan_frames(packet, seq):
+    # 18 bytes, CRC16. Header includes the GPS for this exact scan, never reuse last FC GPS.
+    try:
+        import ustruct as st
+    except ImportError:
+        import struct as st
+    fc=packet.get("fc_monitor") or {}
+    if not fc.get("heartbeat") or fc.get("lat_e7") is None or fc.get("lon_e7") is None:
+        return
+    if not packet.get("scene_guard",{}).get("is_parking_lot",False) or packet.get("detector_ok") is not True:
+        return
+    items=packet.get("vehicles",[])
+    if len(items)>64 or packet.get("width")!=640 or packet.get("height")!=360:
+        return
+    geo=packet.get("scan_geo") or {}
+    def seal(body):
+        return body+st.pack("<H",e01_crc16_ccitt(body))
+    def norm(x):
+        return max(0,min(255,int(round(x*255))))
+    yield seal(st.pack("<BBBBBiiBH",170,85,5,seq,len(items),fc["lat_e7"],fc["lon_e7"],
+                       round(geo.get("top_deg",0)*256/360)%256,round(geo.get("span_m",0)*10)))
+    for start in range(0,len(items),2):
+        body=bytes([170,85,6,seq,start,len(items)])
+        for v in items[start:start+2]:
+            l,t,r,b=v["bbox"]
+            body+=bytes([norm(l/640),norm(t/360),norm(r/640),norm(b/360),norm(v["confidence"])])
+        yield seal(body+bytes(16-len(body)))
+
+
 class ParkingUplink:
     """Camera thread owns RF. The network thread takes only the latest snapshots."""
     def __init__(self, url, key):
@@ -3712,6 +3766,7 @@ class ParkingUplink:
         self.online = False
         self.jpeg = self.stats = None
         self.fc = None
+        self.scan_seq=0
         self.next_rf = 0
         self.next_log = 0
         self.failed = 0
@@ -3719,6 +3774,7 @@ class ParkingUplink:
     def publish(self, packet, now, radio):
         if self.fc:
             packet["fc_monitor"]=self.fc.snapshot(now)
+            packet["scan_geo"]=scan_geometry(self.fc,now,_local)
         if radio and radio.ready and now >= self.next_rf:
             self.next_rf = now + RF_E01_LIVE_INTERVAL_SEC
             scanning = OPERATING_MODE=="parking_rf" or not (CONTROL_STATE["stream"] or CONTROL_STATE["telemetry"])
@@ -3727,6 +3783,14 @@ class ParkingUplink:
                 fc_ok=radio.send_packet_bytes(self.fc.pack(packet["fc_monitor"]))
                 if now>=self.next_log:
                     print("[FC RX] heartbeat=%s E01 ACK=%s" % (packet["fc_monitor"]["heartbeat"],fc_ok))
+            if ok and self.fc and packet.get("detector_ok") and getattr(_local,"RF_SCAN_ENABLED",True):
+                self.scan_seq=(self.scan_seq+1)%256
+                try:
+                    for piece in scan_frames(packet,self.scan_seq):
+                        if not radio.send_packet_bytes(piece):
+                            break
+                except Exception as error:
+                    print("[SCAN] drop",type(error).__name__)
             if not ok:
                 self.failed += 1
             if now >= self.next_log:
@@ -4401,6 +4465,7 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
                         mode="stream_and_telemetry" if parking else OPERATING_MODE,
                     )
                     pkt["scene_guard"] = scene_guard
+                    pkt["detector_ok"] = bool(car_runner.ready and is_parking_scene)
                     if rtsp_active:
                         pkt["rtsp_url"] = rtsp_streamer.rtsp_url
                         pkt["board_ip"] = board_ip or ""
