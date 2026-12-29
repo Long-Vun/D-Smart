@@ -3575,11 +3575,13 @@ class ParkingFcRx:
         try:
             from machine import FPIOA, UART
             fp=FPIOA()
+            # CanMV v1.8 requires both UART2 TXD & RXD mapped in FPIOA; IO11 stays unwired and never written.
+            fp.set_function(11,FPIOA.UART2_TXD)
             fp.set_function(12,FPIOA.UART2_RXD)
             self.uart=UART(UART.UART2,baud)
-            print("[FC RX] UART2 IO12 baud=%d SYS=%d" % (baud,self.sysid))
+            _k230_boot_log("[FC RX] UART2 IO12 (TX11 idle) baud=%d SYS=%d" % (baud,self.sysid))
         except Exception as error:
-            print("[FC RX] UART unavailable",error)
+            _k230_boot_log("[FC RX] UART unavailable: %s" % error)
 
     def poll(self,now):
         if self.uart is None:

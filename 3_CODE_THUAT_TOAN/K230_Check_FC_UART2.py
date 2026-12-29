@@ -3,6 +3,7 @@
 # Keep propellers off and FC disarmed. Restart board to restore main.py.
 import time
 
+TX_PIN = 11  # CanMV v1.8 requires UART2_TXD mapped in FPIOA; keep IO11 unwired
 RX_PIN = 12
 BAUDS = (57600, 115200, 38400)
 
@@ -43,6 +44,7 @@ def inspect(buf, previous=0):
 def scan(rate):
     from machine import FPIOA, UART
     fp = FPIOA()
+    fp.set_function(TX_PIN, FPIOA.UART2_TXD)
     fp.set_function(RX_PIN, FPIOA.UART2_RXD)
     uart = UART(UART.UART2, rate)
     total = 0
