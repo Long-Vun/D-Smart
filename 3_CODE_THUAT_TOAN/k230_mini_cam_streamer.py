@@ -1808,19 +1808,21 @@ class K230E01Transmitter:
             self._reg_write(0x07, 0x70)
             self._cmd(0xE1)
             self._cmd(0xA0, pkt_bytes[:18])  # W_TX_PAYLOAD
+            # Hold CE=1 until TX_DS/MAX_RT completes (E01-2G4M27SX PA/LNA requires CE active during TX)
             self.ce.value(1)
-            self._sleep_us(30)
-            self.ce.value(0)
             ok = False
-            for _ in range(60):
-                st = self._reg_read(0x07)
-                if st & 0x20:  # TX_DS
-                    ok = True
-                    break
-                if st & 0x10:  # MAX_RT
-                    self._cmd(0xE1)
-                    break
-                self._sleep_us(1000)
+            try:
+                for _ in range(60):
+                    st = self._reg_read(0x07)
+                    if st & 0x20:  # TX_DS
+                        ok = True
+                        break
+                    if st & 0x10:  # MAX_RT
+                        self._cmd(0xE1)
+                        break
+                    self._sleep_us(1000)
+            finally:
+                self.ce.value(0)
             self._reg_write(0x07, 0x70)
             if ok:
                 self.sent_packets += 1
