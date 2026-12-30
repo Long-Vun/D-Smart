@@ -93,3 +93,55 @@ class ParkingTests(unittest.TestCase):
             net.assert_not_called()
             self.assertEqual(tx.send_live.call_count,2)
             self.assertTrue(all(c.kwargs['chn']==2 for c in sensor.snapshot.call_args_list))
+
+    def test_dual_cloud_and_local_mirror_independent(self):
+        # 1) Primary (Cloud) and Mirror (Local) run on independent loops with separate buffers
+        up = k.ParkingUplink('https://cloud.invalid', 'cloud-k', 'http://10.50.0.11:8000', 'local-k')
+        raw_cloud, raw_local = Mock(), Mock()
+        raw_local.push_jpeg.side_effect = [OSError('local down')]
+
+        def fake_fetch(url, key=None):
+            return {'control': {'version': 1, 'stream_enabled': True, 'telemetry_enabled': True}}
+
+        def wait_primary(ms):
+            up.live = False
+
+        with patch.object(k, 'connect_k230_network', return_value='10.50.0.202'), \
+             patch.object(k, 'fetch_control_from_web_server', side_effect=fake_fetch), \
+             patch.object(k, '_KeepAliveRawStreamClient', return_value=raw_cloud), \
+             patch.object(k, '_k230_wifi_still_up', return_value=True), \
+             patch.object(k, 'post_json_to_web_server') as post_c, \
+             patch.object(k.time, 'sleep_ms', wait_primary, create=True), \
+             patch.object(k.time, 'ticks_ms', return_value=0, create=True), \
+             patch.object(k.time, 'ticks_diff', return_value=0, create=True):
+            up.stats = {'frame_id': 1, 'state_changed': True}
+            up.jpeg = b'jpg-cloud'
+            up.work()
+            raw_cloud.push_jpeg.assert_called_once_with(b'jpg-cloud')
+            post_c.assert_called_once_with('https://cloud.invalid', '/api/k230/telemetry', {'frame_id': 1, 'state_changed': True}, 'cloud-k')
+
+        # 2) Mirror works independently even when primary (Cloud) is offline (no Internet)
+        up2 = k.ParkingUplink('https://cloud.invalid', 'cloud-k', 'http://10.50.0.11:8000', 'local-k')
+
+        def wait_mirror(ms):
+            up2.live = False
+
+        with patch.object(k, 'fetch_control_from_web_server', side_effect=fake_fetch), \
+             patch.object(k, '_KeepAliveRawStreamClient', return_value=raw_local), \
+             patch.object(k, '_k230_wifi_still_up', return_value=True), \
+             patch.object(k, 'post_json_to_web_server') as post_l, \
+             patch.object(k.time, 'sleep_ms', wait_mirror, create=True), \
+             patch.object(k.time, 'ticks_ms', return_value=0, create=True), \
+             patch.object(k.time, 'ticks_diff', return_value=0, create=True):
+            up2.mirror_stats = {'frame_id': 9}
+            up2.mirror_jpeg = b'jpg-local'
+            raw_local.push_jpeg.side_effect = None
+            up2.work_mirror()
+            raw_local.push_jpeg.assert_called_once_with(b'jpg-local')
+            post_l.assert_called_once_with('http://10.50.0.11:8000', '/api/k230/telemetry', {'frame_id': 9}, 'local-k')
+
+        # 3) start() spawns two independent threads when mirror is configured
+        with patch.dict(k.__dict__, {'OPERATING_MODE': 'parking_dual'}), \
+             patch('_thread.start_new_thread') as thr:
+            up.start()
+            self.assertEqual(thr.call_count, 2)

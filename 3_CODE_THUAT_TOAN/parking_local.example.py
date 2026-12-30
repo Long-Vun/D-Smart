@@ -23,3 +23,7 @@ RF_SCAN_ENABLED = True
 SCAN_FLAT_NADIR = False
 SCAN_HFOV_DEG = 0
 SCAN_TOP_DEG = None
+
+# Optional second target to mirror video + telemetry simultaneously (e.g., PC local server alongside Cloud).
+MIRROR_WEB_SERVER_URL = ""  # e.g. "http://10.50.0.11:8000"
+MIRROR_DEVICE_KEY = "K230-EDGE-KEY-2026"

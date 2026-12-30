@@ -60,6 +60,8 @@ WIFI_PROFILES = []
 STANDALONE_BOOT_DELAY_MS = 1500               # Chờ ổn định nguồn BEC 5V UAV & chip Wi-Fi K230 khi cấp nguồn độc lập
 STANDALONE_RETRY_WIFI = True                  # Tự động thử lại Wi-Fi liên tục khi khởi động trên nguồn UAV (không bỏ cuộc sau 1 lần!)
 DEVICE_KEY = ""
+MIRROR_WEB_SERVER_URL = ""
+MIRROR_DEVICE_KEY = ""
 BOARD_ID = "canmv-k230-mini-01"
 
 # Chế độ mặc định: "stream_and_telemetry" | "hybrid_event" | "telemetry_only" | "raw_mjpeg"
@@ -147,6 +149,8 @@ if _local is not None:
     WIFI_PASSWORD = _local.WIFI_PASSWORD
     WEB_SERVER_URL = _local.WEB_SERVER_URL.strip().rstrip("/")
     DEVICE_KEY = _local.DEVICE_KEY.strip()
+    MIRROR_WEB_SERVER_URL = str(getattr(_local, "MIRROR_WEB_SERVER_URL", "") or "").strip().rstrip("/")
+    MIRROR_DEVICE_KEY = str(getattr(_local, "MIRROR_DEVICE_KEY", "") or "").strip() or DEVICE_KEY
     OPERATING_MODE = getattr(_local, "OPERATING_MODE", OPERATING_MODE)
     MAVLINK_UART_BAUD = getattr(_local, "MAVLINK_UART_BAUD", MAVLINK_UART_BAUD)
     BOARD_ID = getattr(_local, "BOARD_ID", BOARD_ID)
@@ -3760,11 +3764,18 @@ def scan_frames(packet, seq):
 
 class ParkingUplink:
     """Camera thread owns RF. The network thread takes only the latest snapshots."""
-    def __init__(self, url, key):
-        self.url, self.key = url, key
+    def __init__(self, url, key, mirror_url="", mirror_key=""):
+        self.url, self.key = (url or "").strip().rstrip("/"), key
+        m_url = (mirror_url or "").strip().rstrip("/")
+        if m_url == self.url:
+            m_url = ""
+        self.mirror_url = m_url
+        self.mirror_key = (mirror_key or "").strip() or key
         self.live = True
         self.online = False
+        self.mirror_online = False
         self.jpeg = self.stats = None
+        self.mirror_jpeg = self.mirror_stats = None
         self.fc = None
         self.scan_seq=0
         self.next_rf = 0
@@ -3798,14 +3809,21 @@ class ParkingUplink:
                 print("[PARK] E01 ACK=%s failed=%d IP=%s" % (ok,self.failed,self.online))
         if self.online and CONTROL_STATE["telemetry"]:
             self.stats = packet
+        if self.mirror_online and CONTROL_STATE["telemetry"]:
+            self.mirror_stats = packet
 
     def offline(self):
         self.online = False
         self.stats = self.jpeg = None
 
+    def offline_mirror(self):
+        self.mirror_online = False
+        self.mirror_stats = self.mirror_jpeg = None
+
     def work(self):
         raw = _KeepAliveRawStreamClient(self.url, self.key)
-        last_control = last_link = time.ticks_ms()
+        is_cloud = _is_cloud_url(self.url)
+        last_control = last_link = last_tel = time.ticks_ms()
         try:
             while self.live:
                 try:
@@ -3816,38 +3834,42 @@ class ParkingUplink:
                         if not self.live:
                             break
                         # Read the server selection BEFORE queueing any video on (re)connect.
-                        initial=fetch_control_from_web_server(self.url)
+                        initial = fetch_control_from_web_server(self.url, self.key)
                         if not initial or not initial.get("control"):
                             raise OSError("cannot read parking mode")
                         apply_control_from_response(initial)
                         self.online = True
-                        last_link = time.ticks_ms()
+                        last_link = last_control = last_tel = time.ticks_ms()
                         print("[PARK] IP online")
                     now = time.ticks_ms()
                     if time.ticks_diff(now,last_link) >= 1500:
                         last_link = now
                         if not _k230_wifi_still_up():
                             raise OSError("network disconnected")
-                    packet = self.stats
-                    if packet is not None and CONTROL_STATE["telemetry"]:
-                        post_json_to_web_server(self.url,"/api/k230/telemetry",packet,self.key)
-                        if self.stats is packet:
-                            self.stats = None
-                        last_control = time.ticks_ms()
+                    did_io = False
                     frame = self.jpeg
                     if frame is not None and CONTROL_STATE["stream"] and self.live:
                         raw.push_jpeg(frame)
                         if self.jpeg is frame:
                             self.jpeg = None
+                        did_io = True
+                    packet = self.stats
+                    tel_due = (not is_cloud) or (not self.mirror_url) or bool(packet and packet.get("state_changed")) or (time.ticks_diff(time.ticks_ms(), last_tel) >= 500)
+                    if packet is not None and CONTROL_STATE["telemetry"] and tel_due:
+                        post_json_to_web_server(self.url,"/api/k230/telemetry",packet,self.key)
+                        if self.stats is packet:
+                            self.stats = None
+                        last_control = last_tel = time.ticks_ms()
+                        did_io = True
                     if time.ticks_diff(time.ticks_ms(),last_control) >= 2500:
                         last_control = time.ticks_ms()
-                        fetch_control_from_web_server(self.url)
+                        fetch_control_from_web_server(self.url, self.key)
                     if not CONTROL_STATE["stream"]:
                         self.jpeg = None
                         raw.close()
                     if not CONTROL_STATE["telemetry"]:
                         self.stats = None
-                    time.sleep_ms(20)
+                    time.sleep_ms(1 if did_io else 5)
                 except Exception as err:
                     self.offline()
                     raw.close()
@@ -3857,13 +3879,77 @@ class ParkingUplink:
             self.offline()
             raw.close()
 
+    def work_mirror(self):
+        mirror_raw = _KeepAliveRawStreamClient(self.mirror_url, self.mirror_key)
+        last_control = last_link = time.ticks_ms()
+        try:
+            while self.live:
+                try:
+                    if not self.mirror_online:
+                        if self.url and self.key:
+                            if not _k230_wifi_still_up():
+                                time.sleep_ms(500)
+                                continue
+                        elif not connect_k230_network(wait_forever=False,max_attempts=1):
+                            time.sleep_ms(2000)
+                            continue
+                        if not self.live:
+                            break
+                        initial = fetch_control_from_web_server(self.mirror_url, self.mirror_key)
+                        if not initial or not initial.get("control"):
+                            raise OSError("cannot read mirror parking mode")
+                        if not self.online:
+                            apply_control_from_response(initial)
+                        self.mirror_online = True
+                        last_link = last_control = time.ticks_ms()
+                        print("[PARK] Mirror IP online")
+                    now = time.ticks_ms()
+                    if time.ticks_diff(now,last_link) >= 1500:
+                        last_link = now
+                        if not _k230_wifi_still_up():
+                            raise OSError("network disconnected")
+                    did_io = False
+                    frame = self.mirror_jpeg
+                    if frame is not None and CONTROL_STATE["stream"] and self.live:
+                        mirror_raw.push_jpeg(frame)
+                        if self.mirror_jpeg is frame:
+                            self.mirror_jpeg = None
+                        did_io = True
+                    packet = self.mirror_stats
+                    if packet is not None and CONTROL_STATE["telemetry"]:
+                        post_json_to_web_server(self.mirror_url,"/api/k230/telemetry",packet,self.mirror_key)
+                        if self.mirror_stats is packet:
+                            self.mirror_stats = None
+                        last_control = time.ticks_ms()
+                        did_io = True
+                    if (not self.online) and time.ticks_diff(time.ticks_ms(),last_control) >= 2500:
+                        last_control = time.ticks_ms()
+                        fetch_control_from_web_server(self.mirror_url, self.mirror_key)
+                    if not CONTROL_STATE["stream"]:
+                        self.mirror_jpeg = None
+                        mirror_raw.close()
+                    if not CONTROL_STATE["telemetry"]:
+                        self.mirror_stats = None
+                    time.sleep_ms(1 if did_io else 5)
+                except Exception as err:
+                    self.offline_mirror()
+                    mirror_raw.close()
+                    print("[PARK] Mirror retry:",type(err).__name__)
+                    time.sleep_ms(3000)
+        finally:
+            self.offline_mirror()
+            mirror_raw.close()
+
     def start(self):
-        if OPERATING_MODE == "parking_rf" or not self.url or not self.key:
+        if OPERATING_MODE == "parking_rf" or not ((self.url and self.key) or (self.mirror_url and self.mirror_key)):
             print("[PARK] RF only")
             return
         try:
             import _thread
-            _thread.start_new_thread(self.work, ())
+            if self.url and self.key:
+                _thread.start_new_thread(self.work, ())
+            if self.mirror_url and self.mirror_key:
+                _thread.start_new_thread(self.work_mirror, ())
         except Exception as err:
             print("[PARK] No network thread, RF only:",err)
 
@@ -4198,7 +4284,7 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
 
         raw_stream_cli = None if PARKING_LINK else _KeepAliveRawStreamClient(active_srv_url, DEVICE_KEY)
         rf_tx = K230E01Transmitter() if RF_E01_ENABLED else None
-        parking = ParkingUplink(WEB_SERVER_URL,DEVICE_KEY) if PARKING_LINK else None
+        parking = ParkingUplink(WEB_SERVER_URL,DEVICE_KEY,MIRROR_WEB_SERVER_URL,MIRROR_DEVICE_KEY) if PARKING_LINK else None
         if parking and not (car_runner.ready and slot_runner.ready):
             raise RuntimeError("Missing parking KPU models; refusing to transmit zero counts")
         if parking and not (rf_tx and rf_tx.ready):
@@ -4332,7 +4418,7 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
                         pass
 
                 if parking:
-                    stream_on = parking.online and stream_on
+                    stream_on = (parking.online or parking.mirror_online) and stream_on
                     tele_on = True  # local inference continues independently of web controls
                 if not stream_on and not tele_on:
                     raw_stream_cli.close()
@@ -4345,12 +4431,16 @@ def _run_k230_capture_loop(sensor, rtsp_streamer=None, board_ip=None):
                 # Khi RTSP phần cứng đang chạy, VENC tự động đẩy H.264 trên _thread riêng -> vòng lặp Python không cần chụp RGB565!
                 img_rgb565 = None
                 if parking:
-                    if stream_on and now_sec-last_push_frame_sec >= 1.0/min(STREAM_MAX_FPS,10):
+                    if stream_on and now_sec-last_push_frame_sec >= 1.0/min(STREAM_MAX_FPS,20):
                         last_push_frame_sec=now_sec
                         try:
                             frame=sensor.snapshot(chn=CAM_CHN_ID_0)
                             jpeg=frame.to_jpeg(quality=JPEG_QUALITY)
-                            parking.jpeg=bytes(jpeg.bytearray())
+                            jb=bytes(jpeg.bytearray())
+                            if parking.online:
+                                parking.jpeg=jb
+                            if parking.mirror_online:
+                                parking.mirror_jpeg=jb
                             video_fps_cnt+=1
                         except Exception as exc:
                             print("[PARK] JPEG skipped",exc)
